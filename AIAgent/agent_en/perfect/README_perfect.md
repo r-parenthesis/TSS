@@ -1,0 +1,1334 @@
+# Using formation perfect plans in the agent, and watching them on the practice ROM
+
+## Files (all in the same folder; perfect/ is inside that folder)
+
+| File | Role |
+|---|---|
+| `tss_p2_agent.lua` | MAME side (controls 2P with the AI; `CONFIG.perfect_demo` added) |
+| `tss_p2_agent.py` | Python side (the agent itself; `--perfect`, `--perfect-demo`, etc. added) |
+| `tss_perfect_play.py` | New. Runs plans in the actual game |
+| `tss_perfect.py` | Plan search and controllers (used by `tss_perfect_play.py`) |
+| `tss_sim.py` / `tss_record.py` | Same as before (lookahead, recording) |
+| `perfect/tss_perfect_lib.json` | Plan library (formation x direction -> plans) |
+
+`tss_perfect.py` needs unicorn (`pip install unicorn`) (same as the `--rom` lookahead).
+
+## 1. Watching on the practice ROM (demo)
+
+Python spawns "formations that have plans" on the 2P side in order (by rewriting RAM), and moves and fires as planned.
+
+1. In the CONFIG of `tss_p2_agent.lua`, set `perfect_demo = true` (and `autostart = true` to watch unattended).
+2. Start Python:
+
+```bash
+python3 tss_p2_agent.py --rom twinspri.zip --bios neogeo.zip --perfect-demo
+```
+
+   To watch only specific formations: `--perfect-keys 0/0,3/0,25/0,27/0` ("formation number/direction"; direction 0 = facing left, 1 = facing right)
+
+3. Start MAME: `mame twinspri -autoboot_script tss_p2_agent.lua` (works with both the practice ROM and the normal ROM)
+
+The Python window shows the result for each formation:
+
+```
+[perfect] formation 25/0: start plan (act, 誘導 [(0, '0x9c00', '0x5000')]、4 発)
+[perfect] formation 25/0: PERFECT (formation over at t=157: 11 of 12 by explosion)  [1/1]
+```
+
+(The text in parentheses after "start plan" is the plan's note from the library, which is in Japanese; here it means "lure [(0, '0x9c00', '0x5000')], 4 shots".)
+
+"PERFECT" means the game's perfect condition (destroyed by explosions + 1 = appeared; P ROM `$02AF0E`) was met.
+
+Writes the demo makes (only in the demo; not in normal matches):
+- Spawning a formation: empty 2P's field and set the script values (`$10D500`-`$10D50C`) and player position the same as when the plan was made.
+  The formation speed is 9. It overwrites while a game formation is in progress (`$10D509` ≠ `$FF`) (spawning between formations delays the start).
+- Remove reapers and sent attacks from 2P's field (the same "formation only" situation as when the plan was made).
+- Clear the player's "slowed" state and the charge gauge.
+- For plans of formations 32-35, treat the star coin as "collected on frame 1" (`$10D510 = 1`).
+
+## 2. Using it in normal matches
+
+If `perfect/tss_perfect_lib.json` exists, it is loaded automatically (`--perfect none` to not use it).
+
+- When a formation starts on the 2P side (the script position `$10D504` returns to the start of the script), if there is a plan for that formation and direction
+  and the formation speed is 9 (the same as when the plan was made), the player moves and fires as planned. Not used at other speeds
+  (`--perfect-any-speed` uses them even at other speeds).
+- When a reaper, sent attack or boss comes within 40 dots, the plan is abandoned and normal evasion resumes. Same when hit.
+- Plans that need the star coin (formations 32-35) and plans that get hit before the perfect (some of formations 4, 12, 29/1, 30/0) are not used.
+
+## Plan types
+
+| type | Contents |
+|---|---|
+| `shoot` | aim at one zako and fire (old search) |
+| `seq` | sequence of shot steps (preparation, bubble popping, star coin) |
+| `act` | fire from fixed positions at fixed frames (plans where each shot's hit was checked in the simulator). Includes movement for luring |
+| `timed` | plans written as "which zako each shot hits, at which frame". The firing frame is decided on the spot, from the player's height and the zako's position and movement, as the moment "firing now hits on that frame" (based on the time the detonating zako is destroyed). The standing position is also written as a horizontal offset from the zako's position at that frame |
+
+When a formation has several plans, they are used in library order (the next one if the previous failed). `--perfect-style early` uses advanced plans (`style: "early"`) first,
+`--perfect-style standard` uses them last. In the current library, formation 4 lists the standard one (let it pass) first.
+
+An `act` plan with `approach: N` stays at the waiting position (`hold`) instead of heading to the firing position while the next shot is more than N frames away.
+A plan with `avoid: true` avoids formation zako when moving (looks at 9 directions 8 frames ahead and, among directions that do not come within 6 dots of zako centers, chooses the one that gets closest to the goal).
+Shots are chosen by checking in the simulator candidates fired from 4-24 dots below the targeted zako, directly below or offset 6.5 dots sideways
+(closer hits sooner and makes rapid fire easier under the 2-shots-at-once limit. Firing from the side, the shot hitbox ±4 dots is wider than the player's ±2 dots,
+so it can hit without touching a column coming down vertically, e.g. the yellow bubble zako of formation 4).
+
+Each plan's `robust` is the number of 6 starts, with the player's start position shifted by 4 dots, that gave a perfect in the simulator;
+`mame` is perfects / attempts in the practice ROM (MAME) demo. Plans that succeeded in MAME are listed first.
+Left- and right-facing formations are nearly mirror-symmetric about the field center X = $B400, so mirrored versions of plans for one side (`mirrored`) are also used.
+
+Each plan's `note` describes it, `perfect_at` is the frame of the perfect in the simulator, and `hurt_at`, if present, is a frame where it gets hit before that.
+
+## Results (practice ROM)
+
+See `perfect/mame_demo_results.md`. All 72 pairs of formations 0-35 x direction have plans, and every one got at least one perfect.
+This includes formations searched later: 4 (15/15, 14/14), 13 (29/29, 29/29), 21 (15/16, 14/15), 31 (9/10, 5/6).
+
+- Formation 13: the detonating zako waits at the top overlapping the zako behind it, so shooting it early also hits the overlapping zako and breaks the chain.
+  Shots into the detonating zako are limited to the 40 frames before destroying it (`tss_perfect.PRE_WINDOW`).
+- Formation 21: the 8 zako rising from below circle and then head toward the player. If the player waits at the top of the edge ($CC00, $9800), the 8 pass in a horizontal row
+  near the column of 4 that came from above. Shooting the leader from directly below chains all 12. The 2 bubbles (3rd of the rising zako, 3rd of the column) are popped first.
+  The player stays at the waiting position until 40 frames before firing instead of heading to the firing position (the plan's `approach`).
+- Formation 4: the first 4 yellow zako (the 2nd has a bubble) come down the screen edge in a vertical column, so wait in the center ($B400, $6400) and let them pass
+  (while in a column, the 1st zako is directly below the bubble, and shots from below or from the side hit the 1st). The 4 cross the bottom of the screen and
+  rise in 4 columns at X = 180, 188, 196, 204. The columns are 8 dots apart, so the bubble (X = 188 column) can be popped from directly below (frame 374,
+  from $BE00, $6800). Then destroying the 1st (X = 180 column) with 2 shots from directly below (frames 400, 412) chains all 8.
+  Every shot still works when shifted ±4 frames. The player stays within the center to slightly right of center (X 180-202, Y 92-122).
+  An advanced plan (`style: "early"`; detonates earlier; the formation ends around frame 370 instead of about 440) was also added:
+  wait beside the column coming down the left edge (X=$A300), align Y with the bubble and fire from directly beside it (frame 180). The shot hits the bubble right away,
+  so the 1st zako under the bubble does not get in the way. Then move to the middle right ($C400, $7400) and destroy the 3rd zako (HP 3) coming down the X=192 column
+  with 3 shots from directly beside it at the same height (6.5-7 dots to the right) (frames 292, 300, 310) (because there is another zako under this 3rd one too).
+  Every shot still works when shifted ±4 frames, and the player never goes below Y 92.
+- Formation 31: start slightly below center, pop the yellow bubble (2nd of the group from the right) that moves sideways and comes down diagonally, and wait inside the 8 circling yellow zako
+  ($B400, $6000). The green ones from above turn down at the player's X, so destroying their leader with 3 shots from directly below (frames 246, 254, 268)
+  chains all 12. The player stays away from the bottom left and bottom right of the screen (firing positions in the search are limited to X $A400-$C400:
+  `tss_perfect.SHOT_XRANGE`, `SHOT_YMIN`). The bubble of the group from the left joins the chain even without being popped.
+- Formation 21 (pre-shooting the 2nd zako): put 2 shots from directly beside it, from ①, into the 2nd zako (HP 3) of the column rising on the left edge, leaving it at HP 1
+  (frames 74 and 80 at speed 9). Without pre-shooting, the 2nd zako is destroyed only when the leader's blast (1) and the blasts of 2 zako in the upper column (1 + 1) overlap,
+  so if the detonation timing drifts, the chain stops. With pre-shooting it is destroyed by the leader's blast alone, followed by its HP-3 blast.
+  In the simulator, successes among 63 variations (detonation ±16 frames, X ±6 dots) went from 24 to 50, and among 25 variations of ② (waiting position)
+  from 11 to 23. On the MAME practice ROM: 21/0 21/22, 21/1 22/22 (15/16, 14/15 without pre-shooting).
+  At speed 12 too, pre-shooting (robustness to detonation offset, mean 16.9/45) is stronger than none (12.0/45).
+  At speed 15, raising ① ($A800, $8000) so that ② is reached earlier found plans (25/45 with pre-shooting, 5/45 without).
+  In MAME, 21@12: 14/15, 14/14; 21@15: 12/14, 11/14. At speed 20 none was found with or without pre-shooting
+  (luring the rising column to the right and detonating cannot be done in time while the upper column of 4 is at its lowest).
+
+## Blast inertia, and detonation timing matched to formation speed
+
+- The blast of a destroyed zako inherits half (arithmetic right shift) of its velocity at destruction (object +$0C is Y, +$0E is X)
+  and keeps moving at that speed until it disappears (e.g. X velocity 143 -> 71, 0.56 -> 0.28 dots per frame). The faster the formation, the more the blast drifts
+  from where the zako was destroyed.
+- This inertia was added to the chain estimate used to pick luring candidates (`tss_perfect.chain_estimate`) (`BLAST_INERTIA = True`).
+  Share of cases where the set of destroyed zako exactly matches the simulator (the game's own program) (300 cases per speed):
+  speed 9: 66 -> 72%, 12: 49 -> 69%, 15: 51 -> 70%, 20: 43 -> 60%.
+- The interval of tried detonation timings (`find_windows`) was made finer according to the formation speed ($10D50B) (`tss_perfect.speed_step`:
+  6 frames at speed 9, 4 at 12 and 15, 3 at 20). Aligned by the frames zako take to travel the same distance, so short detonation windows of fast formations are not missed.
+- Whether detonation itself succeeds is still checked in the simulator (which is correct, inertia included).
+
+## Fast-finishing methods (formations 3 and 7)
+
+- Formation 3 (the first plan of 3/0 and 3/1): head toward the top of the screen ($B400, $9000) and fire 5 shots every 4 frames. 4 shots detonate the leading blue (HP 4), and
+  the 5th hits the purple right behind it (HP 5) before the blue's blast reaches it (within 8 frames of destruction) -> the purple goes to HP 4 and is destroyed by the blue's blast (4).
+  The purple's blast drifts to the top right (blast inertia) and lasts until the first of the 3 zako appearing later at the top right comes out (frames 80-84), so
+  the 3 chain in turn. Destroying the blue before frame 46 makes the purple's blast disappear before the 3 appear, and it fails.
+  It ends at frame 130 (the previous plan took about 230). Heading there from lower ($5800) still succeeds if firing starts at frames 68-92,
+  and waiting at the top succeeds with firing starting anywhere from frame 32 to 80. In MAME: 3/0 18/19, 3/1 17/18.
+- Formation 7 (`style: "early"`; advanced): wait for the spawn at the highest position the player can reach ($BC00, $9600), and fire 5 shots every 4 frames from the moment it appears.
+  Destroying any of the 4 zako that come out together (HP 4, 3, 3, 4) by frame 14 for the middle two or frame 20 for the outer two chains those 4 and
+  the 4 that come out from above at frame 36, ending around frame 40 (the previous plan took 117). The player must be at the top before the formation appears;
+  from below $9300 it is often too late. In MAME: 7/0 25/26, 7/1 25/25.
+- In the MAME demo, only the first formation spawned after startup sometimes fails (happens with any plan; not from the second on).
+
+## Formation 21: detonating with the 2nd zako
+
+- Keeping the player still and counting the frames where destroying the leader or the 2nd zako (pre-shot to HP 1) gives a perfect,
+  detonating with the 2nd is wider at every speed (e.g. speed 9 with ②=$CC00,$9800: leader 18 F, 2nd 34 F; speed 12: 10 F, 28 F;
+  speed 15: 8 F, 15 F; speed 20 with ①Y=$7800, ②=$C000,$9800: 4 F, 8 F). At speeds 15 and 20, the 2nd's window splits into two, before and after the leader's window
+  (speed 15: leader 169-176; 2nd 162-169 and 178-184).
+- With actual shots, however, at speed 15 leader detonation succeeded in 21 of 300 cases and 2nd detonation in 0. When the player moves down to fire at the 2nd from directly below,
+  the rising column bends toward the player and comes lower, and the chain does not reach the upper column of 4 (especially the one at the right end, X=204).
+  At speed 20, neither leader nor 2nd detonation was found with actual shots.
+
+## Formation 13: pre-shooting the 2nd-4th zako, and luring the 4 that come later (investigated by injecting damage directly in the simulator)
+
+- Putting 1 damage each into the 2nd and 3rd of the 8 zako coming down diagonally (HP 1, 2, 3, 4, 5, 4 bubble, 3 bubble, 2) and destroying the leading red gives a perfect window at every speed.
+  At the start of the window the red is at (172-180, 125-135), about 25-35 past the left turning point ((155, 159), where the diagonal descent starts).
+- Also putting 1 into the 4th shifts the window later and widens it (speed 9, without luring the later 4: 2nd and 3rd only 162-171; with the 4th too 168-183).
+- Not putting damage into the 3rd (2nd only, or 2nd and 4th) does not succeed at speeds 9, 12, 15. At speed 20 it succeeds if the later 4 are lured downward.
+- The 4 that come later from the right move left along Y 160 and turn down at the player's X. The farther right the player, the earlier they turn down and the wider the window
+  (e.g. speed 15, 2nd and 3rd: 90-100 at X 152 (no luring), 90-138 at X 180, 90-158 at X 196).
+- Turned into actual shot plans and checked in MAME (plans marked `pre13`; 13/x@12, @15, @20 had no plans before).
+  Popping the bubbles (6th and 7th) first would leave the red below the player by the time they are popped, so it could not be shot; the bubbles are not popped
+  (even unpopped, they chain, though the window narrows). The later 4 are bent down at the player's X ($BC00-$CC00).
+
+  | Speed | Waiting position | Pre-shooting | Detonation | Simulator (6 starts) | MAME (directions 0 and 1) |
+  |---|---|---|---|---|---|
+  | 9 | $C400,$5800 | 2nd, 3rd, 4th | around 184 F | 6/6 | 6/7, 8/9 |
+  | 9 | $CC00,$5000 | 2nd, 3rd, 4th | around 182 F | 6/6 | 5/6, 3/4 |
+  | 12 | $BC00,$5800 | 2nd, 3rd, 4th | around 120 F | 3/6 | 13/13, 13/13 |
+  | 15 | $BC00,$5800 | 2nd, 3rd | around 88 F | 3/6 | 13/13, 13/13 |
+  | 20 | $BC00,$5800 | 2nd only | around 58 F | 4/6 | 11/12, 8/12 |
+
+  At speed 9, the original plan (29/29) is used first and this plan was put after it.
+- Plans detonating with the 2nd zako (marked `trig2`) were checked in MAME (speeds 9 and 12; at 15 and 20 no actual shot plans were found).
+  Robustness to detonation offset (45 variations: time ±12 frames, X ±4 dots), in the simulator:
+  speed 9: 2nd detonation mean 32.3/45 (best 45/45), leader detonation mean 34.5/45 (best 42/45).
+  speed 12: 2nd detonation 28/45, leader detonation mean 12.3/45 (best 15/45).
+  MAME: speed 9 2nd detonation 21/0 22/23 and 17/17, 21/1 22/23 and 17/17 (failures were hits by opponent attacks).
+  speed 12 2nd detonation 21/0 11/17, 21/1 16/17 (leader detonation plans 14/15, 14/14).
+  In the library, both were put after the leader detonation plans.
+
+## Using records of human play as hints (tss_human_ref.py)
+
+Plans can be made from records of play where a human perfected a formation, and added to the library.
+
+1. Make records (either)
+   - Record a normal match (human as 1P, agent as 2P):
+     `python3 tss_p2_agent.py --rom twinspri.zip --bios neogeo.zip --record rec`
+   - Practice (practice ROM): spawn specified formations on the 1P side in order. The agent controls 2P as usual; attacks and reapers sent to 1P are removed.
+     `python3 tss_p2_agent.py --rom twinspri.zip --bios neogeo.zip --record rec --practice-1p --perfect-keys 21/0@15,13/0@20`
+     (Lua CONFIG.perfect_demo = true, send_ram = "always". Results are shown as `[practice] 21/0@15: PERFECT ...`)
+2. List the formations in the records (which formations and speeds, how they were played, whether perfect):
+   `python3 tss_human_ref.py scan rec/*.tssrec`
+3. Turn them into plans, check them and add them to the library:
+   `python3 tss_human_ref.py replay rec/*.tssrec --rom twinspri.zip --bios neogeo.zip --mirror -o perfect/human_plans.json --add-lib`
+   - First, a plan that traces the human's movement as is (positions passed and frames fired) is checked by spawning the same formation and speed in the 2P-side simulator.
+   - If tracing does not succeed, the zako and frames the human's shots hit (pre-shooting, popping bubbles, detonation) become targets, and while waiting where the human passed,
+     a plan is searched in which our player hits them (different characters have different shot and player speeds, so align on hit frames, not firing frames).
+   - It is checked from 6 slightly shifted starts, and the number of successes goes into robust. --mirror also checks the mirrored version (the other direction).
+   - Plans get source ("human" = traced, "human+plan" = searched with hints) and human (record file and frame).
+     --add-lib appends to the end of each key (--first puts them at the front).
+
+Findings:
+- 1P coordinates become 2P coordinates by adding $4800 to X (Y is the same). 1P's formation state is at $10C500-, objects at $100000-.
+- During matches, with many objects the game slows down, and game logic runs about once every 2 frames (in recorded frames, zako appear to move at half speed).
+  Frames are counted in game logic runs ($10BB0A, +1 each time logic advances). With this, the record and the simulator match exactly.
+
+## Spawning formations from the practice MOD menu (C+D) and demonstrating (--perfect-menu)
+
+ZAKO item of the practice MOD menu (C+D):
+- ZAKO (ZAKO TEST MODE): only spawns groups of zako along the chosen formation's paths (uniform HP and bubbles; only part of the formation). The game's formation processing stops.
+- BLOK: lets you spawn a chosen formation (the real script) while the game's formation processing keeps running. Hold D and use up/down to choose the item, left/right for the value, and C to spawn.
+  The items are script number ($10BA16, 0-46), speed ($10BA17, 1-29), direction ($10BA18), orb ($10BA19, 0 = none).
+  Pressing C puts that formation into the waiting side ($10C50A / $10D50A = 4) (P ROM $02B7BC-).
+
+With --perfect-menu, when C is pressed on the screen with ZAKO set to BLOK, the agent reads the number, speed and direction, and using the library plan
+"number/direction@speed", respawns that formation on the 2P side (with the same start as when the plan was made, such as player position) and demonstrates it.
+If there is no plan, "no plan"; formations with an orb have no plans and are skipped. The same formation also appears on the 1P side (the game puts it there), so a human can practice at the same time.
+
+- Start: `python3 tss_p2_agent.py --rom twinspri.zip --bios neogeo.zip --perfect-menu` (Lua CONFIG.perfect_demo = true, send_ram = "always")
+- Checked on the practice ROM (Lua wrote number, speed and direction and pressed 1P's C instead of a human):
+  4/0 5/5, 21/0@12 4/4, 13/0@15 5/5, 21/1@15 2/3, 9/1@20 2/2, 13/0@20 2/4, 3/1 3/4, 31/0 0/3 (including hits by the other side's attacks and interruptions).
+- On this screen, a perfect of the 1P-side formation also changes 2P-side values (attack acceleration), so success is decided only by the counts when the formation ends (destroyed by explosions + 1 = appeared).
+- From the human play records so far (4 files, 238 formations on the 1P side, 147 perfects): 75 by tracing and 11 by search with hints
+  succeeded in the simulator, and 74 mirrored versions succeeded too (156 plans / 132 keys). On the MAME practice ROM 163 successes and 33 failures;
+  109 of the 132 keys got a perfect. The 109 successful plans were added to the library (source = "human" / "human+plan";
+  89 new keys, including speeds that had no plans before, such as 8, 10, 11, 13, 14, 16, 17, 18, 19).
+- Formation 21 at speed 15 (human play, record 20261125_222329 F2033): 2 shots into the 2nd zako of the column rising on the left edge (frames 109, 113), pop the bubble of the 3rd (116)
+  and of the upper column (139, from X≈189), wait at the top right (≈196, 137-143), and detonate by firing at the leader from directly below (≈188, 132) (fired at 171, destroyed at 173).
+  Traced in the 2P-side simulator: shifted starts 6/6 (mirrored 6/6 too). Robustness to detonation offset (45 variations: ±12 frames, X ±4 dots)
+  34/45 (the previous plan 25/45). In MAME 21/0@15 22/22, 21/1@15 21/21. Made the first plan of 21/x@15.
+- Safety when the detonation is missed: `python3 tss_human_ref.py safety --rom ... --bios ... --base record.tssrec --keys 4/0,4/1 [--write]` checks,
+  when each plan's last shot (detonation) is not fired and the plan's movement continues, whether the player gets hit and the closest distance to a zako (dots).
+  replay also checks each human plan and writes miss_safe / miss_min_dist. Example: the human plan for 21/0@15 is 10 dots, the previous plan 6 dots.
+- Formation 4 (human play, record 20261125_224830; 4/0 spawned with BLOK in the practice menu, 15 times at speed 9 and 13 at 12, 22 perfects):
+  checking the safety of the detonation position (if the detonation is not fired and the player stays there, does a zako hit it), both previous speed 9 plans
+  get hit (a turning yellow zako comes within 3-4 dots). 9 of 11 human plans do not get hit (closest 5-11 dots).
+  In MAME 4/0 8/9, 6/7; 4/1 16/16. At speed 9, the safe human plans (11, 9, 8 dots) were put first. At speed 12 only one does not get hit
+  (8 dots), but it was 8/11, 7/13 in MAME, so it was put after the previous plan.
+- The safety check was changed to "stay at the detonation position" (`tss_human_ref.py safety` and replay; tracing the human's movement as is
+  would not reflect the human's evasive movement after a miss).
+- Formations spawned with BLOK in the practice menu (starting from waiting = state 4) can now also be found by scan.
+
+## When 2P control is OFF
+
+So that recording continues when 2P is set to OFF with CTRL in the practice menu, Lua sends the state even when the AI is not controlling 2P (CONFIG.send_always).
+In that case Lua does not wait for a reply (prefixing an "X" line), and Python only records without lookahead (spawning on the 1P side with --practice-1p still works).
+This way the game does not slow down when formations or coins appear while 2P is OFF.
+- Formation 4 at speed 12 (human play, record 20261125_230753; all 14 perfects): at speed 12, staying at the detonation position eventually
+  gets hit by a zako, so the frames until the hit (room to evade) were compared. The previous plan detonates at the top right (198, 135) and is hit 71 frames later;
+  the human plans detonate toward the bottom left (166-175, 110-118) and are hit 99-109 frames later. The human plans (109, 108, 107 frames until hit) were put
+  first in 4/x@12. In MAME 4/0@12 27/27, 4/1@12 27/27.
+- Formation 13 at speeds 20 and 15 (human play, record 20261125_232656; 13/0@20 100 times, 13/0@15 2 times):
+  at speed 20, with pre-shooting only into the 2nd zako (yellow), 12 of 61 were perfects (success only when the detonation frame was 57;
+  55, 56, 58 and later all failed); with the 2nd and 3rd, 10 of 17 (10 of 11 at 60-63). Shifting the human plans' detonation in the simulator
+  frame by frame, the width of successful offsets is 1-2 frames with the 2nd only and 9-11 frames with the 2nd and 3rd (the previous plan 7).
+  The human plans with 2nd and 3rd (widths 11, 10, 9) were put first in 13/x@20 and 13/x@15. In MAME 13/0@20 16/16, 13/1@20 15/15 (another one 0/1),
+  13/0@15 16/16, 13/1@15 16/16.
+- Formations 0 and 1 at speed 12 (human play, record 20261126_025825; 0/0@12 14 times, 1/1@12 22 times, 33 perfects):
+  tracing succeeded on the 2P side (shifted starts 6/6). Mirroring succeeded too. Robustness to detonation offset is 16-17 frames for formation 0 and 6-16 for formation 1.
+  In MAME 0/0@12 20/20, 0/1@12 20/20, 1/1@12 20/20, 1/0@12 19/19 (previous plans 1/3, 0/3, 2/3). The human plans were put first.
+  In formation 1, staying after a missed detonation does not get hit (closest 11-24 dots). Formation 0 does get hit, but only after 51-68 frames.
+- Formations 5, 7, 10, 11 (human play, records 20261126_030319, 031355, 033329): traced human plans (and mirrored ones) were checked in MAME, 3 each, in order of
+  safety when the detonation is missed, and put first. MAME (first plan): 5/1@12 6/6, 5/0@12 4/4, 7/0@12 22/22, 7/1@12 22/22 (no plans before),
+  10/0@15 7/7, 10/1@15 5/6, 10/0@20 8/8, 10/1@20 8/8, 11/0 8/8, 11/1 7/7, 11/0@12 8/8, 11/1@12 7/7, 11/0@15 8/8, 11/1@15 5/6,
+  11/0@20 5/5 (no plans before), 11/1@20 7/7.
+- Formations 12 and 14 (human play, records 20261126_031807, 033856): for 12/x@15, @20 and 14/x@12, @15, @20, human plans (in order of safety when the detonation is missed)
+  were put first. MAME: 12/0@15 13/13, 12/1@15 13/13, 12/0@20 13/13, 12/1@20 12/12, 14/0@12 11/11, 14/1@12 11/11, 14/0@15 11/11,
+  14/1@15 10/10, 14/0@20 11/11, 14/1@20 10/10.
+- Formation 17 (human play, record 20261126_035924): two ways of detonating: "the lowest blue (the 1st of the 4 blue coming down, X≈156, Y≈120-136) from directly below" and
+  "the 4th blue (after it turns diagonally, (164-180, 138-151))". For human play the former, with lower risk of contact with formation zako, is recommended
+  (from the user), so for 17/x@12, @15, @20 the human plans of the former were put first. MAME: 17/0@12 21/21, 17/1@12 21/21, 17/0@15 7/7,
+  17/1@15 7/7, 17/0@20 7/7, 17/1@20 7/7. The speed 9 human plan (only one attempt) was 0/8, 2/7 in MAME, so it was not added (the previous plan stays).
+- In formation 17, what matters is where the topmost blue zako (the 4th of the 4 blue coming down) is destroyed (from the user). Shifting the detonation timing in the simulator,
+  a perfect happens when the topmost blue explodes at X≈162-181; later than that, the topmost blue survives and leaves the screen.
+  The previous speed 9 plan makes the topmost blue explode near the center line (X≈179), and succeeds even with the detonation shifted ±24 frames. In MAME 17/0 21/21,
+  17/1 20/20. The speed 9 human plan (one attempt) explodes it at X≈167 and was 0/8, 2/7 in MAME. The first plans at speeds 12, 15, 20 are
+  X≈172, 166, 176, and 21/21, 7/7, 7/7 in MAME.
+- Formation 12 at speed 9: keeping the human plan's part that pops the 4 bubbles, the later waiting position was changed to find a plan robust to waiting position offsets (25 variations of ±8 dots).
+  Wait at $C000,$8000 (A) at 150 F, lure the 4 turned-back bubble zako to the right, and detonate the right end of the horizontal row (8th) with 4 shots from directly below at X=$CE00 (286-305 F).
+  Robustness to offsets 14/25 (the previous and human plans 4-11/25). In MAME 12/0 22/22, 12/1 21/21. Made first in 12/x. Figure: img/f12_waiting_positions.png
+- Formation 17: a plan that shoots the topmost blue and destroys it near the center line. The player's shots reach only about 50 (fired from Y 80 they vanish at Y 130), so to shoot
+  the topmost blue at Y≈135-141 near the center line, wait high (Y $7000-$8000). Speed 9: wait at $B400,$8000 and fire 5 shots every 2 frames from 142 F
+  (succeeds with firing starting anywhere in 132-150); destroyed at (179,137). In MAME 17/0 9/9, 17/1 8/8 (made the 2nd plan). At speeds 12, 15, 20
+  the window is narrow (4-8 firing starts), and MAME gave 3/7, 8/8; 7/8, 4/6; 3/8, 0/8, so they were put after the lowest-blue plans.
+- Formation 18 (human play, record 20261126_042035): yellow (1st-5th, HP 2), green (6th-8th, HP 3), blue (9th-12th, HP 4).
+  The standard way of detonating from green, and detonating from yellow when reactions cannot keep up (from the user), were put first and second respectively.
+  MAME: green 18/0@12 10/10, 18/1@12 10/10, 18/0@15 9/9, 18/1@15 9/9; yellow 11/11, 10/10, 10/10, 10/10. At speed 20, human plans from yellow gave
+  18/0@20 8/9, 18/1@20 9/9 (human play detonating from blue did not succeed when traced).
+- Formation 18 at speed 20 (from the user: detonate from the yellow on the side opposite the slow speed, and put extra shots into the blue): the human play (18/0@20) destroys the right-side yellow (4th, 5th)
+  at 64-72 F to detonate, and right after puts shots into the blue coming down the right edge (9th) (hits at 83-89 F; HP 4 -> 3 -> 2).
+  Removing the shots after detonation in the simulator makes 7 of the 9 human plans fail (0 of 7 detonation offsets). Even one shot mostly succeeds, but
+  two are stronger. MAME: 2 shots into blue 18/0@20 19/21, 18/1@20 21/21; 1 shot 17/23, 23/23. The 2-shot plans were put first in 18/x@20.
+  (With the player at the bottom center, detonating from the right-end yellow does not succeed. Putting the player to the right changes the green's path and connects the chain)
+- Formation 19 (from the user: detonate where the spread-out yellow zako return to the center. If that is hard, detonate the lowest green that follows):
+  the 4 yellow (HP 2) arc in from the top left and gather in the center (104 F), spread to the right, and return to the center (176,135) around 224 F. Destroying a yellow in the simulator
+  gives a perfect anywhere in 214-254 F at speed 9 (42 frames), 166-224 at 12, 92-186 at 15, 62-134 at 20. The yellow are at Y≈135, so
+  wait high (Y $6800-$7000) for the shots to reach. MAME: 19/x@12 8/8, 8/8; @15 8/8, 8/8; @20 8/8, 6/7 (made first). Speed 9 was 5/8, 5/8
+  (failures: missed the yellow and the chain did not start). Detonating with the lowest green that follows (12th, HP 3), the perfect window at speed 9 is 202-258 F.
+  Wait at $9800,$7000 and fire 3 shots every 4 frames from 232 F: MAME 19/0 17/18, 19/1 16/17. At speed 9, green is first and yellow second.
+
+## Formation 10 at speed 12 (human model, 2026-11-29)
+
+The model record `20261129_094600.tssrec` contained many plays of formation 10 at speed 12 on the 1P side.
+- 49 of them were traced in the simulator, and all succeeded (shifted starts 6/6). The mirrored plans were checked too.
+- 6 were chosen by the criteria of not getting hit when the detonation is missed and an early perfect, and checked in MAME (practice ROM demo).
+- The top 4 were put first in 10/0@12 and 10/1@12.
+
+| Rank | Method | Perfect bonus | MAME (direction 0 / direction 1) | Distance to zako when detonation is missed |
+|---|---|---|---|---|
+| 1 | 1 pre-shot into the 5th, pop the 4 bubbles (2nd, 4th, 8th, 6th), detonate by destroying the 7th at 127 F (6 shots) | 177 F | 11/11 / 11/11 | 19 dots |
+| 2 | no pre-shot, pop the 4 bubbles, detonate by destroying the 7th at 127 F (6 shots) | 177 F | 11/11 / 11/11 | 17 dots |
+| 3 | same, destroy the 7th at 130 F (7 shots) | 177 F | 9/9 / 10/10 | 13 dots |
+| 4 | same, destroy the 7th at 137 F (6 shots) | 177 F | 9/9 / 9/9 | 13 dots |
+
+- The previous first plan (pop the bubbles at waiting position $A400,$5000, 5 shots) had its perfect at 258 F and was 6/8 in MAME.
+- The new plans get the perfect about 80 frames earlier.
+- The "dodge and return" table (tss_dodge_profiles.json) was also rebuilt for the new plans.
+
+## Formation 15 (human model, 2026-11-29)
+
+The model record `20261129_095436.tssrec` contained 121 plays in direction 1 on the 1P side at speeds 9, 12, 15, 20. 91 of them were perfects.
+- Tracing the perfects in the simulator, almost all succeeded (shifted starts 6/6). Mirroring them gave plans for direction 0 too.
+- The key of the model is pre-shooting the greens (2nd and 4th) among the 4 coming down diagonally (red, green, red, green).
+  - When slow (9, 12), both greens are pre-shot.
+  - When fast (20), the last green (4th) is pre-shot.
+- For each speed, the best plan per pre-shooting combination was chosen, checked in MAME (practice ROM demo), and put at the front of the library.
+
+| Speed | First plan (pre-shooting) | MAME (direction 0 / direction 1) | Previous first plan |
+|---|---|---|---|
+| 9 | 1 shot each into the 2nd and 4th (both greens) | 11/11 / 12/12 | 9/9 / **3/9 (7 hits)** |
+| 12 | 1 shot each into the 1st, 2nd, 4th (next: 2 into the 2nd and 1 into the 4th; 2 into the 4th) | 12/12 / 12/12 | 12/12 / 12/12 |
+| 15 | 2 into the 2nd and 1 into the 4th | 13/13 / 14/14 | 9/10 / 11/11 |
+| 20 | 1 into the 4th (last green) (next: no pre-shot 28/28) | 13/13 / 14/14 | 13/13 / 14/14 |
+
+**Giving up early on zako contact (`--zako-guard`; formation 15 by default)**
+
+The detonation position is close to zako, so in most plans missing the detonation (staying at that position) gets hit. At speeds 9 and 12, all did.
+
+So when a formation zako comes within 32 dots midway through a plan, the simulator looks ahead 24 frames of continuing the plan as is, including, following the game's routines, the time until a bubble pops and the zako comes out.
+- If it does not get hit, continue as is.
+- If it does, dodge if the "dodge and return" table allows. Otherwise give up the perfect on the spot and return to normal evasion.
+- Needs `--rom`. The simple estimate without `--rom` gave up too often (71 of 101 times), so it is not used.
+
+Checked in the MAME demo (with this mechanism enabled in the demo too):
+
+| Plan | Perfects | Hits | Gave up |
+|---|---|---|---|
+| new plans (8 keys) | 43/43 | 0 | 0 (lookahead judged "safe to continue" 44 times) |
+| previous speed 9 plan, direction 0 | 24/27 | 0 | 0 |
+| previous speed 9 plan, direction 1 (the one with many hits) | 9/26 | 0 (without the mechanism, 7 hits in 9) | 16 |
+
+The lookahead uses only the plan's input. Adding the usual firing changed the chain with extra shots and gave up too often (before that fix, it gave up 21 of 41 times in direction 0).
+
+## Formation 16 (human model, 2026-11-29)
+
+**Position of the yellow zako and the player position (the behaviour you pointed out, confirmed in the simulator)**
+
+The positions of the yellow zako of formation 16 (the 4 of the 1st group) depend on the player's X when the formation appears. But if the player is, relative to 2P's center line (X = $B400), on the side opposite the formation direction, the yellow zako positions are the same regardless of the player.
+
+| Direction | Yellow zako position independent of the player | Follows the player |
+|---|---|---|
+| 0 | X ≥ $B400 (right half) | X < $B400 |
+| 1 | X ≤ $B400 (left half) | X > $B400 |
+
+Checked in the simulator with the yellow zako positions 50 frames after appearing (player placed at $9800-$D000).
+
+**Plans**
+
+The model record `20261129_100854.tssrec` (1P, direction 1, speed 12) had 46 perfects.
+- Most are a fast 2-shot method that detonates by destroying the 3rd at frames 50-65.
+- At the model's start, the player was always in the left half (X ≤ $B400).
+- Mirroring gave plans for direction 0 too.
+- 7 were compared in MAME (practice ROM demo) and the top 3 put first in 16/0@12 and 16/1@12.
+
+| Rank | Method | MAME (direction 0 / direction 1) | When the detonation is missed |
+|---|---|---|---|
+| 1 | no pre-shot, detonate by destroying the 3rd at 52 F (3 shots) | 11/11 / 12/12 | no hit (31 dots) |
+| 2 | 1 pre-shot into the 2nd, detonate by destroying the 1st at 110 F (4 shots) | 9/9 / 10/10 | no hit (21 dots) |
+| 3 | detonate by destroying the 3rd at 61 F (2 shots) | 13/13 / 13/13 | hit |
+| previous first | speed 9 plan scaled down | 10/12 / 8/12 (7 hits) | |
+
+**Rule in actual matches (`--side-rule`; formation 16 by default)**
+- When the next formation is predicted to be 16 (tss_formation_seq, probability 50% or more), the player moves to the half opposite the formation direction (at least 6 dots inside the center line).
+  - This works even without `--prep`.
+  - With `--prep`, the waiting position is restricted to that side.
+- If the player is on the same side as the formation direction when the formation appears, the perfect is given up and no plan is used (the yellow zako follow the player and their positions change).
+
+## Formation 18 (human model, 2026-11-29)
+
+The model record `20261129_133410.tssrec` (1P, direction 0) had 132 attempts at speeds 9, 12, 15, 20. 74 of them were perfects.
+- In formation 18, the 1st-5th zako are yellow (the 3rd has a bubble), the 6th-8th green (the 8th has a bubble), and the 9th-12th blue.
+- The perfects were traced in the simulator (101 plans including mirrored), and good ones for each kind of detonating zako were compared in MAME (practice ROM demo).
+
+| Speed | Detonate from green | Detonate from yellow | Detonate from the yellow near the blue (5th) | Previous first plan |
+|---|---|---|---|---|
+| 9 | 18/18, 17/17 | 19/19 | — | 12/17 (3 hits) |
+| 12 | 23/23 | 19/19 (1st) | — | 22/22 (green) |
+| 15 | 21/21 | 21/21 (1st) | — | 20/20 (green) |
+| 20 | — | 13/24, 15/32 (many hits) | **26/26** (the other 3 were 0/14-12/24) | 17/18 (yellow + 2 shots into blue) |
+
+(Counts are the totals of directions 0 and 1)
+
+**Methods chosen (front of the library)**
+
+| Speed | Method | Distance to zako when detonation is missed |
+|---|---|---|
+| 9 | 1 pre-shot into the 3rd (yellow bubble), pop the bubbles (3rd, 8th), detonate by destroying the 8th (green) at 172 F. Then the other green plan, then a yellow plan | 24 dots |
+| 12 | pop the bubbles, detonate by destroying the 8th (green) at 130 F. Then a plan detonating from yellow (1st) | 14 dots |
+| 15 | pop the bubbles, detonate by destroying the 8th (green) at 109 F. Then a plan detonating from yellow (1st) | 14 dots |
+| 20 | pop the bubbles early, detonate by destroying the yellow near the blue (5th) at 68 F (5 shots). Then the previous plan (yellow + 2 shots into blue) | 6 dots |
+
+- At speeds 12 and 15, MAME success was the same for green and yellow. Green, which stays away from zako when the detonation is missed (14 dots; yellow 5-9 dots), was put first.
+  - That yellow is more stable for human play seems due to reaction time. The agent can fire on the planned frame, so no difference appeared.
+- At speed 20, as you pointed out, the opposite side with earlier bubble popping and detonation (the yellow near the blue) was the most stable.
+- The "dodge and return" table was also rebuilt for the new plans.
+
+## Formation 20 (human model, 2026-11-29)
+
+**Excluding "invalid perfects" caused by the previous formation's blast**
+- In tss_human_ref.py scan, attempts where a zako was destroyed by a blast before the detonation shot are marked "set off by the previous formation's blast" and not used as models.
+- In record `20261129_134910.tssrec`, 3 of the apparent perfects (one each at speeds 12, 15, 20) were such cases. There were also 5 among non-perfect attempts.
+**Plans**
+
+The perfects were traced in the simulator (86 plans, including mirrored) and compared in MAME (practice ROM demo). Counts are the totals of directions 0 and 1.
+
+| Speed | Chosen plan (front of the library) | MAME | Previous first plan |
+|---|---|---|---|
+| 9 | previous plan kept (then a human plan: pop the 4th's bubble and detonate the 1st, 24/24) | 21/21 | 21/21 |
+| 12 | pop the 4th's bubble, detonate by destroying the 1st at 55 F (2 shots). Then detonate from the 4th (24/25), from the 7th (22/27) | 25/26 | 4/15 |
+| 15 | pop the 4th's bubble, detonate by destroying the 1st at 38 F. Then two of the same type (25/25, 25/25) | 27/27 | 6/15 |
+| 20 | pop the 4th's bubble, detonate by destroying the 7th at 38 F (then the same type 23/23) | 23/23 | no plan |
+
+- At speeds 12 and 15, even models of the same type included ones that were 0/10, 0/14 in MAME (hit every time). The choice was made after comparing in MAME.
+- The speed 15 plan gets hit if the detonation is missed and the player stays there (the first speed 20 plan does not, 10 dots). If needed, `--zako-guard 15,20` adds formation 20 to those given up early on zako contact.
+
+## Formation 21 at speed 20 (human model, 2026-11-29)
+
+The model record `20261129_140752.tssrec` (1P, direction 0, speed 20) had 15 perfects in 28 attempts. 21/x@20 had no plans before.
+- Almost all used the same method: 1-2 pre-shots into the 2nd, pop the bubbles (3rd, 11th), detonate by destroying the 1st at 125-127 F.
+- In the simulator, plans from 7 of the 15 succeeded. 6 were compared in MAME.
+
+| Plan | Direction 0 | Direction 1 |
+|---|---|---|
+| 2 shots into the 2nd, detonate the 1st at 126 F (first) | 12/12 | 11/12 |
+| the other 5 | 0/10-11/12 | 0/12-9/11 |
+
+- After the first plan, the 11/12 plan was put for direction 0 and the 9/11 plan for direction 1.
+- Formation 21 at speed 20 has strict timing, and even models differ greatly in MAME.
+
+## Formations 22, 23, 24, 25, 27, 28 (human model, 2026-11-29)
+
+All were made with the same flow.
+1. Trace the perfects in the model records (1P, direction 0 or 1, speeds 9, 12, 15, 20) in the simulator, and make mirrored versions too.
+2. Choose good ones per type of detonating zako and compare with the previous first plan in MAME (practice ROM demo).
+3. Put the good ones at the front of the library.
+
+MAME counts are the totals of directions 0 and 1. Left of "->" is the previous first plan, right is the new first plan.
+
+| Formation | Speed 9 | Speed 12 | Speed 15 | Speed 20 |
+|---|---|---|---|---|
+| 22 | 17/17 -> 18/18 | 18/19 -> 21/21 | 22/22 (previous plan kept; then a human plan 22/22) | 25/26 -> 23/23 (detonates 6 F earlier) |
+| 23 | 23/23 -> 24/24 (detonates 45 F earlier) | 23/23 -> 25/25 | **15/23 -> 26/26** | 25/25 (previous plan kept; then a human plan 23/23) |
+| 24 | 21/21 -> 20/20 (detonates 48 F earlier) | **0/15 -> 23/23** | 21/21 -> 25/25 | **0/24 -> 28/28** |
+| 25 | 9/12 -> 19/19 | 23/24 -> 25/25 | **11/20 -> 27/27** | **6/20 (4 hits) -> 25/27** |
+| 27 | 19/19 -> 27/27 (detonates 60 F earlier) | 21/21 -> 21/21 | 17/20 -> 24/24 | **14/19 -> 28/28** |
+| 28 | 21/21 (previous plan kept; then a human plan 19/19) | **0/16 (17 hits) -> 23/23** | 19/25 -> 23/23 | 12/25 -> 26/26 |
+
+**Formation 25**
+- In the model record, there were 13 perfects at speed 20 in 96 attempts. Only 3 of them could be traced in the simulator.
+- In MAME, one of them was 25/27 (the others 8/20-11/26, with many hits).
+- The risk of contact with formation zako is high, so formation 25 was added to the default targets of "give up early on zako contact" (the default of `--zako-guard` is 15,25).
+- Test with this mechanism enabled in the demo too (`--rom`):
+
+| Plan (speed 20) | Perfects | Hits | Gave up |
+|---|---|---|---|
+| new first plan | 96/96 | 0 | 0 |
+| previous first plan | 11/47 | 0 (4 in 20 without the mechanism) | 5 |
+
+## Formation 29 (human model, 2026-11-29)
+
+A method that puts the player inside the circling zako.
+- After detonating by destroying the 1st (red), extra shots go into the greens right after the red (3rd, 9th).
+- In record `20261129_150609.tssrec`, almost all perfects at speed 20 put 2 shots each into the 3rd and 9th.
+- Plans tracing the model include the shots after detonation as is.
+
+| Speed | New first plan (MAME, directions 0 and 1 combined) | Previous first plan |
+|---|---|---|
+| 9 | 14/14 | 2/10 |
+| 12 | 18/18 (also 16/16, 17/17) | no plan |
+| 15 | 20/20 (other models 0-25%) | no plan |
+| 20 | 23/25 (then 19/20) | 0/2 |
+
+None of the plans gets hit when the detonation is missed (distance to zako 9-21 dots).
+
+## Formations 30 and 31 (human model, 2026-11-29)
+
+**Formation 30** (record `20261129_151554.tssrec`)
+- Speed 20: a plan detonating from the 5th gives 24/24 (previously 15/33).
+- Speed 15: 14/25 (previously 1/23). Still on the low side.
+- Speed 9: previous plan kept (19/22).
+- At speed 12, none of the 4 model attempts could be traced in the simulator, and the search with the model as a hint found nothing either (still no plan).
+
+**Formation 31** (record `20261129_151841.tssrec`)
+- Almost all detonate from the 9th.
+- The first plans: speed 9 16/16, speed 12 17/17, speed 15 20/20, speed 20 22/22 (previously 15/17, 10/14, 16/22, 21/23).
+
+## Special bubble formations 32-39 and the star coin (2026-11-29)
+
+**Star coin rules**
+- Formations 32-39 spawn a star coin together with the formation. But it does not appear when the conditions for another coin overlap or a coin is already out (information you provided).
+- The star coin alternates between the points face and the star face. Collecting it on the star face pops all bubbles of the formation.
+
+**No plan that perfects without collecting the star coin has been found**
+- The 11 plans marked "does not use the star coin" in the library (32/1, 34/0, 34/0@8, 12, 34/1@8, 35/0, 35/1, 35/1@15, 38/x@12) were checked.
+- All of them collected the star coin in the simulator midway through the plan's movement (frames 53-139).
+- With the star coin removed, all were 0/6.
+
+**This model (record `20261129_152252.tssrec`, formations 32 and 33)**
+- Plans tracing the model include the movement to collect the star coin.
+- First plans compared in the MAME demo (counts are directions 0 and 1 combined):
+
+| Formation | Speed 9 | Speed 12 | Speed 15 | Speed 20 |
+|---|---|---|---|---|
+| 32 | 17/17 | 11/16 (with hits; others 11/20) | 22/22 | 21/21 (previously 10/26) |
+| 33 | 22/22 | 24/26 | 24/24 | 18/18 (previously 11/23) |
+
+- In these plans the agent actually goes to get the star coin, so they can be used in actual matches.
+  - The earlier "assumes star coin" plans wrote to RAM as if it had been collected, so they could only be used in the demo. These model plans actually collect the coin by moving the player.
+- In actual matches, if no star coin has appeared (and none was collected) 12 frames after the formation appears, the perfect is given up.
+  - In match records, the star coin appeared together with the formation in all 20 special bubble formations.
+- Formations 34 and 35 (and 36-39) have no human model yet.
+
+## Checking the simulator's reproduction (2026-11-29, formation 30 at speed 12)
+
+The model of formation 30 at speed 12 (record `20261129_165757.tssrec`, 15 perfects) could not be traced even once in the simulator. So the record and the simulator were compared frame by frame.
+
+**Zako movement matches between the record and the simulator**
+- Appearance, position, HP and bubble state matched frame by frame.
+
+**The difference was the player's character**
+- Movement per frame depends on the character, from $D0 to $190.
+- 2P in the simulator's starting state (perfect/base_state.tssrec) is character 3. Its speed is $D0, the slowest character.
+- 1P in the model is character 0 ($100).
+- So tracing the human's movement made the player lag, and the chain broke midway.
+
+| Character ($x007) | 0 | 1 | 2 | 3 | 4 | 6 | 7 | 8 | 9 | 10 | 11 | 12 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Movement per frame | $100 | $E0 | $190 | **$D0** | $120 | $100 | $100 | $160 | $100 | $100 | $160 | $170 |
+
+(Character 5 barely moved in the records and could not be measured)
+
+**Trying with a character of the same speed made it succeed**
+- A state where 2P is character 10 ($100) was made the starting state, with 2P switched from CPU to human control ($10597A = 1).
+- Tracing from this state, 9 of 15 succeeded (shifted starts 6/6).
+
+**Reflected in the library**
+- These plans (3 each for 30/0@12 and 30/1@12) were given `char_speed: 0x100`.
+- In actual matches they are used only when the speed of 2P's character ($10D007) is at least this.
+  - They are not used with slow characters such as character 3. Formation 30 at speed 12 still has no plan for slow characters.
+- All previous plans were checked in the character 3 state (no `char_speed` = $D0).
+  - With a faster character, the player reaches the waiting position earlier, so they are probably mostly usable. But no per-character check has been done.
+  - Other differences, such as shot speed, have not been checked either.
+- 2P in the MAME demo is also character 3. So the `char_speed: 0x100` plans have not been checked in MAME yet.
+
+## Formation 30 at speed 12 (Yan & Yanyan model, 2026-11-29)
+
+Record `20261129_171456.tssrec` is a model with Yan & Yanyan (character 3, $D0), the slowest of all characters. It is the same character as the simulator's 2P.
+- 18 of the 23 perfects at speed 12 could be traced in the simulator. With the earlier character 0 model it was 0 of 15.
+- Results compared in the MAME demo (directions 0 and 1 combined): 19/19, 19/20, 20/22. These were put first in 30/x@12.
+  - Now formation 30 at speed 12 has plans even for slow characters.
+  - After them come the plans for characters with speed $100 or more (the previous ones).
+- The speed 9 model was lower in MAME than the previous plan (19/22), so the previous plan was kept.
+
+## Formations 34 and 35 (human model, 2026-11-29)
+
+Made from record `20261129_170131.tssrec` (1P, direction 0, collecting the star coin).
+
+| Formation | Speed 9 | Speed 12 | Speed 15 | Speed 20 |
+|---|---|---|---|---|
+| 34 | 18/18 | 22/22 | 24/24 (no plan before) | 24/24 (previously 16/20) |
+| 35 | 23/23 | 22/22 (no plan before) | 22/23 | direction 0: 10/11 (previously 2/11), direction 1: previous plan kept 12/12 |
+
+- Counts are from the MAME demo (directions 0 and 1 combined).
+- 35 at speed 20 succeeds in only 4 of 6 shifted starts even in the simulator; a hard formation. There were hits in MAME too (4 of 23).
+
+## Formation 6 (human model, 2026-11-29)
+
+Made from record `20261129_172616.tssrec` (1P, Yan & Yanyan, direction 0, speeds 8, 9, 12, 15).
+- A fast method that detonates where the red zako first come close to each other (destroy the 1st or 5th at 85-91 F at speed 9, 46-50 F at 15).
+- Speed 8 is for formations right after the round starts.
+
+| Speed | New first plan (MAME, directions 0 and 1 combined) | Perfect | Previous first plan |
+|---|---|---|---|
+| 8 | 21/21 | 150 F | 18/18 (264 F) |
+| 9 | 26/26 | 141 F | 21/22 (249 F) |
+| 12 | 31/31 | 117 F | 21/22 (210 F) |
+| 15 | 27/27 | 93 F | no plan |
+
+The perfect came 90-110 frames earlier.
+
+## Formation 30 at speed 15 and formation 32 at speed 12 (Yan & Yanyan model, 2026-11-29)
+
+Made from record `20261129_174509.tssrec` (1P, Yan & Yanyan, direction 0).
+
+| Key | New first plan (MAME, directions 0 and 1 combined) | Previous first plan |
+|---|---|---|
+| 32/x@12 | 20/20 (also 19/19, 19/19, 18/18; collecting the star coin) | 11/16 (with hits) |
+| 30/x@15 | 22/22 (then the 18/24 plan) | 14/25 |
+
+- For formation 30 at speed 15, every model succeeded in the simulator (shifted starts 6/6). But in MAME, 7 of 8 were 15-75%, with many hits. Results vary widely for this formation.
+- Formation 30 was added to the default targets of "give up early on zako contact" (the default of `--zako-guard` is 15,25,30).
+  - With the 2nd plan (18/24, 7 hits), this mechanism was tested in the demo too: 43 of 58 were perfects with 0 hits (gave up 15 times).
+
+## All plans for speeds 8-20 (2026-11-29)
+
+**Making plans from plans at nearby speeds (tss_near_speed.py)**
+- Across formations 0-35, both directions and speeds 8-20, 594 keys had no plan usable in actual matches.
+- For each, plans at nearby speeds (up to 4, smallest difference first) were tried in the simulator in 2 ways:
+  - used as is.
+  - with frames scaled by "original speed / target speed" (the formation moves faster in proportion to speed).
+- Those succeeding in at least 5 of 6 shifted starts were kept, up to 3 in order of quality (source: "near-speed").
+- Plans were found for 580 keys.
+- In MAME (practice ROM demo), the first plan of all 580 keys was tried (887 attempts in total, 783 perfects).
+  - For the 43 keys below 80%, the 2nd and 3rd plans were tried too and the best put first.
+  - Some remain low: 13/0@10 (2/4), 21/0@18 (2/4), 21/1@18 (2/3), 29/0@19 (1/3), 7/1@16 (3/4).
+  - The counts are small (1-5 per key), so these are rough.
+
+```bash
+python3 tss_near_speed.py run --rom twinspri.zip --bios neogeo.zip -o near.json --jobs 4
+python3 tss_near_speed.py merge near.json
+```
+
+**The 14 keys that could not be made from nearby speeds were made from human models**
+- Made from record `20261129_182323.tssrec` (Yan & Yanyan).
+- MAME results (directions 0 and 1 combined):
+
+| Key | MAME |
+|---|---|
+| 3/x@14 | 30/30 |
+| 3/x@15 | 35/35 |
+| 3/x@17 | 29/30 |
+| 3/x@18 | 38/38 |
+| 3/x@19 | 33/33 |
+| 3/x@20 | 35/35 |
+| 6/x@15 | 24/24 (added as the 2nd) |
+| 6/x@20 | 27/27 |
+| 13/x@11 | 18/18 |
+| 21/x@16 | 20/20 |
+| 25/x@19 | 22/22 |
+
+**With this, every key of formations 0-35, both directions and speeds 8-20 has a plan usable in actual matches.**
+
+The "dodge and return" table was also rebuilt for the keys whose plans changed (595).
+
+**Retrying the 19 keys with low success rates (MAME, 5-14 attempts per key, 2026-11-29)**
+- 16 keys were nearly 100% with more attempts (the earlier low values were due to few attempts).
+- For 26/1@15 the 2nd plan was better, so it was put first (14/14; the previous first was 11/12 with 2 hits).
+- The 3 keys that stayed low were remade from a human model (record `20261129_191330.tssrec`, Yan & Yanyan).
+
+| Key | New first plan (MAME, direction 0 / direction 1) | Previous first plan |
+|---|---|---|
+| 21/x@18 | 10/10 / 11/11 | 6/8 / 4/9 |
+| 29/x@19 | 9/9 / 10/10 | 2/9 / — |
+
+## Judging missed zako, and movement after giving up the perfect (2026-11-29)
+
+**No firing without a target (Agent.has_target in tss_p2_agent.py)**
+- When not running a plan, the agent fires only when there is a shootable object directly above the player (up to the shot's reach), including objects that enter within 12 frames.
+- Shootable objects are zako, bubbles, orbs, reapers, sent attacks and bosses.
+- This prevents shots fired between formations from hitting the next formation.
+
+**Judging missed zako (_perfect_lost in tss_perfect_play.py)**
+
+The perfect condition is "destroyed by explosions + 1 = appeared". While running a plan, it is judged impossible when either of these happens:
+1. 2 or more zako disappeared other than by the chain (destroyed by shots, left the screen).
+2. After detonation, no zako is destroyed by the chain for 45 frames, yet zako remain (or are still coming).
+
+Once judged, the plan is abandoned and normal movement resumes ("perfect impossible ... back to normal play" is shown).
+- Normal movement gives top priority to avoiding dangerous things (including remaining formation zako).
+- If safe, it moves under remaining zako and fires (fires only when there is a target).
+
+**Checks**
+- Simulator: among 200 successful plans, 0 were wrongly given up. All 42 deliberately failed runs were detected (median 47 frames before the formation ended).
+- Actual matches in MAME (700 seconds): the judgement triggered in 17 of 99 plans and normal movement resumed. 0 errors.
+
+## Checking whether the star coin was collected, and going to get it (formations 32-39, 2026-11-29)
+
+**Checking collection**
+- For each plan, the frame the star coin is collected in the simulator was found and put into the library as `star_by` (263 plans).
+  - It is the latest frame among the 6 shifted starts. The spread was a median of 3 frames.
+- In actual matches, from frame 12 after the formation appears, while the star coin has not been collected ($10D510 = 0), the perfect is given up and normal movement resumes when:
+  - there is no star coin (did not appear, collected on the points face, left the screen).
+  - it has not been collected 10 frames past `star_by`, and "going to get it" below cannot reach it either.
+- Checked in the MAME demo:
+  - Normal plans: 40/40 perfects, 0 give-ups.
+  - Plans deliberately shifted so the star coin cannot be collected: gave up at once.
+
+**Star coin movement (confirmed in the simulator)**
+- For about 50 frames after the formation appears, it is being carried (state 2).
+- After that it moves diagonally at 1 dot/frame ($80 in each direction) and bounces off walls. After more than 5 bounces it leaves and disappears.
+- The face (points / star) switches every 40 frames (about frames 41-80 star, 81-120 points, 121-160 star, ...).
+
+**Going to get it**
+- It works when:
+  - it has not been collected 10 frames past `star_by`.
+  - the player dodged midway through the plan (left the plan's path).
+- The coin's position, movement and bounces, and when the face switches (every 40 frames from a seen switch), are looked ahead 220 frames.
+- The player heads to the earliest reachable position while on the star face (avoiding just after and just before a switch).
+- It does not come closer than 12 dots to a coin on the points face (choosing a direction by looking 6 frames ahead), because collecting it on the points face does not pop the bubbles.
+- Once collected, it returns to the rest of the plan.
+- When something dangerous is near, the dodge/abandon judgement takes priority.
+- Tried in the MAME demo with deliberately shifted plans: the star coin was collected in 33 of 44 attempts.
+  - Before the measure of not approaching the points face, it was 21 of 84.
+
+## Checking the HP of shot targets (2026-11-29)
+
+A mechanism for formation zako that come out with reduced HP, e.g. early in stage 1.
+
+**Finding shot targets (tss_shot_targets.py)**
+- Plans were run frame by frame in the simulator, and for each shot the following was recorded:
+  - the frame it was fired
+  - the zako hit (number in order of appearance)
+  - the HP before the hit
+  - whether it is a bubble-popping shot
+- These were put into all library plans (2,753) as `shot_targets`.
+- Shots fired at close range that hit within the frame they appear are counted too.
+
+```bash
+python3 tss_shot_targets.py build --rom twinspri.zip --bios neogeo.zip --jobs 4
+```
+
+After adding plans to the library, run it again (only plans without `shot_targets` are processed).
+
+**Check at run time**
+
+When the plan is about to fire a shot, the zako targeted by that shot is examined, and the shot is not fired when:
+- the zako is already gone.
+- it is a bubble-popping shot but the bubble is already gone.
+- the zako's HP is already at or below "the HP before the plan's hit − 1" (the target HP after the shot).
+
+When a shot is skipped, "skip the shot at zako #..." is shown.
+
+**Check (simulator, 120 plans)**
+
+| Condition | Without check | With check |
+|---|---|---|
+| normal HP | 120/120 | 120/120 |
+| HP of appearing zako reduced by 1 | 75/120 | **103/120** |
+
+(How much HP is actually reduced early in stage 1 has not been checked yet. In the simulator, all zako were reduced by 1)
+
+## Per-character checks (2026-11-29)
+
+**Simulator starting states per character (perfect/char_bases/base_c<number>.tssrec)**
+- States where 2P is that character were chosen from records, meeting these conditions:
+  - at a frame boundary (program counter $492A)
+  - 2P's player in the normal state ($105940 = 1)
+  - a formation has already started ($10D509 ≠ $FF)
+- 2P is switched to human control ($10597A = 1).
+- Available now: characters 1, 2, 3, 4, 6, 7, 8, 10, 11, 12. For 0, 5, 9 there are no records of 2P in such a state yet.
+- At first, states in the middle of a frame or at the start of a round (no formation chosen yet) were chosen, so inputs had no effect or no formation appeared. They were rechosen with the conditions above.
+
+**How it is checked (tss_char_check.py run)**
+- For each key, usable plans are tried in order (up to 4).
+- If one succeeds from the unshifted start, it is also tried from starts shifted ±4 dots sideways, and the number of successes (0-3) goes into the plan's `chars`.
+- Once a 3/3 plan is found, the rest of that key is not tried.
+
+**Filling missing keys (tss_char_check.py fill)**
+- For keys with no plan usable by that character, these were tried:
+  - plans not yet tried
+  - plans at nearby speeds that succeeded with that character (as is / time stretched)
+- Those succeeding 2/3 or more were added as dedicated to that character (`for_chars`) (394 plans).
+- For these, shot targets found with character 3 do not match, so the shot target check is not done (`shot_targets` is empty).
+
+**Selection in actual matches (PerfectPlayer.char_ok)**
+- 2P's character ($10D007) is checked.
+- For checked characters (1, 2, 4, 6, 7, 8, 10, 11, 12), only plans that succeeded 2/3 or more with that character are used. For keys without such a plan, the perfect is given up.
+- Character 3 and characters not yet checked (0, 5, 9) are as before.
+- Example: for 12/0@12, characters 2, 8, 11 have no usable plan, so the perfect is given up (a scene where the player was hit in test play).
+
+**Keys with no usable plan per character (out of all 938 keys)**
+
+| Character | 3 | 1 | 2 | 4 | 6 | 7 | 8 | 10 | 11 | 12 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| No plan | 0 | 1 | 4 | 9 | 5 | 3 | 3 | 9 | 35 | 13 |
+
+(Checked in the simulator only. 2P in the MAME demo is character 3, so other characters have not been checked in MAME yet)
+
+```bash
+python3 tss_char_check.py run --rom twinspri.zip --bios neogeo.zip --jobs 4
+python3 tss_char_check.py fill --rom twinspri.zip --bios neogeo.zip --jobs 4
+```
+
+After adding plans to the library, run `run` again.
+
+## Chasing and shooting remaining formation zako (Agent.chase_goal in tss_p2_agent.py, 2026-11-29)
+
+When not running a plan (no plan, after giving up a perfect, etc.), the player moves to positions from which remaining formation zako can be shot.
+- Target order: (1) zako that come within 24 dots of the player in the next 40 frames, (2) low zako (close to the player), (3) zako with little HP.
+- Firing position: 0x1C00 (28 dots) below the zako. Horizontally, aligned with where the zako will be after the frames the shot takes to reach it.
+- Zako below the lowest point the player can reach cannot be shot and are not targeted (just avoided).
+- Safety comes first, as before. The player heads to the firing position only when there is enough gap to objects (the same mechanism as the next formation's waiting position).
+- When there is a waiting position for the next formation (`--prep`), it takes priority.
+- `--no-chase` disables it (back to the previous version's "just move below zako above").
+- At the end, the statistics while not running a plan are shown as `[agent] normal play: {...}`.
+
+**Tests in MAME (AI vs CPU, two 600-second matches each)**
+
+| | Chase | `--no-chase` |
+|---|---|---|
+| share of time with zako remaining while not running a plan | **28-29%** | 41% |
+| of which, share of time standing still | **40-43%** | 64-69% |
+| hits while not running a plan | 2 | 0 |
+| hits during plans | 8 | 7 |
+| perfects | 86/137 (63%) | 89/147 (61%) |
+
+- Remaining zako are cleared faster: the time zako remain fell to about two thirds, and the time spent standing still and firing fell sharply.
+- There were 2 hits while not running a plan with chasing (in 1 of the 2 matches). With few matches the difference is unclear, but it may be getting too close.
+
+### Causes of hits and what was fixed (2026-11-29)
+
+The 30 frames before a hit are now shown (`[hurt] ...`), and this was investigated in MAME.
+1. **Right after returning from a plan, the player stood still with an old move (main cause)**
+   - While running a plan, normal movement (decide) is not called.
+   - On the first 1-2 frames after returning, the remainder of the move chosen before the plan was used as is, without lookahead.
+   - In the case found, right after giving up a perfect the player stayed still and was hit by a zako coming down toward it.
+   - Now, if decide has not been called for more than 3 frames, the move is chosen again on the first frame (`RESUME_GAP`).
+2. **Chasing zako coming down toward the player**
+   - The target was where the descending zako would be, which put the target on that zako's path.
+   - Now zako that come down fast toward the player are not chased and are left to avoidance (`CHASE_DIVE`).
+3. **Moves toward the target lost on "room to the edge"**
+   - Move candidates are compared at "where holding for 24 frames ends up", so directions toward a target near the edge were treated as going all the way to the wall and not chosen.
+   - Now directions toward the target are compared by "the room at the target position", since the player stops at the target.
+   - With this, the time standing still near remaining zako fell from about 40% to about 20% of the time zako remain.
+
+In 20 MAME matches after the fixes (600 seconds each), there was 1 hit while not running a plan.
+- It was a scene right after returning from a plan, surrounded by a fast attack (about 7 dots per frame) and zako. The lookahead had judged it would not hit.
+
+## Luring parabolic attacks to the screen edge (Agent.observe / lure_goal, 2026-11-30)
+
+**How sent attacks aim, as confirmed in the simulator**
+- 60 states where an attack is stopped and waiting were taken from match records. Only the player's X was changed (left edge, center, right edge) and the game was advanced 160 frames.
+- **All attacks of kinds 10 and 11 aim at the player's X.** Moving the player from the left edge to the right edge moves the attack's path by about 100 dots too, and it crosses the player's height at nearly the player's X (the random offset per attack is mostly ±12 dots).
+- For kind 12, only 7 of 17 changed movement with the player's X.
+- **The aim is decided at the frame the attack launches.**
+  - An attack waits 27 runs (game logic runs; 297 of 366 in MAME) after appearing, then launches in a parabola.
+  - If the player moves before launch, the landing position moves accordingly. Moving after launch does not change the landing position.
+- Attacks the previous version treated as "flying straight" were actually parabolic too (constant horizontal speed, vertical speed decreasing by the same amount every frame).
+- **So being at the edge only at the moment of launch diverts the landing position to the edge.** After that the player is free to move.
+
+**Behaviour** (`--no-lure` disables it)
+1. `observe` (every frame, also while running plans): records the frame each attack appeared and launched, and the player's X at launch (= the landing column).
+2. When not running a plan, once the time until the next launch is at most "time to reach the nearer edge + 6", head to 10 dots inside the edge. Until then, do other things such as chasing remaining zako.
+3. For 140 runs after launch, move to the position farthest from the landing column (no movement if already 28 dots or more away).
+4. Safety comes first, as always. The priority is "next formation's waiting position (`--prep`) -> luring / moving away -> chasing remaining zako".
+
+**Tests in MAME (AI vs CPU, four 600-second matches each)**
+
+| | Lure | `--no-lure` |
+|---|---|---|
+| at launch, aimed X within 16 dots of the edge | **25-37%** | 6-15% |
+| when attacks cross the player's height, within 16 dots of the player | **12%** (2 matches) | 20% (2 matches) |
+| frames with an attack within 16 dots of the player (while not running a plan) | **96** | 194 |
+| perfects | **187/266 (70%)** | 179/278 (64%) |
+| plans abandoned for attacks | **24** | 34 |
+| hits during plans | 13 | 10 |
+| hits while not running a plan | 0 | 0 |
+
+- Landing positions moved to the edges, and the time attacks spent nearby roughly halved. Plans abandoned for attacks decreased, and the perfect rate rose by about 6 points.
+- Hits during plans are slightly more, but within the variation between matches (1-6 per match).
+- Attacks that launch while a plan is running aim at the plan position (the player cannot move midway through a plan). The gap between formations is only 21-23 frames, shorter than the 27 runs until launch, so attacks that appear near the end of one formation launch during the next plan.
+- Luring of reapers has not been made yet.
+
+**Debug display**: with the environment variable `TSS_ATT_LOG=1`, the positions of sent attacks (`[att]`) and how moves are chosen while luring (`[lure]`) are shown. The `[agent] normal play: {...}` at the end of a match includes the number of launches (launch), of which aimed at an edge (launch_edge), the number crossing the player's height (cross / cross_near16 / cross_near32), and the distribution of runs from appearance to launch (wait).
+
+## Diverting the aim of attacks launching midway through a plan (PerfectPlayer._aim_check / _aim_plan, 2026-11-30)
+
+The gap between formations (21-23 frames) is shorter than the time from an attack's appearance to its launch (27 runs), so many attacks launch midway through a plan and aim at the plan position.
+In 8 MAME matches, 53 of the 58 plans abandoned for attacks were due to these parabolic attacks (kinds 10-12).
+
+**How the launch speed is decided, as confirmed in the simulator** (in recorded states, only the player position was changed, 5x2 ways)
+- Horizontal speed = (aimed X − current X) / T. T is fixed per attack, about 50-80 frames.
+- Vertical speed does not depend on the player position. Gravity is set so that it reaches the player's height after T frames.
+- So if the player X at launch is off by d, the attack X τ frames after launch is off by d × τ / T (d at τ = T).
+
+**Behaviour** (while running a plan; `--no-aim-dodge` disables it)
+1. When an attack appears (including those that appear before the plan starts and launch midway), look ahead once with the game's routines, continuing the plan as is, until 110 frames after launch. This gives the player's path and the attack's path.
+2. If the attack comes within 20 dots of the player, check the sideways shifts (left, right, up-left, up-right) allowed by the dodge table (`tss_dodge.py`) of 10 or 20 frames that finish at the moment of launch. Recompute the attack's path with the formula above and choose the one that gets farthest away.
+   - Only shifts that end up 20 dots or more away and at least 6 dots farther than without shifting are used.
+3. Press that direction from k frames before launch (no shots), then return to the plan. The display is `attack (slot N) launching at t=... would come ... dots near the plan (after shifting: ... dots): shift L for 20 frames`.
+- Attacks with fewer than 11 runs left before launch (no time to shift) are left alone and handled by the existing "dodge and return to the plan".
+
+**Tests in MAME (AI vs CPU, 600-second matches)**
+
+Closest actual distance of attacks predicted to come near the plan position (2 matches each):
+
+| | Shifted (55) | Prediction only, no shift (53) |
+|---|---|---|
+| median closest distance | **28 dots** | 19 dots |
+| came within 12 dots | **3** | 6 |
+| came within 20 dots | **18** | 28 |
+
+Overall (4 matches each):
+
+| | Shift | No shift |
+|---|---|---|
+| perfects | 192/297 (65%) | 200/319 (63%) |
+| plans abandoned for attacks | **27** | 32 |
+| hits during plans | **14** | 23 |
+
+- Hits during plans fell by about 40%. The difference in perfect rate is within the variation.
+- The prediction said that after shifting the attack would be 28-60 dots away. In reality it sometimes is not that far. This seems to be because the movement returning to the plan after shifting is estimated simply as "return to the original path in the same time".
+- The lookahead is once per attack (130 frames). There were 0 errors during matches. Frames where thinking was not in time rose slightly, from 3-4% without shifting to 4-5%.
+
+## Predicting reaper arrival (tss_p2_agent.death_arrival, 2026-11-30)
+
+For each reaper, this computes **whether it reaches the player if the player stays at the current position, and if so after how many frames**.
+`Agent.observe` computes it every frame (also while running plans) and puts it in `agent.death_info`. `--death-log` shows it.
+
+**Usage** (when calling from other code)
+
+```python
+info = death_arrival(state)                  # staying at the current position
+info = death_arrival(state, me=(x, y))       # staying at (x, y)
+for d, r in zip(state.deaths, info):
+    r["hit_t"]    # first frame of arrival (1 = next frame). None if it does not reach
+    r["min_gap"]  # box gap at closest approach (internal units; 0 or less is overlap), r["min_t"] is that frame
+    r["exit_t"]   # frame it leaves the field and disappears (None if not within 600 frames)
+```
+
+**How it is computed**
+- Reaper movement is reproduced by `predict_deaths` (made by reading the game's routines).
+  - Every frame, it turns by the turn speed toward the player (heading rounded to 32 directions) and advances by the movement speed.
+  - Turn and movement speeds increase every 120 frames and each time a reaper disappears, and are shared among reapers.
+  - Leaving the field makes it disappear.
+- Reaching is decided by whether the hitboxes of the reaper and the player (computed from the sprite list table P ROM $040000) overlap.
+- The time unit is game logic runs. Without slowdown, it is the same as screen frames.
+- **While the whole game is stopped ($10BB40 = 1), reapers do not move either.**
+  - This lasts 35 game logic runs (46-47 screen frames). It was the same in all 14 cases in MAME records.
+  - The runs since the stop began are counted, and the reaper is kept still for the remainder in the prediction.
+  - When $10BB40 = 3 (end of round), it is treated as not reaching.
+- Checking 600 frames ahead takes 1-3 ms for 1-3 reapers.
+
+**Comparison with the game's routines**
+- States with reapers were taken from records of 2 MAME matches.
+- The game was advanced 400 frames in the simulator (player pressing nothing) and compared with the prediction.
+- States where the player was deflected by other objects and states where the round ended were excluded (173 states).
+
+| | States |
+|---|---|
+| predicted to reach, and reached in the game | **163 (all arrival frames matched)** |
+| predicted to reach, but the reaper disappeared first | 24 |
+| reached in the game but predicted not to | **0** |
+| neither | 5 |
+
+The reasons for the 24 "the reaper disappeared first" are as follows; they cannot be known by prediction.
+- The whole game stopped afterwards. This starts with the opponent's action and cannot be known in advance. Once, when the stop ended, the reaper turned into another object and disappeared (seen only once; the reason is not yet known).
+- A shot the player had already fired destroyed a reaper with 1 HP left.
+
+## Not starting a plan if a reaper would reach the player midway (PerfectPlayer._death_check, 2026-11-30)
+
+When a formation starts and there is a reaper on your field, the following is checked before starting the plan (`--no-death-check` disables it).
+
+1. **The plan's path**: `tss_plan_paths.py` runs every library plan in the simulator and writes the player position every 2 frames to `perfect/tss_plan_paths.json` (938 keys, 4 MB).
+   - At plan start the player may be away from the waiting position. So the player is assumed to approach the path from the current position at the player's speed (per character).
+   - Plans without a path are assumed to stay at the plan's start position.
+2. **Reaper movement**: this path is passed to `death_arrival` as `me_path`. The reaper turns toward the moving player as it advances. Periods when the whole game is stopped ($10BB40) are accounted for.
+3. If the box gap between the reaper and the player falls to 4 dots or less before the formation ends (+20 frames), **the plan is not started**.
+   - The display is `a reaper (slot 1) would reach the player at t=51 along the plan's path ... — do not start the plan, stay safe instead`.
+   - After that, normal movement takes over (avoid reapers, lure sent attacks to the edge, chase and shoot remaining formation zako).
+- Reapers that newly appear midway through a plan are handled as before with "dodge and return to the plan" and "abandon if dangerous".
+
+**Check in the simulator** (in states from MAME records with reapers, a formation was started and the plan run to the end, then compared with the prediction)
+
+| | States |
+|---|---|
+| predicted to reach, and actually reached | **70** (predictions 2-10 frames early, due to the 4-dot margin) |
+| predicted to reach, but did not | 13 |
+| predicted not to reach, but reached | **1** |
+| neither | 20 |
+
+(16 states where the player hit something other than a reaper were excluded)
+
+**Check against records**: in match records with reapers (without this check), formations started 5 times while a reaper was present.
+- With this check, 4 of them would have been judged not to start.
+- The 1 plan actually started (25/1@15) was abandoned at frame 12 when the reaper came within 14 dots. This check predicts "reaches at frame 3" and would not start it.
+
+**MAME matches**: no reaper appeared in 4 matches of 900 seconds (reapers are rare in AI vs CPU). So there is no example yet of this check working in an actual match. 0 errors.
+
+When you add or change library plans, rebuild the paths (keys whose plan contents changed do not use the path and are judged at the start position):
+
+```bash
+python3 tss_plan_paths.py build --rom twinspri.zip --bios neogeo.zip --jobs 4 --redo
+```
+
+## Plans added from human records of characters 1 and 2 (2026-11-30)
+
+From records `20261130_223454.tssrec` (1P: character 1) and `20261130_223657.tssrec` (1P: character 2), plans were made for keys that had no usable plan.
+- They were checked by tracing the human's movement from that character's simulator starting state (perfect/char_bases/base_c1, base_c2) (tried with 6 shifted starts).
+- Mirroring was tried too.
+
+| Key | Record | Traced successfully (perfects) | Plans added to the library |
+|---|---|---|---|
+| 22/1@8 (character 1) | mirror of 22/0@8 | 4/4 (6/6, 4/6, 5/6, 6/6) | 3 |
+| 22/0@8 | same | 4/4 (all 6/6) | 3 |
+| 13/0@8, 13/1@8 (character 2) | both directions (including mirrored) | 3/4 | 3 each |
+| 21/0@19, 21/1@19 (character 2) | both directions (including mirrored) | 8/10 | 3 each |
+
+The 18 added plans were also checked from other characters' starting states, and the success counts were put in `chars`.
+- They are not used for characters not yet checked (0, 5, 9) that are slower than the character the plan was made with (`char_speed`).
+- No shot target check (`shot_targets`), since these plans were not made with character 3.
+- The paths used for the reaper check were rebuilt from the starting state of the character the plan was made with.
+
+**Number of keys with no usable plan** (perfect/no_plan_by_char.md)
+
+| Character | 3 | 1 | 2 | 4 | 6 | 7 | 8 | 10 | 11 | 12 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| before | 0 | 1 | 4 | 9 | 5 | 3 | 3 | 9 | 35 | 13 |
+| now | 0 | **0** | **0** | 6 | 4 | 2 | **0** | 6 | 33 | 12 |
+
+## Player speed and shot speed (P ROM tables, tss_speeds.py, 2026-11-30)
+
+The P ROM has two tables side by side, per character ($10C007 / $10D007, 0-12). Both are 4 bytes per character: words for (normal, after touching a formation).
+
+| Table | Address | Read at |
+|---|---|---|
+| player speed | $0E4CE | $01CC8C, $021542 (added to the internal coordinates every frame; diagonals add to both X and Y) |
+| shot speed | $0E502 | $025330 (upward speed when a shot is fired, shot object +$0C) |
+
+- After touching a formation (player object +$78 = 1; $105978 for 2P), the second value is used.
+- The values (internal units/frame, $80 = 1 dot) are in tss_speeds.py.
+  - The normal player speeds all matched the values measured from MAME records so far.
+  - Character 5 is $140 / $90 (previously unknown).
+
+**Reflected in the agent**
+- `Agent` (tss_p2_agent.py): with RAM available, the player speed and shot speed are decided from the tables every frame (by character and whether after touching a formation).
+  - Used for positions to chase remaining zako (frames for the shot to reach) and for the timing of luring to the edge.
+  - Previously, a value learned from movement and character 3's shot speed ($2C0) were used.
+- `PerfectPlayer` (tss_perfect_play.py): the current player speed (the slower one after touching a formation) is used in:
+  - the calculation for getting the star coin, the speed of approaching the path in the reaper check, and the size of the shift for diverting aim.
+  - dodging without --rom (previously fixed at $D0).
+- The speed comparison when selecting plans (char_ok) still uses the normal values. Character 5 uses plans if it is not slower than the character the plan was made with (previously its speed was unknown and all plans were used).
+- With --rom, the ROM tables are compared with the values in tss_speeds.py at startup. If they differ, the ROM values are used and a warning is shown.
+
+## Plans added from human records of characters 4 and 6 (2026-11-30)
+
+Plans were made from records `20261130_224124.tssrec` (1P: character 4) and `20261130_225029.tssrec` (1P: character 6) and added.
+- 50 plans for 18 keys were added (the 3 with the most successes per key, including mirrored).
+- They were checked with other characters too, and the success counts were put in `chars`.
+- The paths used for the reaper check were made from the starting state of the character the plan was made with.
+
+| Character | 3 | 1 | 2 | 4 | 6 | 7 | 8 | 10 | 11 | 12 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| keys with no plan (11-29) | 0 | 1 | 4 | 9 | 5 | 3 | 3 | 9 | 35 | 13 |
+| now | 0 | 0 | 0 | **2** | **0** | **0** | 0 | **3** | 30 | 11 |
+
+The remaining 2 keys of character 4 (19/0, 29/0) are speed 9 formations. The records had 19/0@19 and 29/0@14, so they were not filled.
+
+## Characters 0 and 10 (2026-11-30)
+
+- The speed tables are the same (player $100 / $80, shot $300 / $200).
+- The program has 4 branches specific to character 10 ($2496C, $24A30, $27CEC, $2614A). The first 3 seem to be appearance, such as the color of created objects (+$20 = $E1). $2614A sets $x048 to 0 (7 otherwise). What that value is is not yet known.
+- In the simulator, the 40 keys usable by character 10 were run from character 10's starting state, and compared every frame with the same run with only the character number set to 0 (player position, life, bombs, charge gauge, field objects, shots, 2P-side values $10D000-$10D0FF).
+  - **All 40 keys were completely identical to the end.**
+- So character 0 should be able to use the plans checked with character 10 (the "10" in chars) as is.
+- However, this check only changed the character number midway through a round. Whether values decided by the character at the start of a round differ has not been checked (there is no starting state for character 0).
+
+## Plans added from human records and records of slower characters (characters 0, 4, 7, 11, 12, 2026-11-30)
+
+- Character 0 (record 20261130_231744): 6 keys such as 29/1@8, 31/0@10, 31/0@11. There is no starting state for character 0, so they were traced from the starting state of character 10, which has the same performance.
+- Character 4 (record 20261130_230847): 19/0, 29/0 (and mirrored).
+- Character 7 (record 20261130_225941): 15/0@8, 15/1@8.
+- Character 11 (record 20261130_232315): 17 keys of formations 4, 10, 12.
+- **Plans for characters 11 and 12 made from records of characters slower in both movement and shots**
+  - Slower than character 11 are 0, 1, 3, 4, 5, 6, 7, 8, 9, 10; the same for character 12. Compared with the ROM speed tables.
+  - Perfects of keys without plans and their mirrors were searched in all records so far (51, including 44 deleted records recovered from the git history).
+  - The human's movement was traced from the starting states of characters 11 and 12 (`human`). When tracing failed, plans were searched using the human's method as a hint, aligning hit frames (`human+plan`).
+  - Character 11: 102 plans for 22 keys; character 12: 20 plans for 7 keys. The 3 with the most successes per key were added.
+- All added plans were checked with other characters too and put in `chars`. The paths used for the reaper check were made from the starting state of the character the plan was made with.
+- Character 0 uses plans checked with character 10 (`PerfectPlayer.CHAR_ALIAS = {0: 10}`).
+
+**Keys with no usable plan** (perfect/no_plan_by_char.md)
+
+| Character | 3 | 0 | 1 | 2 | 4 | 6 | 7 | 8 | 10 | 11 | 12 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 11-29 | 0 | - | 1 | 4 | 9 | 5 | 3 | 3 | 9 | 35 | 13 |
+| now | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | **11** | **8** |
+
+## Formation 12: splitting by missed bubbles (tss_bubble12.py, 2026-11-30)
+
+In formation 12, the first 4 zako come with bubbles: red (durability 1, sprite color value +$83 = $22), yellow (2, $32), green (3, $42), blue (4, $52).
+- A zako's color is set by its durability: 1 red, 2 yellow, 3 green, 4 blue, 5 purple.
+- Every plan pops the 4 bubbles in about the first 100 frames, and about 200 frames later **detonates by destroying the red (1st)**.
+
+**What was investigated in the simulator** (for the 16 keys of 12/x plans in the library, bubble-popping shots were removed one at a time)
+- **If the red bubble remains, detonation is impossible and there is no perfect.** The plan does not re-fire at the red, and continues without the formation ending.
+- **If a non-red bubble remains, most still give a perfect.** The chain explosion from the detonation (10-30 frames after it) pops the bubble, and that zako joins the chain.
+- Moving to pop non-red bubbles was also tried. Continuing the plan as is gave more perfects.
+
+| Removed bubble | Without check: perfect / failed (hits) | With check: perfect / gave up / failed |
+|---|---|---|
+| 1st (red) | 5 / 11 (1) | 5 / 10 / 1 |
+| 2nd (yellow) | 8 / 6 (1) | 8 / 2 / 4 |
+| 3rd (green) | 13 / 3 | 13 / 0 / 3 |
+| 4th (blue) | 7 / 8 | 7 / 0 / 8 |
+
+("Failed" with the check: in actual matches, the missed-zako judgement `_perfect_lost` gives up afterwards. There were 0 hits)
+
+**Behaviour** (`--no-bubble12` disables it)
+- `tss_bubble12.py build` wrote the frames bubbles pop (`bubble_pops`) and the detonation frame (`trigger_at`) into the 12/x plans (110 plans).
+- While running a plan, if the red bubble remains 30 frames past the frame the plan should have popped it, the perfect is given up and normal movement (evasion, clearing remaining zako) resumes.
+  - The display is `bubble check at t=...: the red bubble (zako #1) was not popped ...`.
+- When a non-red bubble remains, the plan continues as is.
+- With `Bubble12.RECOVER = True`, the player goes to pop non-red bubbles (choosing directions at least 14 dots from zako). But in the test above it gave fewer perfects than continuing the plan, so it is not used by default.
+
+## Plans added from human records of characters 11 and 12 (2026-12-01)
+
+- Character 11 (record 20261201_034918): added 13/0, 13/0@10, 14/1@8, 21/1@15, 22/1, 28/1@8, 30/1@8, 35/0@8, etc. (44 plans, 20 keys).
+  - 13/0@8, 13/0 and 31/0@8, which could not be traced, were searched using the human's method as a hint (6 plans, 4 keys). 31/0@8 became usable. 13/1 (the mirror of 13/0) failed the character 11 check. 13/0@8 was not found.
+- Character 12 (record 20261201_040056): added 5/1@8, 12/0@8, 12/1, 21/0@10, 21/1@10, 29/0@10, 29/1@11, etc. (selected from 55 plans, 16 keys).
+  - 31/1 is a speed 9 formation, and the record had 31/1@11, so it was not filled.
+
+**Keys with no usable plan** (perfect/no_plan_by_char.md)
+
+| Character | 3 | 0 | 1 | 2 | 4 | 6 | 7 | 8 | 10 | 11 | 12 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 11-29 | 0 | - | 1 | 4 | 9 | 5 | 3 | 3 | 9 | 35 | 13 |
+| now | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | **2** (13/1, 13/0@8) | **1** (31/1) |
+
+## Formation 12: plans that do not move to the screen edge after popping all bubbles (investigation stage, 2026-12-01)
+
+- Most plans at speeds 8-13 come within 3 dots of the screen edge after popping the bubbles (they detonate from directly below the right-end column, X = $CE00). Plans at speed 14 and above stay 15-30 dots from the edge.
+- At speed 9, keeping the human plan's bubble popping (up to 150 F), the 2 later waiting positions and the detonation X were searched within a range away from the edge (720 combinations, f12edge.py in the scratchpad).
+  - 72 succeeded, and 46 of them stayed 32 dots or more from the edge in the later part.
+  - But robustness to start position offsets (25 variations of ±8 dots) was 4/25, weaker than the current plan (14/25).
+  - So they have not been put into the library yet.
+
+## Formation 12: a method that stays away from the edge, and switching on remaining bubbles (2026-12-01)
+
+**The human's method** (records 20261201_040056, 042530, 043258; characters 11, 12)
+- After popping the 4 bubbles, **detonate by destroying a later zako without a bubble (6th-8th in order of appearance)**.
+- After popping the bubbles, the player stays 14-31 dots from the screen edge. Previous plans (speeds 8-13) came within 3 dots.
+- Plans at the recorded speeds 8, 9, 12, 15, 20 were traced from character 3's starting state. For speeds without records (10, 11, 13, 14, 16-19), plans at nearby speeds were time-stretched (all 6/6).
+- These were marked `edge_safe` and put first in 12/x (78 plans).
+- For most characters, these plans are chosen for 12/x. The distance to the edge is 14-28 dots.
+
+**Splitting by missed bubbles** (tss_bubble12.Bubble12)
+- This method tends to fail if even one bubble remains.
+- So if a non-red bubble remains 20 frames past the frame the bubbles should all have been popped, the plan switches midway to the earlier plan (same key, usable by this character). The earlier plans join the chain more easily with a bubble remaining.
+- If the red bubble remains, the perfect is given up (with either plan, the red does not join the chain and it fails).
+
+Test in the simulator (16 keys of edge-avoiding plans, bubble-popping shots removed one at a time):
+
+| Removed bubble | No switching: perfect / hit | With switching: perfect / gave up / hit |
+|---|---|---|
+| 1st (red) | 0 / 6 | 3 / 13 / 0 |
+| 2nd (yellow) | 3 / 5 | 8 / 1 / 0 |
+| 3rd (green) | 8 / 0 | 12 / 0 / 0 |
+| 4th (blue) | 1 / 0 | 8 / 0 / 0 |
+
+- Earlier it was written that "the red is the zako used for detonation"; that was wrong. In every plan, detonation uses a later zako without a bubble. A remaining red bubble causes failure because the red does not join the chain.
+- In actual matches, formation 12 has not appeared yet, so the switching has not been tried.
+
+## Formation 13: a method for slow formations (detonating with the 4th, 2026-12-01)
+
+- In record 20261201_043258 (character 11), 13/0@8 and 13/1@8 detonate by destroying the 4th around frame 220. The previous method detonates by destroying the 1st around frame 190.
+- Time-stretching the speed 8 plan, it succeeds up to speed 11 and fails at speed 12 (the 1st-detonation plan works up to speed 9).
+- Usable with characters 1, 2, 4, 6, 7, 8, 11, 12. Not usable with characters 5, 9, 10. When the detonation is missed, zako come within 4-15 dots, not much different from the previous method (7-11 dots).
+- Both methods were kept, and the choice is made by the per-character check results. Character 11 can now use 13/0@8 and 13/1 because of this method.
+
+## Characters 5 and 9 (2026-12-01)
+
+- There are no records of 2P playing characters 5 or 9 (no one controlled 2P), so their starting states were made from character 10's starting state with only the character number rewritten (perfect/char_bases/base_c5, base_c9).
+  - It was confirmed that the player speed (5: $140, 9: $100) and shot speed (5: $300, 9: $380) follow the ROM tables.
+- Plans were checked (tss_char_check.py run / fill), and missing keys were made using human methods in the records (57 files) as hints (58 plans).
+- 5 and 9 were added to `CHECKED_CHARS`.
+
+**Keys with no usable plan** (perfect/no_plan_by_char.md)
+
+| Character | 3 | 0 | 1 | 2 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 11-29 | 0 | - | 1 | 4 | 9 | - | 5 | 3 | 3 | - | 9 | 35 | 13 |
+| now | 0 | 0 | 0 | 0 | 0 | **8** | 0 | 0 | 0 | **15** | 0 | 0 | 0 |
+
+## Measures against real-time delays and hits (2026-12-03)
+
+The causes of the 5 hits 2P took in the 2026-12-03 test play (against Ria Til, 3 rounds) were investigated and fixed as follows.
+
+1. **The rescue lookahead delayed replies** (main cause of hits 1-3). The rescue that looks ahead to the end of the formation before aborting took 184-612 ms
+   each time. MAME's Lua waits for a reply only until `py_timeout` (0.05 s), so meanwhile it proceeded with the previous input, and input
+   stopped for 6 or more frames.
+   -> Added `--frame-budget` (default 0.03 s). The rescue checks up to this time per frame; if not finished, and the hit when following the plan is more than
+   6 frames away, it continues the plan for one frame and checks the remaining candidates on the next frame (up to 0.6 s in total).
+   `--frame-budget 0` is the same as before (no limit; for tests where the game waits for replies).
+2. **Attacks falling fast straight down were noticed late** (hit 2). They were not judged dangerous until 40 dots (about 6 frames before).
+   -> `--danger both` (default): in addition to within 40 dots, an attack that comes within 14 dots within 24 frames at its current movement is also dangerous.
+   After noticing, lookahead checks whether continuing the plan gets hit, so the plan is not abandoned for attacks that do not hit.
+   `--danger dist` is the same as before.
+3. **Mashing while stunned was slow** (hits 4 and 5; the next attack came while stunned). A stun (player state 6) is shortened by
+   4 frames per newly pressed button, but previously only the shot button was pressed 3 times every 6 frames.
+   -> While stunned, "up, left, A" and "down, right" are pressed alternately every frame (bomb is not pressed, since it would fire at the moment of recovery).
+   Simulator comparison (a stun with 177 remaining): nothing 55 frames (hit again meanwhile), this pattern 16 frames.
+   The usual lookahead is also skipped while stunned. `--no-stun-mash` disables it.
+4. **After the sideways move that diverts aim, the return was delayed and the player touched a zako** (hit 3).
+   -> The safety check of the sideways shift is also done with the shift extended by 4 frames (in case replies are late).
+
+MAME tests (vs Ria Til CPU, reply wait up to 0.05 s as on real hardware, 3 random seeds; values before the fixes in parentheses):
+
+| | Hits / 10 min | Rounds | Perfects by plans |
+|---|---|---|---|
+| seed 101 | 0.8 (12.6) | 11 wins 0 losses (8 wins 3 losses) | 93 (94) |
+| seed 202 | 2.5 (5.8) | 10 wins 0 losses (7 wins 1 loss) | 98 (89) |
+| seed 303 | 4.0 (5.2) | 9 wins 0 losses (10 wins 0 losses) | 97 (93) |
+| total | 2.4 (7.9) | 30 wins 0 losses (25 wins 4 losses) | 288 (276) |
+
+Stuns went from 7 (37 frames on average) to 1 (24 frames).
+
+## Reducing the number of lookaheads and the data handoff (tss_p2_agent.py, 2026-12-03)
+
+To reduce reply delays further, the lookahead of normal movement (when not running a plan) was changed as follows.
+
+1. **Stretch the replan interval when safe** (`Agent.REPLAN_SAFE` / `REPLAN_MID`). Previously 9 directions were looked ahead every 3 frames.
+   - If the previously chosen move really does not hit for 24 frames and the box gap is 12 dots or more, choose again every 6 frames;
+     if 6 dots or more, every 4 frames (otherwise every 3 frames as before; every frame when boxes get close).
+   - But when a new dangerous object (non-zako: reaper, sent attack, boss and its bullets, bubble, orb) appears,
+     or the goal position (next formation's waiting position, attack luring position, chased zako) moves more than 8 dots, choose again at once.
+   - In a test play record (12000 frames), lookaheads in normal movement fell from 1708 to 1145 (-33%), and lookahead candidates including the plan side from 18078 to 13010 (-28%).
+   - **2026-12-04: disabled by default** (`REPLAN_SAFE = 0`; every 3 frames as before). In MAME tests
+     (3 random seeds), hits per 10 minutes rose from 2.4 to 4.1-4.5, and reply delays did not fall as much as expected.
+2. **Pass RAM to worker processes through shared memory** (`--workers 2` or more). Previously the 64KB RAM was copied and sent per candidate
+   (about 590KB / frame for 9 candidates). Now it is put in shared memory once per frame.
+   One lookahead of 9 directions: 20.8 -> 15.8 ms with 2 worker processes, 17.3 -> 12.7 ms with 3 (about 30 ms without workers).
+3. **`--workers 1` is now treated the same as no workers**. One worker process cannot parallelize and is only slower due to the handoff
+   (35 ms vs 29.5 ms). With 4 or more CPU cores, about `--workers 3` is recommended.
+
+## Hits in the 2026-12-04 test play and what was fixed
+
+In a test play (against Ria Til), 2P was hit twice.
+
+### Contact with the boss (record 20261204_001811, frame 20275)
+
+The waiting position of the next formation's plan was in the path of a boss coming straight down. After the plan started, the danger was noticed and "dodge down for 20 frames
+and return to the plan" was chosen, but returning to the plan moved toward the top right (toward the boss), and with no escape at the bottom of the screen the player was hit.
+
+- **Verifying dodges** (`PerfectPlayer._verify_dodges`): the 24-frame lookahead for choosing a dodge assumed the player "stops" after dodging
+  (only the last 4 frames after returning to the plan were seen). Now, for each dodge candidate, the actual movement of dodging and returning to the plan
+  is looked ahead for "dodge length + 16 frames", and only those that do not get hit are chosen. Replaying this record, the
+  dodge-down option is discarded, and the plan is abandoned 36 frames before the contact, switching to normal evasion.
+- **Checking the boss** (`PerfectPlayer._boss_check`): before starting a plan, when the boss is on your field, the planned movement is
+  looked ahead to the formation end + 20 frames (at most 200 frames), and if the boxes of the boss body (kind 20) or damageable parts (21)
+  come within 6 dots of the player's box, the plan is not started (treated like the reaper check `_death_check`).
+  In this record, of the 4 plans while the boss was present, only the one that got hit is no longer started. `--no-boss-check` disables it.
+- When following the plan is predicted to get hit within 6 frames, the time-consuming rescue lookahead is skipped and normal evasion takes over at once.
+
+### Reaper and attack (record 20261204_003011, frame 41710)
+
+While the whole game was stopped for about 40 frames, every direction was predicted to "get hit after movement resumes", and every frame the lookahead went as far as
+moves that change direction midway (41 variations), delaying replies. The bomb decided right after movement resumed was input 3 frames late,
+on the same frame as the hit.
+
+- **While stopped** (`Agent.FREEZE_KEEP`): while neither the player nor objects move, a move chosen once (a sequence covering the rest of the stop and after movement resumes)
+  is used in order without lookahead, and chosen again only when fewer than 8 frames remain. Replaying this record, slow frames while stopped
+  (over 50 ms) went from 17 to 1.
+- **Advancing the move sequence**: the chosen move sequence is advanced by the number of game logic runs (`$10BB0A`), not the number of times `decide` was called
+  (on slowed-down frames and frames skipped due to late replies, the sequence had drifted from the game).
+- **Bomb decision** (`Agent.DANGER_BOMB`): bombing when every direction is predicted to get hit within 3 frames was changed to
+  within 5 frames (to cover reply delays). `--bomb-frames 3` is the same as before.
+
+MAME tests (2026-12-04; vs Ria Til CPU, reply wait up to 0.05 s, total of random seeds 101, 202, 303;
+values for the version before this chapter's fixes in parentheses; hits exclude the change of the life display at game start):
+
+| | Hits | Plans | Perfects by plans (success rate) | Frames with late replies | Bombs |
+|---|---|---|---|---|---|
+| this version | 9 (6) | 409 (459) | 252, 61.6% (288, 62.7%) | 2315 (4626) | 11 (12) |
+
+The boss check prevented starting a plan 12 times (out of 22 checks). With few hits, this test alone does not show a clear difference.
+
+## Breakdown of lookahead time, and speedups (2026-12-04)
+
+### Measurement
+
+Two test play records (20261204_001811, 20261204_003011; about 48000 frames in total) were replayed with the measuring build
+(`FS_PROFILE=1`; see README_fastsim.md).
+
+- About 96% of the time of frames where the agent thought was inside the C lookahead (`Core.run`). Of that, converting each frame's object list to Python
+  values was about 2%, calling the input functions 1-2%, and the rest 68000 execution. Outside C (Python evaluation, etc.) was about 4%.
+- One lookahead frame is about 20,000 68000 instructions, about 180 microseconds.
+- About 58% of the 68000 instructions are display processing (sorting objects into display order `$0021B0` 12%,
+  sprite display `$002FF0`-`$003F90` 40%, color processing `$004674`- 7%). Object processing itself (`$002238`) is
+  about 3%; there are also hit checks and the movement routines of each object.
+- Frames over 50 ms did on average 11-12 lookaheads per frame (about 300 frames' worth).
+
+### Changes
+
+1. **Cut off the lookahead of a candidate when it gets hit** (`STOP_ON_HIT`; `--no-stop-on-hit` disables it). In candidate evaluation
+   (`score_candidate`), the lookahead stops at the frame 2P's life drops. Evaluations of candidates that are not hit are exactly the same as before.
+   For candidates that are hit, the hit frame is the same, and minimum gap etc. become values up to the hit (only the order among candidates hit on the same frame
+   can change).
+2. **Stop checking the address after every instruction** (`_tss_fastsim.c`; see README_fastsim.md).
+3. **Pass inputs in bulk**: the candidate input sequence and 1P's input are passed as a sequence and an integer, not as Python functions.
+4. **Profile-guided build** (PGO): Linux only. It could not be used for the Windows `.pyd`.
+
+### Results
+
+Time of one evaluation of the 9 direction candidates (120 states chosen from these records, fastest of 5 runs):
+
+| | Ordinary states (every 97 frames) | Delay-prone states (frames over 30 ms in replay) |
+|---|---|---|
+| before | 35.2-35.8 ms | 37.3-38.6 ms |
+| 2 (no per-instruction address check) | 33.8-33.9 ms | 36.6-38.3 ms |
+| 2 + 4 (PGO) | 31.1-34.0 ms | 34.5-37.6 ms |
+| all of 1-4 | 29.0-30.6 ms | 30.2-30.7 ms |
+
+Replaying the 2 records (4 running at once, so slower than reality), frames over 50 ms went from 686 to 246 and from 347 to 118,
+and frames over 100 ms from 62 to 32 and from 50 to 33. The number of plans started (99 and 34) was the same.
+
+The Windows `.pyd` includes 1-3 but not 4 (PGO).
+Skipping the display processing in the lookahead could make it much faster still (not implemented; it needs confirmation that the results on 2P's field
+do not change).
+
+### Skipping display processing (2026-12-04, continuing the measurement above)
+
+The display processing, which made up about 60% of lookahead instructions, is now skipped in the lookahead (see "Skipping display processing" in README_fastsim.md;
+`--no-skip-display` disables it). The lookahead results are the same as without skipping.
+
+| | Ordinary states | Delay-prone states |
+|---|---|---|
+| all of 1-4 (previous version) | 29.2 ms | 30.0 ms |
+| + skipping display processing | 15.5 ms | 16.0 ms |
+
+The candidate evaluation results were exactly the same as the previous version for both sets of states. Replaying the 2 records (4 at once), frames over 50 ms
+went from 650 and 396 with the version before this chapter's changes to 41 and 38, and frames over 100 ms from 59 and 53 to
+11 and 1. The number of plans started (99 and 34) was the same.

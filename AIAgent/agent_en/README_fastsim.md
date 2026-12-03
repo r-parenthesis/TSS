@@ -1,0 +1,101 @@
+# Fast lookahead (tss_fastsim)
+
+A C extension module version of the agent's lookahead (`tss_sim.py`, which runs the 68000 with unicorn).
+68000 execution uses Musashi (MIT license; `fastsim_src/MUSASHI_README.txt`).
+Usage and results are the same as `tss_sim.GameSim`, and one lookahead (24 frames) is about 4-5 times faster.
+
+The ROMs are not included. Use your own `twinspri.zip` (and `neogeo.zip`).
+
+## Using it on Windows (64-bit)
+
+`tss_agent_perfect.zip` (the full agent set) already contains the fast version. In the extracted folder, do steps 2 and 3 below.
+`tss_fastsim_win64.zip` (the fast version only) is meant to be extracted **over** an existing agent folder. Extracting it alone into another folder
+does not give a working agent (`tss_speeds.py` and others are missing).
+
+
+1. Put the `.pyd` matching your Python version in the same folder as `tss_p2_agent.py`.
+
+   | Python | File |
+   |---|---|
+   | 3.10 | `_tss_fastsim.cp310-win_amd64.pyd` |
+   | 3.11 | `_tss_fastsim.cp311-win_amd64.pyd` |
+   | 3.12 | `_tss_fastsim.cp312-win_amd64.pyd` |
+   | 3.13 | `_tss_fastsim.cp313-win_amd64.pyd` |
+   | 3.14 | `_tss_fastsim.cp314-win_amd64.pyd` |
+   | 3.15 | `_tss_fastsim.cp315-win_amd64.pyd` |
+
+   These are for the 64-bit Python from python.org (they cannot be used with free-threaded Python).
+   `python --version` shows your version. You can put all of them there; only the matching one is loaded.
+
+2. Check that it works.
+
+   ```
+   python check_fastsim.py --rom twinspri.zip --bios neogeo.zip
+   ```
+
+   If `reference: 96/96 match` and `OK` are shown, it works correctly (same results as computed with the Linux version).
+   If unicorn is also installed, `--unicorn` also compares with the unicorn version.
+
+3. When the agent starts, it uses the fast version automatically (`[agent] lookahead: tss_fastsim.FastSim` is shown at startup).
+
+   ```
+   python tss_p2_agent.py --rom twinspri.zip --bios neogeo.zip --workers 3
+   ```
+
+   `--sim unicorn` uses the previous version, `--sim fast` uses only the fast version (error if missing).
+   If you use only the fast version, unicorn does not need to be installed.
+
+## Building it yourself
+
+- Linux / macOS: `python3 setup_fastsim.py build_ext --inplace`
+- Windows (with the Visual Studio C++ build tools): `python setup_fastsim.py build_ext --inplace`
+  (building with MSVC has not been tried)
+- Building for Windows from Linux (MinGW-w64): `sh build_fastsim_win.sh <extracted Windows Python> <e.g. 313> <output dir>`.
+  The Windows Python headers and DLL are in the NuGet `python` package (inside `tools/`).
+  The bundled `.pyd` files were made this way.
+- Profile-guided build (PGO; about 5-8% faster with gcc on Linux):
+  1. `FS_PGO=gen FS_PGO_DIR=$PWD/fastsim_pgo python3 setup_fastsim.py build_ext --inplace --force` builds the recording version
+  2. Run the agent or `check_fastsim.py` with that version (the execution profile is recorded in `fastsim_pgo/`)
+  3. Rebuild with `FS_PGO=use FS_PGO_DIR=$PWD/fastsim_pgo python3 setup_fastsim.py build_ext --inplace --force`
+
+  The bundled Windows `.pyd` files are built without PGO (the profile recorded on Linux could not be used by MinGW gcc
+  for `m68k_execute`, where most of the time is spent).
+- Measuring build: `FS_PROFILE=1 python3 setup_fastsim.py build_ext --inplace --force`. After `_tss_fastsim.prof_enable()`,
+  `prof_hist()` (instructions per address during lookahead; 4 bytes x 8M, indexed by address / 2) and `prof_stats()` (time spent in C) are available.
+  It counts every instruction, so it is slow.
+
+## How it works, and notes
+
+- Memory mapping, frame boundaries (`$00492A`, where the main flow waits for the next frame), how inputs are given,
+  and the recorded values (objects, player position, hitboxes, coin, bomb count, life) are the same as `tss_sim.py`.
+- The only difference from the unicorn version is the V flag of SR (a unicorn bug; the next instruction overwrites it, so behaviour is unaffected).
+  The workaround for unicorn's instruction bugs (`_MEMSHIFT_SITES` in `tss_sim.py`) is not needed.
+- At the frame boundary (`$00492A`), the "wait for the next frame" routine (`$0048EA`) and the call return address (`$F00000`),
+  an ILLEGAL instruction (`$4AFC`) is placed, only in the lookahead CPU's memory, and execution stops there (since 2026-12-04; previously the address
+  was checked after every instruction). What the original instructions did (leaving the `cmp.w`/`beq` wait loop, `moveq #0,d0`) is done
+  by the stop handler instead. Results are the same as before (checked with the 96 cases of `check_fastsim.py` and 1080 agent evaluations).
+  The instruction limit (`max_insn_per_frame`) is counted in clock cycles (assuming 12 cycles per instruction).
+- The inputs of `predict_run` (`p2_input` / `p1_input`) accept, besides functions, integer sequences (in order t = 1..) and integers (the same value throughout).
+  With sequences or integers, Python is not called during the lookahead.
+- `predict_run(..., stop_on_hit=True)` stops the lookahead at the frame where 2P's life (`$10D014`) drops.
+- **Skipping display processing** (`FastSim(..., skip_display=True)`; the default. Disable in the agent with `--no-skip-display`):
+  only in the lookahead CPU's memory, an RTS is placed at the entry of routines that exist only for the screen display (`tss_fastsim.SKIP_DISPLAY`).
+
+  | Address | Routine | Share of lookahead instructions |
+  |---|---|---|
+  | `$0021B0` | sorts objects into display order (the list at `$108500`) | about 12% |
+  | `$00307A` | sprite display (writes to the video hardware `$3C0000`) | about 40% (including callees) |
+  | `$002FE8` | transfer to the text layer (FIX) | about 5% |
+  | `$004744` | color calculation (color tables from `$109000`) | about 7% |
+
+  One lookahead becomes about 2 times faster (2.29 -> 1.16 ms for `check_fastsim.py`).
+  What was checked:
+  - On 814 states from 4 records of test plays and MAME tests, the lookahead results of 9 directions x 24 frames and 400 frames of random input
+    (object list, player position, hitboxes, coin, bomb count, life) were all identical to those without skipping.
+  - The only RAM differences were the display fields of objects (`+$14` to `+$35` of each object), the display order lists (`$108500`-, `$1082E8`),
+    the sprite display work area (`$108290`-`$10829D`), the text layer and color tables (`$10A000`-, `$109000`-), and the stack.
+    In the ROM, `$108290`-`$10829D` is read only by the display routines and debug display.
+  - `check_fastsim.py` compares the version without skipping against the reference file (which includes the whole RAM), and checks that the skipping version
+    gives the same lookahead results as the non-skipping one (`skip display: 96/96 same results`).
+- Musashi has one CPU per process. Several `FastSim` objects can be created in one process, but they do not run in parallel
+  (to run in parallel, use separate processes with `--workers` as before).
