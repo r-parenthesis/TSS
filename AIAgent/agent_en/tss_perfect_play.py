@@ -340,10 +340,24 @@ def load_library(path, style=None):
     return lib
 
 
+def plan_bits(c, tt):
+    """The plan input the agent returns in the state at time tt (frames since the plan start), and the controller frame u.
+    The returned input takes effect in the game from the next logic run (frame tt + 1). When plans were made and checked in the
+    simulator, the controller's frame-u input takes effect on frame u, so u = tt + 1 (PLAN_LEAD = 1) matches.
+    PLAN_LEAD = 0 is the behaviour up to 2026-12-04 (the plan runs one or more frames behind)"""
+    u = tt + PerfectPlayer.PLAN_LEAD
+    if u <= 0:
+        return 0, u
+    c.frame = u - 1
+    return c(u), u
+
+
 class PerfectPlayer:
     """Built into tss_p2_agent.Agent. Call step(state) every frame; returns input bits while running a plan,
     otherwise None (then the usual decide is used). pop_writes() is what MAME should write (for the demo)"""
 
+    # how many frames ahead the plan input is returned (plan_bits; --plan-lead in tss_p2_agent.py). 0 -> 1 on 2026-12-04
+    PLAN_LEAD = 1
     DANGER_KINDS = (5, 9, 10, 11, 12, 20, 21, 22, 23)    # reapers, sent attacks, boss-related
     DANGER_DIST = 40 * DOT     # abandon the plan if one comes closer than this
     GAP = 90                   # demo: interval before spawning the next formation (frames)
@@ -830,8 +844,8 @@ class PerfectPlayer:
                         return b12
                 if self.LOGIC_TIME and t == self.prev_t and self.prev_bits is not None:
                     return self.prev_bits    # the game did not advance due to slowdown: do not advance the plan, keep the previous input
-                ctl.frame = t - 1            # even if frames are skipped, align to the frames since the formation start
-                bits = self._filter_fire(ctl(t), t, key, entry, ram)
+                b_, u_ = plan_bits(ctl, t)    # even if frames are skipped, align to the frames since the formation start
+                bits = self._filter_fire(b_, u_, key, entry, ram)
                 self.prev_t, self.prev_bits = t, bits
                 return bits
             if self.demo:
@@ -862,7 +876,11 @@ class PerfectPlayer:
                 self.pending_start = None
                 self.shim.u.mem_write(0x100000 + MARK, b"\0")
                 self._start(key, entry, s.frame - 1, ram, now=s.frame)
-                return self._filter_fire(self.active[2](1), 1, key, entry, ram)
+                if getattr(self, "pre_ctl", None) is not None:
+                # continue with the controller made at the writes (it returned the frame-1 input in the frame-0 state)
+                    self.active[2], self.pre_ctl = self.pre_ctl, None
+                b_, u_ = plan_bits(self.active[2], 1)
+                return self._filter_fire(b_, u_, key, entry, ram)
             if s.frame - f_inj > 30:
                 self.pending_start = None      # not written (e.g. Lua's CONFIG.perfect_demo is false)
                 self.log("[perfect] demo: injection not seen (CONFIG.perfect_demo = true ?)")
@@ -891,6 +909,13 @@ class PerfectPlayer:
             entry = plans[self.fails.get(key, 0) % len(plans)]
             self._inject(key, entry)
             self.pending_start = (key, entry, s.frame)
+            # This state with the writes is plan frame 0 (same as the "first group not out yet" state in a normal match). The input
+            # returned here takes effect on frame 1, when the formation appears. Returning 0 drops the frame-1 input and leaves the
+            # player one frame behind (2026-12-04)
+            self.pre_ctl = None
+            if self.PLAN_LEAD > 0:
+                self.pre_ctl = make_controller(entry, self.shim, demo=self.demo, robust=True)
+                return plan_bits(self.pre_ctl, 0)[0]
             return 0
 
         # Normal: detect formation starts. When the game chooses the next formation it sets state 2 ($02AE98), and on the next frame loads the script and
@@ -944,9 +969,11 @@ class PerfectPlayer:
         self.prep_last = None
         if first_now:
             self._start(key, entry, s.frame, ram, now=s.frame)       # this state is frame 0. This input is used for frame 0 -> 1
-            return 0
+            b_, u_ = plan_bits(self.active[2], 0)
+            return self._filter_fire(b_, u_, key, entry, ram) if u_ > 0 else 0
         self._start(key, entry, s.frame - 1, ram, now=s.frame)       # this state is frame 1
-        return self._filter_fire(self.active[2](1), 1, key, entry, ram)
+        b_, u_ = plan_bits(self.active[2], 1)
+        return self._filter_fire(b_, u_, key, entry, ram)
 
     # player movement per frame by character ($x007) (normal; P ROM $0E4CE table; see tss_speeds.py)
     CHAR_SPEED = {c: v[0] for c, v in SPD.MOVE.items()}
@@ -1305,11 +1332,10 @@ class PerfectPlayer:
         out = []
 
         # The state before lookahead frame i (from 1) is the agent's state at time t + i - 1. The input the agent returns at that time
-        # takes effect in the game from the next logic run (= lookahead frame i), so frame i is given the input of time t + i - 1
+        # (plan_bits) takes effect in the game from the next logic run (= lookahead frame i), so frame i is given the input returned at t + i - 1
         # (2026-12-03: previously the input of t + i was given, predicting the player one frame ahead of reality)
         def inp(i):
-            c.frame = t + i - 2
-            b = c(t + i - 1)
+            b = plan_bits(c, t + i - 1)[0]
             out.append(b)
             return b
         self.plan_sim.predict_run(s.ram, s.regs, n, p2_input=inp)
@@ -1387,10 +1413,7 @@ class PerfectPlayer:
 
         def inp(i):
             tt = t0 + i - 1
-            if tt <= 0:
-                return 0
-            c.frame = tt - 1
-            return c(tt)
+            return plan_bits(c, tt)[0]
         self.boss_checks += 1
         try:
             frames = sim.predict_run(s.ram, s.regs, n, kinds=self.BOSS_KINDS, p2_input=inp)
@@ -1463,11 +1486,10 @@ class PerfectPlayer:
         c.sim = self.plan_sim
 
         # The state before lookahead frame i (from 1) is the agent's state at time t + i - 1. The input the agent returns at that time
-        # takes effect in the game from the next logic run (= lookahead frame i), so frame i is given the input of time t + i - 1
+        # (plan_bits) takes effect in the game from the next logic run (= lookahead frame i), so frame i is given the input returned at t + i - 1
         # (2026-12-03: previously the input of t + i was given, predicting the player one frame ahead of reality)
         def inp(i):
-            c.frame = t + i - 2
-            return c(t + i - 1)
+            return plan_bits(c, t + i - 1)[0]
         n = lin + self.AIM_AFTER
         pred = self.plan_sim.predict_run(s.ram, s.regs, n, kinds=(10, 11, 12), p2_input=inp)
         me = self.plan_sim.last_player_path
@@ -1563,7 +1585,7 @@ class PerfectPlayer:
         end = a0 + k + lag + self.SHIFT_AFTER
 
         # The state before lookahead frame i (from 1) is the agent's state at time t + i - 1. The input the agent returns at that time
-        # takes effect in the game from the next logic run (= lookahead frame i), so frame i is given the input of time t + i - 1
+        # (plan_bits) takes effect in the game from the next logic run (= lookahead frame i), so frame i is given the input returned at t + i - 1
         # (2026-12-03: previously the input of t + i was given, predicting the player one frame ahead of reality)
         def inp(i):
             tt = t + i - 1
@@ -1579,8 +1601,7 @@ class PerfectPlayer:
                         st["min"] = min(st["min"], max(abs(zx - px), abs(zy - py)))
             if not plan_only and a0 <= tt < a0 + k + lag:
                 return d
-            c.frame = tt - 1
-            return c(tt)
+            return plan_bits(c, tt)[0]
         try:
             sim.predict_run(s.ram, s.regs, max(1, end - t + 1), p2_input=inp)
         except _LureStop:
@@ -1724,8 +1745,7 @@ class PerfectPlayer:
                 if tt < t + k:
                     b = d
                 else:
-                    c.frame = tt - 1
-                    b = c(tt)
+                    b = plan_bits(c, tt)[0]
                 out.append(b)
                 return b
             try:
@@ -1830,8 +1850,8 @@ class PerfectPlayer:
             if dodge is not None and tt < t + dodge[1]:
                 b = dodge[0]
             else:
-                c.frame = tt - 1
-                b = c(tt) if alt is not None else PerfectPlayer._filter_fire(fp, c(tt), tt, key, e2, ram)
+                b_, u_ = plan_bits(c, tt)
+                b = b_ if alt is not None else PerfectPlayer._filter_fire(fp, b_, u_, key, e2, ram)
             out.append(b)
             return b
         try:

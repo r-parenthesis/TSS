@@ -417,6 +417,13 @@ GAME_SIM = None          # created in main() when --rom is given
 # Bomb (B) is not used, since holding it at the moment of recovery fires a bomb. Simulator comparison (a stun state from the 2026-12-03 test play,
 # 177 remaining): nothing 55 frames (hit again meanwhile) / up, right, A every other frame 24 / this pattern 16 / all buttons every other frame 15
 STUN_MASH = True
+# Do not think on states that arrive in the middle of the game's logic (slowdown: the logic did not finish within one frame; the PC
+# is outside the next-frame wait loop $00492A-$00492F); keep the previous input (MID_LOGIC_SKIP; --no-mid-logic-skip disables it).
+# Lookahead from such a state starts in the middle of the logic and may not advance (every object stays still), wrongly judging
+# that no direction gets hit (the hit at frame 37143 of the 2026-12-04 test play 20261204_213313).
+# The reply to this state is overwritten by the reply to the next state (the end of the same logic run, in the wait loop)
+MID_LOGIC_SKIP = True
+FRAME_WAIT_PC = (0x00492A, 0x00492F)
 STUN_PATTERN = (0x15, 0x0A)     # up, left, A / down, right
 STUN_STATE = 6
 
@@ -1376,7 +1383,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
         mode, p1_cpu = "agent", False
         rec = None
         bits = 0
-        skipped = decided = errors = bad = 0
+        skipped = decided = errors = bad = mid_skips = 0
         last_lc = None
         still = last_bits = 0
         nodecide = False
@@ -1472,6 +1479,9 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                                 perfect.step(st)
                         except Exception:
                             pass
+                    elif (MID_LOGIC_SKIP and st.regs is not None and ram is not None and ram[0x5928]
+                          and not (FRAME_WAIT_PC[0] <= st.regs[17] <= FRAME_WAIT_PC[1])):
+                        mid_skips += 1        # a state in the middle of the game's logic: keep the previous input (MID_LOGIC_SKIP)
                     elif select.select([conn], [], [], 0)[0]:
                         skipped += 1          # the next state has already arrived: catch up with the previous input without thinking
                     else:
@@ -1521,7 +1531,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                         log.write(f"f={st.frame} x={st.x:04x} y={st.y:04x} gauge={st.gauge:04x}/{st.gauge_max:04x} "
                                   f"charging={int(st.charging)} bombs={st.bombs} bombing={int(st.bombing)} "
                                   f"boss={'-' if not st.boss else f'{st.boss.x:04x},{st.boss.y:04x},hp{st.boss.hp}'} deaths={len(st.deaths)} objs={len(st.objects)} bits={bits} "
-                                  f"decided={decided} skipped={skipped}\n")
+                                  f"decided={decided} skipped={skipped} mid_logic={mid_skips}\n")
                         log.flush()
                     buf = []
                 else:
@@ -1540,7 +1550,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                   f"did not start {getattr(perfect, 'boss_skips', 0)}", file=sys.stderr)
             print(f"[agent] reaper check before plans: checked {perfect.death_checks}, did not start {perfect.death_skips}",
                   file=sys.stderr)
-        print(f"[agent] MAME disconnected (decided {decided}, skipped {skipped}, errors {errors}, broken {bad})", file=sys.stderr)
+        print(f"[agent] MAME disconnected (decided {decided}, skipped {skipped}, mid-logic {mid_skips}, errors {errors}, broken {bad})", file=sys.stderr)
         conn.close()
 
 
@@ -1588,6 +1598,10 @@ def main():
     ap.add_argument("--practice-1p", action="store_true",
                     help="practice: spawn the --perfect-keys formations on the 1P side in order (a human practices as 1P. Record with --record and "
                          "turn into plans with tss_human_ref.py. Also needs Lua's CONFIG.perfect_demo = true)")
+    ap.add_argument("--plan-lead", type=int, default=1,
+                    help="how many frames ahead the plan input is returned (tss_perfect_play.plan_bits). Default 1: the input takes effect "
+                         "at the same time as when the plan was checked in the simulator. 0 is the behaviour up to 2026-12-04 (plans run "
+                         "one or more frames late, and faster characters miss more)")
     ap.add_argument("--no-seq", action="store_true",
                     help="disable predicting the next formation from the record of formations that appeared (tss_formation_seq.py) "
                          "(disabled automatically in demo, practice menu and practice 1P, since formations are spawned by writing)")
@@ -1646,6 +1660,8 @@ def main():
                     help="do not cut off candidate lookahead at the frame 2P's life drops (cutting off is faster; tss_fastsim only)")
     ap.add_argument("--no-boss-check", action="store_true",
                     help="before starting a perfect plan, do not check whether the boss comes into the plan's path (if it does, the plan is not started)")
+    ap.add_argument("--no-mid-logic-skip", action="store_true",
+                    help="also think on states that arrive in the middle of the game's logic (during slowdown; the behaviour up to 2026-12-04)")
     ap.add_argument("--no-stun-mash", action="store_true",
                     help="while stunned (player state 6), disable alternately pressing up/left/A and down/right every frame to recover faster")
     ap.add_argument("--prep-gap", type=float, default=None, metavar="DOTS",
@@ -1727,6 +1743,7 @@ def main():
         PERFECT.DANGER_MODE = "path" if a.danger_path else a.danger
         PERFECT.FRAME_BUDGET = a.frame_budget if a.frame_budget > 0 else None
         PERFECT.BOSS_CHECK = not a.no_boss_check
+        PerfectPlayer.PLAN_LEAD = a.plan_lead
         PERFECT.CONTINUE_MARGIN = not a.no_continue_margin
         PERFECT.CONTINUE_GAP = int(a.continue_gap * 128)
         PERFECT.LURE = not a.no_lure_after_trigger
@@ -1758,8 +1775,9 @@ def main():
     Agent.CHASE = not a.no_chase
     if a.bomb_frames is not None:
         Agent.DANGER_BOMB = a.bomb_frames
-    global STUN_MASH
+    global STUN_MASH, MID_LOGIC_SKIP
     STUN_MASH = not a.no_stun_mash
+    MID_LOGIC_SKIP = not a.no_mid_logic_skip
     Agent.LURE = not a.no_lure
     Agent.DEATH_LOG = a.death_log
     global SEQ_PREDICT
