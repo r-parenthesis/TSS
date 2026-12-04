@@ -340,10 +340,24 @@ def load_library(path, style=None):
     return lib
 
 
+def plan_bits(c, tt):
+    """エージェントが時刻 tt（手順の始まりからのフレーム）の局面で返す手順の入力と、そのコントローラーのフレーム u。
+    返した入力は、ゲームでは次の処理（tt + 1 フレーム目）から効く。シミュレーターで手順を作り・確かめたときは、
+    コントローラーの u フレーム目の入力が u フレーム目に効くので、u = tt + 1（PLAN_LEAD = 1）でそろう。
+    PLAN_LEAD = 0 は 2026-12-04 までの動き（手順が実際より 1 フレーム以上遅れて進む）"""
+    u = tt + PerfectPlayer.PLAN_LEAD
+    if u <= 0:
+        return 0, u
+    c.frame = u - 1
+    return c(u), u
+
+
 class PerfectPlayer:
     """tss_p2_agent.Agent に組み込む。毎フレーム step(state) を呼ぶと、手順を実行中なら入力のビットを、
     そうでなければ None を返す（None のときは普段の decide を使う）。pop_writes() は MAME に書き込ませる内容（デモ用）"""
 
+    # 手順の入力を何フレーム先の分で返すか（plan_bits。tss_p2_agent.py の --plan-lead）。2026-12-04 に 0 → 1
+    PLAN_LEAD = 1
     DANGER_KINDS = (5, 9, 10, 11, 12, 20, 21, 22, 23)    # 死神・送られた攻撃・ボス関係
     DANGER_DIST = 40 * DOT     # これより近くに来たら手順をやめる
     GAP = 90                   # デモ: 次の編隊を出すまでの間（フレーム）
@@ -830,8 +844,8 @@ class PerfectPlayer:
                         return b12
                 if self.LOGIC_TIME and t == self.prev_t and self.prev_bits is not None:
                     return self.prev_bits    # 処理落ちでゲームが進まなかった: 手順を進めず、前の入力のまま
-                ctl.frame = t - 1            # フレームを飛ばしても、編隊の始まりからのフレームに合わせる
-                bits = self._filter_fire(ctl(t), t, key, entry, ram)
+                b_, u_ = plan_bits(ctl, t)    # フレームを飛ばしても、編隊の始まりからのフレームに合わせる
+                bits = self._filter_fire(b_, u_, key, entry, ram)
                 self.prev_t, self.prev_bits = t, bits
                 return bits
             if self.demo:
@@ -862,7 +876,11 @@ class PerfectPlayer:
                 self.pending_start = None
                 self.shim.u.mem_write(0x100000 + MARK, b"\0")
                 self._start(key, entry, s.frame - 1, ram, now=s.frame)
-                return self._filter_fire(self.active[2](1), 1, key, entry, ram)
+                if getattr(self, "pre_ctl", None) is not None:
+                # 書き込んだときに作ったコントローラー（0 フレーム目の局面で 1 フレーム目の入力を返した）で続ける
+                    self.active[2], self.pre_ctl = self.pre_ctl, None
+                b_, u_ = plan_bits(self.active[2], 1)
+                return self._filter_fire(b_, u_, key, entry, ram)
             if s.frame - f_inj > 30:
                 self.pending_start = None      # 書き込まれなかった（Lua の CONFIG.perfect_demo が false など）
                 self.log("[perfect] demo: injection not seen (CONFIG.perfect_demo = true ?)")
@@ -891,6 +909,12 @@ class PerfectPlayer:
             entry = plans[self.fails.get(key, 0) % len(plans)]
             self._inject(key, entry)
             self.pending_start = (key, entry, s.frame)
+            # 書き込んだこの局面が手順の 0 フレーム目（通常の対戦の「1 組目がまだ出ていない」局面と同じ）。ここで返す入力は、
+            # 編隊が出る 1 フレーム目に効く。0 を返すと 1 フレーム目の入力が抜け、自機が 1 フレーム分遅れる（2026-12-04）
+            self.pre_ctl = None
+            if self.PLAN_LEAD > 0:
+                self.pre_ctl = make_controller(entry, self.shim, demo=self.demo, robust=True)
+                return plan_bits(self.pre_ctl, 0)[0]
             return 0
 
         # 通常: 編隊の始まりを見つける。ゲームは次の編隊を選ぶと状態 2 にし（$02AE98）、次のフレームで台本を読み込んで
@@ -944,9 +968,11 @@ class PerfectPlayer:
         self.prep_last = None
         if first_now:
             self._start(key, entry, s.frame, ram, now=s.frame)       # この局面が 0 フレーム目。この入力は 0 → 1 フレーム目に使われる
-            return 0
+            b_, u_ = plan_bits(self.active[2], 0)
+            return self._filter_fire(b_, u_, key, entry, ram) if u_ > 0 else 0
         self._start(key, entry, s.frame - 1, ram, now=s.frame)       # この局面が 1 フレーム目
-        return self._filter_fire(self.active[2](1), 1, key, entry, ram)
+        b_, u_ = plan_bits(self.active[2], 1)
+        return self._filter_fire(b_, u_, key, entry, ram)
 
     # キャラクター（$x007）ごとの自機の 1 フレームの移動量（通常時。P ROM $0E4CE の表。tss_speeds.py を参照）
     CHAR_SPEED = {c: v[0] for c, v in SPD.MOVE.items()}
@@ -1304,12 +1330,11 @@ class PerfectPlayer:
         c.sim = self.plan_sim
         out = []
 
-        # 先読みの i フレーム目（1 から）の前の局面は、エージェントの時刻 t + i - 1 の局面。エージェントがその時刻に返す入力は、
-        # ゲームでは次の処理（= 先読みの i フレーム目）から効くので、i フレーム目には時刻 t + i - 1 の入力を与える
+        # 先読みの i フレーム目（1 から）の前の局面は、エージェントの時刻 t + i - 1 の局面。エージェントがその時刻に返す入力
+        # （plan_bits）は、ゲームでは次の処理（= 先読みの i フレーム目）から効くので、i フレーム目には時刻 t + i - 1 に返す入力を与える
         # （2026-12-03: 以前は t + i の入力を与えていて、自機が実際より 1 フレーム先に動く予測になっていた）
         def inp(i):
-            c.frame = t + i - 2
-            b = c(t + i - 1)
+            b = plan_bits(c, t + i - 1)[0]
             out.append(b)
             return b
         self.plan_sim.predict_run(s.ram, s.regs, n, p2_input=inp)
@@ -1387,10 +1412,7 @@ class PerfectPlayer:
 
         def inp(i):
             tt = t0 + i - 1
-            if tt <= 0:
-                return 0
-            c.frame = tt - 1
-            return c(tt)
+            return plan_bits(c, tt)[0]
         self.boss_checks += 1
         try:
             frames = sim.predict_run(s.ram, s.regs, n, kinds=self.BOSS_KINDS, p2_input=inp)
@@ -1462,12 +1484,11 @@ class PerfectPlayer:
         c = clone_controller(ctl)
         c.sim = self.plan_sim
 
-        # 先読みの i フレーム目（1 から）の前の局面は、エージェントの時刻 t + i - 1 の局面。エージェントがその時刻に返す入力は、
-        # ゲームでは次の処理（= 先読みの i フレーム目）から効くので、i フレーム目には時刻 t + i - 1 の入力を与える
+        # 先読みの i フレーム目（1 から）の前の局面は、エージェントの時刻 t + i - 1 の局面。エージェントがその時刻に返す入力
+        # （plan_bits）は、ゲームでは次の処理（= 先読みの i フレーム目）から効くので、i フレーム目には時刻 t + i - 1 に返す入力を与える
         # （2026-12-03: 以前は t + i の入力を与えていて、自機が実際より 1 フレーム先に動く予測になっていた）
         def inp(i):
-            c.frame = t + i - 2
-            return c(t + i - 1)
+            return plan_bits(c, t + i - 1)[0]
         n = lin + self.AIM_AFTER
         pred = self.plan_sim.predict_run(s.ram, s.regs, n, kinds=(10, 11, 12), p2_input=inp)
         me = self.plan_sim.last_player_path
@@ -1562,8 +1583,8 @@ class PerfectPlayer:
         st = {"hurt": False, "min": 1 << 30}
         end = a0 + k + lag + self.SHIFT_AFTER
 
-        # 先読みの i フレーム目（1 から）の前の局面は、エージェントの時刻 t + i - 1 の局面。エージェントがその時刻に返す入力は、
-        # ゲームでは次の処理（= 先読みの i フレーム目）から効くので、i フレーム目には時刻 t + i - 1 の入力を与える
+        # 先読みの i フレーム目（1 から）の前の局面は、エージェントの時刻 t + i - 1 の局面。エージェントがその時刻に返す入力
+        # （plan_bits）は、ゲームでは次の処理（= 先読みの i フレーム目）から効くので、i フレーム目には時刻 t + i - 1 に返す入力を与える
         # （2026-12-03: 以前は t + i の入力を与えていて、自機が実際より 1 フレーム先に動く予測になっていた）
         def inp(i):
             tt = t + i - 1
@@ -1579,8 +1600,7 @@ class PerfectPlayer:
                         st["min"] = min(st["min"], max(abs(zx - px), abs(zy - py)))
             if not plan_only and a0 <= tt < a0 + k + lag:
                 return d
-            c.frame = tt - 1
-            return c(tt)
+            return plan_bits(c, tt)[0]
         try:
             sim.predict_run(s.ram, s.regs, max(1, end - t + 1), p2_input=inp)
         except _LureStop:
@@ -1724,8 +1744,7 @@ class PerfectPlayer:
                 if tt < t + k:
                     b = d
                 else:
-                    c.frame = tt - 1
-                    b = c(tt)
+                    b = plan_bits(c, tt)[0]
                 out.append(b)
                 return b
             try:
@@ -1830,8 +1849,8 @@ class PerfectPlayer:
             if dodge is not None and tt < t + dodge[1]:
                 b = dodge[0]
             else:
-                c.frame = tt - 1
-                b = c(tt) if alt is not None else PerfectPlayer._filter_fire(fp, c(tt), tt, key, e2, ram)
+                b_, u_ = plan_bits(c, tt)
+                b = b_ if alt is not None else PerfectPlayer._filter_fire(fp, b_, u_, key, e2, ram)
             out.append(b)
             return b
         try:

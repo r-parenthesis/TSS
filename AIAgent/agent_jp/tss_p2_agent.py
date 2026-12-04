@@ -417,6 +417,13 @@ GAME_SIM = None          # main() で --rom を指定すると作られる
 # ボム（B）は回復した瞬間に押していると出てしまうので使わない。シミュレーターでの比較（2026-12-03 のテストプレイの気絶の局面、
 # 残り 177）: 何もしない 55 フレーム（その間に再び被弾）/ 上・右・A を 1 フレームおき 24 / この押し方 16 / 全ボタン 1 フレームおき 15
 STUN_MASH = True
+# ゲームの処理の途中で届いた局面（処理落ちで、1 フレームに処理が終わらなかったとき。PC が次のフレームを待つループ
+# $00492A〜$00492F の外）では考えず、前の入力のままにする（MID_LOGIC_SKIP。--no-mid-logic-skip で止める）。
+# その局面からの先読みは、ゲームの処理の途中から始まるので、進まない（すべての物体が止まったまま）ことがあり、
+# 「どの方向でも当たらない」と誤って判断する（2026-12-04 のテストプレイ 20261204_213313 の 37143 フレーム目の被弾）。
+# この局面への返事は、次の局面（同じ処理の回の終わり。次のフレームを待つループ）への返事で上書きされるので、考えなくてよい
+MID_LOGIC_SKIP = True
+FRAME_WAIT_PC = (0x00492A, 0x00492F)
 STUN_PATTERN = (0x15, 0x0A)     # 上・左・A / 下・右
 STUN_STATE = 6
 
@@ -1376,7 +1383,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
         mode, p1_cpu = "agent", False
         rec = None
         bits = 0
-        skipped = decided = errors = bad = 0
+        skipped = decided = errors = bad = mid_skips = 0
         last_lc = None
         still = last_bits = 0
         nodecide = False
@@ -1472,6 +1479,9 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                                 perfect.step(st)
                         except Exception:
                             pass
+                    elif (MID_LOGIC_SKIP and st.regs is not None and ram is not None and ram[0x5928]
+                          and not (FRAME_WAIT_PC[0] <= st.regs[17] <= FRAME_WAIT_PC[1])):
+                        mid_skips += 1        # ゲームの処理の途中の局面: 考えずに前の入力のまま（MID_LOGIC_SKIP）
                     elif select.select([conn], [], [], 0)[0]:
                         skipped += 1          # 次の状態がもう届いている: 考えずに前の入力で追いつく
                     else:
@@ -1521,7 +1531,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                         log.write(f"f={st.frame} x={st.x:04x} y={st.y:04x} gauge={st.gauge:04x}/{st.gauge_max:04x} "
                                   f"charging={int(st.charging)} bombs={st.bombs} bombing={int(st.bombing)} "
                                   f"boss={'-' if not st.boss else f'{st.boss.x:04x},{st.boss.y:04x},hp{st.boss.hp}'} deaths={len(st.deaths)} objs={len(st.objects)} bits={bits} "
-                                  f"decided={decided} skipped={skipped}\n")
+                                  f"decided={decided} skipped={skipped} mid_logic={mid_skips}\n")
                         log.flush()
                     buf = []
                 else:
@@ -1540,7 +1550,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                   f"did not start {getattr(perfect, 'boss_skips', 0)}", file=sys.stderr)
             print(f"[agent] reaper check before plans: checked {perfect.death_checks}, did not start {perfect.death_skips}",
                   file=sys.stderr)
-        print(f"[agent] MAME disconnected (decided {decided}, skipped {skipped}, errors {errors}, broken {bad})", file=sys.stderr)
+        print(f"[agent] MAME disconnected (decided {decided}, skipped {skipped}, mid-logic {mid_skips}, errors {errors}, broken {bad})", file=sys.stderr)
         conn.close()
 
 
@@ -1588,6 +1598,9 @@ def main():
     ap.add_argument("--practice-1p", action="store_true",
                     help="練習: --perfect-keys の編隊を 1P 側へ順に出す（人が 1P で練習する。--record で記録し、"
                          "tss_human_ref.py で手順にする。Lua の CONFIG.perfect_demo = true も必要）")
+    ap.add_argument("--plan-lead", type=int, default=1,
+                    help="手順の入力を何フレーム先の分で返すか（tss_perfect_play.plan_bits）。既定 1: シミュレーターで手順を確かめたときと"
+                         "同じ時刻に入力が効く。0 で 2026-12-04 までの動き（手順が 1 フレーム以上遅れて、速いキャラクターほど外れやすい）")
     ap.add_argument("--no-seq", action="store_true",
                     help="出た編隊の記録から次の編隊を予測する処理（tss_formation_seq.py）を止める"
                          "（デモ・練習メニュー・練習 1P では、編隊を書き込んで出すので自動で止める）")
@@ -1646,6 +1659,8 @@ def main():
                     help="候補の先読みを、2P の体力が減ったフレームで打ち切るのをやめる（打ち切ると速い。tss_fastsim のときだけ）")
     ap.add_argument("--no-boss-check", action="store_true",
                     help="パーフェクトの手順を始める前に、ボスが手順の通り道に来るかを確かめるのをやめる（来るなら手順を始めない）")
+    ap.add_argument("--no-mid-logic-skip", action="store_true",
+                    help="ゲームの処理の途中で届いた局面（処理落ちのとき）でも考える（2026-12-04 までの動き。MID_LOGIC_SKIP を止める）")
     ap.add_argument("--no-stun-mash", action="store_true",
                     help="気絶中（自機の状態 6）に、上・左・A と下・右を 1 フレームごとに交互に押して早く回復する動きを止める")
     ap.add_argument("--prep-gap", type=float, default=None, metavar="DOTS",
@@ -1727,6 +1742,7 @@ def main():
         PERFECT.DANGER_MODE = "path" if a.danger_path else a.danger
         PERFECT.FRAME_BUDGET = a.frame_budget if a.frame_budget > 0 else None
         PERFECT.BOSS_CHECK = not a.no_boss_check
+        PerfectPlayer.PLAN_LEAD = a.plan_lead
         PERFECT.CONTINUE_MARGIN = not a.no_continue_margin
         PERFECT.CONTINUE_GAP = int(a.continue_gap * 128)
         PERFECT.LURE = not a.no_lure_after_trigger
@@ -1758,8 +1774,9 @@ def main():
     Agent.CHASE = not a.no_chase
     if a.bomb_frames is not None:
         Agent.DANGER_BOMB = a.bomb_frames
-    global STUN_MASH
+    global STUN_MASH, MID_LOGIC_SKIP
     STUN_MASH = not a.no_stun_mash
+    MID_LOGIC_SKIP = not a.no_mid_logic_skip
     Agent.LURE = not a.no_lure
     Agent.DEATH_LOG = a.death_log
     global SEQ_PREDICT
