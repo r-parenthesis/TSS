@@ -375,6 +375,7 @@ class PerfectPlayer:
     # into the waiting side ($x50A = 4) and spawns it
     ZAKO_MODE = 0xBA40         # 0 AUTO (normal) / 1 ZAKO (ZAKO TEST MODE; zako groups only, formation processing stops) / 2 BLOK
     BK_SCRIPT, BK_SPEED, BK_LR, BK_ORB = 0xBA16, 0xBA17, 0xBA18, 0xBA19
+    BK_HPSAME = 0xBA1D         # HP-SAME of the modified trainer ROM (1: put out as a same-HP formation; unused in the original ROM)
 
     def __init__(self, lib, demo=False, any_speed=False, keys=None, log=print, menu=False):
         self.lib, self.demo, self.any_speed, self.log = lib, demo, any_speed, log
@@ -444,7 +445,7 @@ class PerfectPlayer:
         return sc, d, (int(sp) if sp else base_speed)
 
     # --- demo: spawn a formation (same writes as tss_perfect.Env.start_script) --------------------------------
-    def _inject(self, key, entry):
+    def _inject(self, key, entry, even=None):
         sc, d, speed = self.parse_key(key, self.lib["speed"])
         w = self.shim.u.mem_write
         for i in range(32):
@@ -455,7 +456,8 @@ class PerfectPlayer:
             w(0x105B00 + i * 0x100 + 0x28, b"\0")
         # Same start as a real match (tss_perfect.NATURAL_START): a script whose first wait is 0 is written as "the state
         # before loading", and the game puts out the first group
-        pos, wait8, counter, f512 = P.script_start(self.lib["script_waits"][sc], self.ptrs[sc], speed, even=self.DEMO_EVEN)
+        pos, wait8, counter, f512 = P.script_start(self.lib["script_waits"][sc], self.ptrs[sc], speed,
+                                                 even=self.DEMO_EVEN if even is None else even)
         w(0x10D502, struct.pack(">H", wait8))
         w(0x10D504, struct.pack(">I", pos))
         w(0x10D500, struct.pack(">H", counter))
@@ -1325,11 +1327,19 @@ class PerfectPlayer:
         if not plans:
             self.log(f"[perfect] menu: no plan for {key} (BLOK {sc} SPEED {sp} L-R {d})")
             return None
+        # HP-SAME = 1 (modified trainer ROM): the game puts the formation out as a same-HP formation ($x512 = 1). Do the
+        # same on 2P, and use only plans checked as a same-HP formation ("chars_even")
+        even = ram[self.BK_HPSAME] == 1
+        if even:
+            plans = [e for e in plans if not e.get("star_at") and not e.get("hurt_at") and self.char_ok(e, True)]
+            if not plans:
+                self.log(f"[perfect] menu: no usable plan for {key} as a same-HP formation (HP-SAME 1)")
+                return None
         entry = plans[self.fails.get(key, 0) % len(plans)]
         # the game also puts the same formation on the 2P side (when waiting), but respawn it here to get the same start as when the plan was made
-        self._inject(key, entry)
+        self._inject(key, entry, even=even)
         self.pending_start = (key, entry, s.frame)
-        self.log(f"[perfect] menu: BLOK {sc} SPEED {sp} L-R {d} -> {key}")
+        self.log(f"[perfect] menu: BLOK {sc} SPEED {sp} L-R {d} HP-SAME {int(even)} -> {key}")
         return 0
 
     def _clean(self, ram):

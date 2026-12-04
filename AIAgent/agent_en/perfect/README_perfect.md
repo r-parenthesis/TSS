@@ -212,10 +212,20 @@ ZAKO item of the practice MOD menu (C+D):
 - BLOK: lets you spawn a chosen formation (the real script) while the game's formation processing keeps running. Hold D and use up/down to choose the item, left/right for the value, and C to spawn.
   The items are script number ($10BA16, 0-46), speed ($10BA17, 1-29), direction ($10BA18), orb ($10BA19, 0 = none).
   Pressing C puts that formation into the waiting side ($10C50A / $10D50A = 4) (P ROM $02B7BC-).
+- Modified trainer ROM (2026-12-04, only `224-p1.p1` changed): a 5th item **HP-SAME** (`$10BA1D`, below `$10BA16`–`$10BA19`) was
+  added to the BLOK screen. Choose it with D + up/down; right sets 1, left sets 0 (0 at start). When C puts the formation in, the original
+  ROM set `$x512` to 0; it now sets the HP-SAME value (1: a same-HP formation, with no bubbles and the same HP for all zako of a group).
+  Changed places: the C handling (P ROM `$02B92E`, `$02B966`), cursor range 0–3 → 0–4 (`$02B81E`, `$02B82C`), left/right handling (from
+  `$02B87C` and `$02B8D8` to code placed in the unused display code at `$02BA78`–`$02BB13`), initialization (`$014E6E`, `$015C80`).
+  In MAME, 21/0 put out with HP-SAME set to 1 through the menu input had HP 1 for all zako; with 0, HP 1, 3 and 4.
 
 With --perfect-menu, when C is pressed on the screen with ZAKO set to BLOK, the agent reads the number, speed and direction, and using the library plan
 "number/direction@speed", respawns that formation on the 2P side (with the same start as when the plan was made, such as player position) and demonstrates it.
 If there is no plan, "no plan"; formations with an orb have no plans and are skipped. The same formation also appears on the 1P side (the game puts it there), so a human can practice at the same time.
+- With HP-SAME = 1 (modified trainer ROM), the formation is also put out again on 2P as a same-HP formation (`_inject(..., even=True)`), and
+  the plan is chosen only from plans checked as a same-HP formation (`chars_even`). If none is usable, "no usable plan ... as a same-HP
+  formation". The log shows `HP-SAME 1`. On the original ROM `$10BA1D` never becomes 1, so the behavior is as before.
+  MAME (modified ROM, 2P character 3): 21/0 2/2, 12/0@10 1/1, 12/1@8 1/1 (a plan added from the human record), 5/0 1/1 perfect.
 
 - Start: `python3 tss_p2_agent.py --rom twinspri.zip --bios neogeo.zip --perfect-menu` (Lua CONFIG.perfect_demo = true, send_ram = "always")
 - Checked on the practice ROM (Lua wrote number, speed and direction and pressed 1P's C instead of a human):
@@ -1491,26 +1501,69 @@ plans of near speeds and mirrored plans of the other direction were tried, and 8
 The shot targets (`shot_targets`) of the original plan are used, with times adjusted. A search in the simulator
 (14 waiting positions) found no plan for the remaining keys.
 
+**Plans added from a human record** (2026-12-05): from a record of a human playing character 0 on same-HP formation 12 put
+out with HP-SAME of the modified trainer ROM (see "practice MOD menu" above) (`rec/20261205_033850.tssrec`; 46 formations, 13 perfects
+on 1P, all with `$10C512` = 1), 13 plans were made with `tss_human_ref.py replay` run as same-HP formations (`Env.start_script` with
+`even=True`). All 13 succeed when traced (shifted starts 6/6). They were checked for the 12 characters (`chars_even`) and appended to
+6 keys (12/0@8, 12/0@10, 12/0@16, 12/1@8, 12/1@10, 12/1@16) (`source: "human"`; they fail in normal formations for every character, so
+`chars` is all 0 and they are not used in normal formations). The method waits for the groups without bubbles and blasts by killing the
+8th or 9th zako with 2–3 shots.
+In the same way, 27 plans were made from a character 1 record (`rec/20261205_034657.tssrec`; 69 formations, 27 perfects on 1P)
+(26 traced, 1 searched from the human play; all with shifted starts 6/6), and appended to 10 keys (12/0@8, 12/0, 12/0@10, 12/0@16,
+12/1@8, 12/1, 12/1@10, 12/1@11, 12/1@14, 12/1@16) (all fail in normal formations for every character).
+From a character 11 record (`rec/20261205_035748.tssrec`; 34 perfects on 1P, formation 12 at speeds 8–16 and formation 21 at speeds
+9–16), 29 plans (29 traced; the 4 that could not be traced were not found by the search either) were appended to 14 keys. Many plans
+traced from the character 3 start state failed for character 11, so they were also traced from the character 11 start state
+(`perfect/char_bases/base_c11.tssrec`), and 1 plan that reduces the characters with no plan (12/0, characters 11 and 12) was added.
+21/1@11, 21/1@13 and 21/1@14 could not be traced from the character 11 start state (they fail in the simulator), so character 11 still
+has no plan for them.
+Further, from a character 3 record (`rec/20261205_040414.tssrec`; formation 12 at speeds 11–14, 14 perfects) and a character 2 record
+(`rec/20261205_040707.tssrec`; formation 12 and formation 21/0 at speeds 8–20, 37 perfects), 14 + 34 plans were traced (37 more from the
+character 2 start state). Only plans that reduce the characters with no plan were added: 2 plans for 12/1@12 and 12/1@13 (from the
+character 3 record; both succeed for all 12 characters). The other keys already have a plan for same-HP formations.
+From a character 4 and 5 record (`rec/20261205_041406.tssrec`; switched from character 4 to 5 with the practice menu; 16 perfects),
+16, 15 and 12 plans were traced from the character 3, 4 and 5 start states, and 2 plans that reduce the characters with no plan were
+added: 21/1 (character 4 record, F9757; 2 of 3 for character 11, 3 of 3 for the others) and 21/1@10 (character 4 record, F4298, traced
+from the character 4 start state).
+From a second character 11 record (`rec/20261205_041826.tssrec`; formation 21/1 at speeds 9 and 11–14 and 12/1@10; 11 perfects),
+2 plans were added: 12/1@10 (F6844, traced from the character 3 start state) and 21/1@14 (F6162, traced from the character 11 start
+state); both succeed for all 12 characters. For 21/1@11 and 21/1@13, the plans traced from the character 3 start state reach the perfect
+but get hit from the character 11 start state (`perfect/char_bases/base_c11.tssrec`). In that start state something other than the
+formation 21 column (an object on route `$033B0A`) passes the player's position; the formation 21 movement itself is the same.
+From a character 12 record (`rec/20261205_042245.tssrec`; 4 perfects, 12/1@8 twice), 12/1@8 (F4440, traced from the character 12 start
+state; succeeds for all characters except 4, 6 and 11) was added.
+From a third character 11 record (`rec/20261205_043132.tssrec`; 21/1@11, 21/1@12 and 21/1@13; 9 perfects), 21/1@13 (F5273, traced from
+the character 3 start state; succeeds for all 12 characters) and 21/1@11 (F3052, traced from the character 11 start state; succeeds for
+all characters except 4) were added, so no key is left without a plan.
+
+**Height for luring formation 21 (the rising column of 8)**: the column leader rises (route handler `$02FE72`) and starts circling when it
+reaches Y = `$9800` (`$02FEAE`; frame 146 at speed 11, 179 at speed 9, 115 at speed 14; X = `$BC00` for 21/1, `$AC00` for 21/0). While it
+circles, on the frame the direction to the player (`$029754`) falls within 90° of the leader's heading, it passes that heading to the
+other 7 and moves straight. If, on the frame circling starts, the player is already level with the leader (Y ≥ about `$9800`) on the inner
+side, straight up (heading `$2000`) is chosen on that frame and the column leaves off the top of the screen (simulator, 21/1@11 with
+X = `$A400`: arriving at Y = `$9800` or `$9C00` before frame 146 sends the column up and away; arriving later makes it turn toward the
+player at frames 195–207. At Y = `$9400` or lower it turns whenever the player arrives). When the lure position is high, entering it
+after circling has started still pulls the column in.
+
 Keys (of 938) where the plan the agent picks succeeds in a same-HP formation (simulator):
 
-| Character | Before (normal plans) | This version | No plan (gives up the perfect) |
-|---|---|---|---|
-| 3 | 835 | 932 | 6 |
-| 1 | 833 | 928 | 10 |
-| 2 | 828 | 924 | 14 |
-| 4 | 828 | 924 | 14 |
-| 5 | 835 | 923 | 15 |
-| 6 | 844 | 927 | 11 |
-| 7 | 833 | 931 | 7 |
-| 8 | 823 | 922 | 16 |
-| 9 | 827 | 927 | 11 |
-| 10 (and 0) | 846 | 927 | 11 |
-| 11 | 820 | 916 | 22 |
-| 12 | 831 | 922 | 16 |
+| Character | Before (normal plans) | After the 86 plans | After also the 79 plans from human records (characters 0, 1, 11, 3, 4, 12) (this version) | No plan (gives up the perfect) |
+|---|---|---|---|---|
+| 3 | 835 | 932 | 938 | 0 |
+| 1 | 833 | 928 | 938 | 0 |
+| 2 | 828 | 924 | 938 | 0 |
+| 4 | 828 | 924 | 938 | 0 |
+| 5 | 835 | 923 | 938 | 0 |
+| 6 | 844 | 927 | 938 | 0 |
+| 7 | 833 | 931 | 938 | 0 |
+| 8 | 823 | 922 | 938 | 0 |
+| 9 | 827 | 927 | 938 | 0 |
+| 10 (and 0) | 846 | 927 | 938 | 0 |
+| 11 | 820 | 916 | 938 | 0 |
+| 12 | 831 | 922 | 938 | 0 |
 
-- The keys with no plan are formation 12 (speeds 8, 10 and 16 for all characters, other speeds for some characters) and
-  some of formation 21 (21/1 and others for characters 4, 5, 6, 9, 10 and 11).
-- In a same-HP formation 12 there are no bubbles and all zako of a group have HP 1. In the human records, same-HP
+- Keys with no plan: none (every one of the 938 keys has a same-HP plan for all 12 characters).
+- In a same-HP formation 12 there are no bubbles and all zako of a group have HP 1. In the earlier human records, same-HP
   formation 12 was perfected 0 of 6 times (formation 21: 2 times, at speeds 18 and 20).
 
 **MAME demo** (`--perfect-even`, the plan the agent picks)

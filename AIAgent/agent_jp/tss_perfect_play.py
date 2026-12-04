@@ -375,6 +375,7 @@ class PerfectPlayer:
     # 台本の番号・速さ・向き（・オーブ）を入れて出す
     ZAKO_MODE = 0xBA40         # 0 AUTO（ふだん）/ 1 ZAKO（ZAKO TEST MODE。ザコの組だけ。編隊の処理は止まる）/ 2 BLOK
     BK_SCRIPT, BK_SPEED, BK_LR, BK_ORB = 0xBA16, 0xBA17, 0xBA18, 0xBA19
+    BK_HPSAME = 0xBA1D         # 改造したトレーナー ROM の HP-SAME（1 で体力がそろう編隊として出す。元の ROM では使われない）
 
     def __init__(self, lib, demo=False, any_speed=False, keys=None, log=print, menu=False):
         self.lib, self.demo, self.any_speed, self.log = lib, demo, any_speed, log
@@ -444,7 +445,7 @@ class PerfectPlayer:
         return sc, d, (int(sp) if sp else base_speed)
 
     # --- デモ: 編隊を出す（tss_perfect.Env.start_script と同じ書き込み） --------------------------------
-    def _inject(self, key, entry):
+    def _inject(self, key, entry, even=None):
         sc, d, speed = self.parse_key(key, self.lib["speed"])
         w = self.shim.u.mem_write
         for i in range(32):
@@ -455,7 +456,8 @@ class PerfectPlayer:
             w(0x105B00 + i * 0x100 + 0x28, b"\0")
         # 実機と同じ開始（tss_perfect.NATURAL_START）: 最初の待ちが 0 の台本は「読み込む前の局面」として書き込み、
         # 1 組目はゲームに出させる
-        pos, wait8, counter, f512 = P.script_start(self.lib["script_waits"][sc], self.ptrs[sc], speed, even=self.DEMO_EVEN)
+        pos, wait8, counter, f512 = P.script_start(self.lib["script_waits"][sc], self.ptrs[sc], speed,
+                                                 even=self.DEMO_EVEN if even is None else even)
         w(0x10D502, struct.pack(">H", wait8))
         w(0x10D504, struct.pack(">I", pos))
         w(0x10D500, struct.pack(">H", counter))
@@ -1322,11 +1324,19 @@ class PerfectPlayer:
         if not plans:
             self.log(f"[perfect] menu: no plan for {key} (BLOK {sc} SPEED {sp} L-R {d})")
             return None
+        # HP-SAME = 1（改造したトレーナー ROM）: ゲームは体力がそろう編隊（$x512 = 1）として出す。2P も同じにし、
+        # 体力がそろう編隊として確かめた手順（"chars_even"）だけを使う
+        even = ram[self.BK_HPSAME] == 1
+        if even:
+            plans = [e for e in plans if not e.get("star_at") and not e.get("hurt_at") and self.char_ok(e, True)]
+            if not plans:
+                self.log(f"[perfect] menu: no usable plan for {key} as a same-HP formation (HP-SAME 1)")
+                return None
         entry = plans[self.fails.get(key, 0) % len(plans)]
         # ゲームも 2P 側に同じ編隊を入れるが（待っているとき）、手順を作ったときと同じ始まりにするため、こちらで出し直す
-        self._inject(key, entry)
+        self._inject(key, entry, even=even)
         self.pending_start = (key, entry, s.frame)
-        self.log(f"[perfect] menu: BLOK {sc} SPEED {sp} L-R {d} -> {key}")
+        self.log(f"[perfect] menu: BLOK {sc} SPEED {sp} L-R {d} HP-SAME {int(even)} -> {key}")
         return 0
 
     def _clean(self, ram):
