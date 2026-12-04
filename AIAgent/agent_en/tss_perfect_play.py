@@ -1,0 +1,2237 @@
+#!/usr/bin/env python3
+"""
+Twinkle Star Sprites  running formation perfect plans for 2P in the actual game (MAME)
+
+Uses the plans found by tss_perfect.py (perfect/tss_perfect_lib.json) from tss_p2_agent.py.
+
+  - Normal: when a formation starts on 2P's side (the script position $10D504 returns to the start of the script), if there is a plan for that script and direction
+          and the formation speed ($10D50B) is the same as when the plan was made, move and fire as planned.
+          When something dangerous other than the formation (reaper, sent attack, boss, etc.) is near, abandon the plan and return to normal evasion.
+  - Demo (--perfect-demo, Lua CONFIG.perfect_demo = true): on the practice ROM etc., spawn formations that have plans on the 2P side
+          in order (by rewriting RAM) and run the plans. Shows the result (whether the game awarded the perfect bonus).
+
+Plan types (the library's "type"):
+  "shoot" : just fire at one zako (ShootController; results of the old search)
+  "seq"   : sequence of shot steps (SequenceController; preparation, bubble popping, etc.)
+  "act"   : fire from fixed positions at fixed frames, and move to fixed positions for luring (PlanController; results of the luring search)
+  "timed" : plans written as "which zako each shot hits, at which frame" (TimedController). The firing frame is
+            decided on the spot from the frames the shot takes to reach (based on the time the detonating zako is destroyed)
+All plans are written in frames counted one at a time from the state where the formation starts.
+"""
+import json
+import struct
+from typing import List, Optional, Tuple
+
+import tss_perfect as P
+
+S2 = 0xD000
+SCRIPT_PTR = S2 + 0x504     # current script position (long)
+MARK, MARK_VAL = S2 + 0xFF, 0xA5   # marker for formations spawned in the demo ($10D0FF; unused by the game)
+BONUS = S2 + 0x22C          # attack acceleration value. +10 on a perfect
+LOGIC = 0xBB0A               # number of game logic runs (word; does not increase on slowed-down frames)
+LIFE = S2 + 0x14
+LIFE1 = 0xC014              # 1P's life (used to judge the end of a round)
+SPEED = S2 + 0x50B
+DOT = 128
+import tss_speeds as SPD
+
+
+class RamShim:
+    """Controllers read and write memory with sim.u.mem_read / mem_write. This replaces that with the RAM received from MAME"""
+
+    class _U:
+        def __init__(self, outer):
+            self.o = outer
+
+        def mem_read(self, addr, n):
+            a = addr - 0x100000
+            if 0 <= a and a + n <= len(self.o.ram):
+                return self.o.ram[a:a + n]
+            return bytes(n)
+
+        def mem_write(self, addr, data):
+            self.o.writes.append((addr, bytes(data)))
+
+    def __init__(self):
+        self.ram = bytes(0x10000)
+        self.writes: List[Tuple[int, bytes]] = []
+        self.u = RamShim._U(self)
+
+
+class LureController:
+    """After detonation, move to the position (goal) that diverts the aim of incoming attacks to the screen edge. No shots.
+    After leave_at (plan frame), head to the next formation's waiting position (wait) (to be in time for the next formation).
+    Reads 2P's player position with sim.u.mem_read (RamShim in actual matches, the simulator in lookahead)"""
+    TOL = 0x180
+
+    def __init__(self, sim, goal, wait=None, leave_at=None):
+        self.sim, self.goal, self.wait, self.leave_at, self.frame = sim, goal, wait, leave_at, 0
+
+    def __call__(self, t):
+        self.frame = t
+        y, x = struct.unpack(">HH", bytes(self.sim.u.mem_read(0x105900, 4)))
+        gx, gy = self.wait if (self.wait is not None and self.leave_at is not None and t >= self.leave_at) else self.goal
+        b = 0
+        if gx > x + self.TOL:
+            b |= 8
+        elif gx < x - self.TOL:
+            b |= 4
+        if gy > y + self.TOL:
+            b |= 1
+        elif gy < y - self.TOL:
+            b |= 2
+        return b
+
+
+class _LureStop(Exception):
+    pass
+
+
+class EvadeController(P.PlanController):
+    """Control that keeps evading without firing (the "evade without firing" rescue before aborting). Heads to goal = (X, Y) (None: stay),
+    avoiding directions that approach dangerous objects. No shots.
+    When the chain is already progressing and the remaining zako will be destroyed by blasts (no need to fire), stay away from zako and attacks and wait for the chain to end.
+    Choosing a direction: look at the 9 directions LOOK frames ahead (objects advance at their current movement +$68 / +$6A), and among the directions
+    that do not get too close to any object (formation zako: AVOID_R, others: AVOID_ATT), take the one that gets closest to goal.
+    If all get too close, the one that gets farthest away"""
+    KINDS = (1, 2, 3, 5, 9, 10, 11, 12, 20, 21, 22, 23)   # formation zako, reapers, sent attacks, boss-related
+    AVOID_ATT = 0xA00         # avoid directions that come closer than this to the center of attacks etc. (10 dots; some attacks have large hitboxes)
+    LOOK = 12
+
+    def __init__(self, sim, goal=None):
+        super().__init__(sim, [], [(0, goal[0], goal[1])] if goal else None, avoid=True)
+        self.goal = goal
+
+    def __call__(self, _t):
+        self.frame += 1
+        self.prev_fire = False
+        py, px = struct.unpack(">HH", bytes(self.sim.u.mem_read(0x105900, 4)))
+        gx, gy = self.goal if self.goal else (px, py)
+        blk = bytes(self.sim.u.mem_read(0x100000 + P.P2F, 30 * 0x100))
+        objs = []
+        for i in range(30):
+            o = i * 0x100
+            k = blk[o + 0x7B]
+            if blk[o + 0x28] and k in self.KINDS:
+                y, x = struct.unpack(">HH", blk[o:o + 4])
+                vx, vy = struct.unpack(">hh", blk[o + 0x68:o + 0x6C]) if k != 5 else (0, 0)
+                objs.append((x, y, vx, vy, self.AVOID_R if k in P.ZAKO_KINDS else self.AVOID_ATT))
+        sp = self.SPEED
+        x0, x1, y0, y1 = self.FIELD
+        best = None
+        for b in (0, 1, 2, 4, 8, 5, 9, 6, 10):
+            vx = (sp if b & 8 else 0) - (sp if b & 4 else 0)
+            vy = (sp if b & 1 else 0) - (sp if b & 2 else 0)
+            margin = 1 << 30
+            for kf in range(1, self.LOOK + 1):
+                mx = min(max(px + vx * kf, x0), x1)
+                my = min(max(py + vy * kf, y0), y1)
+                for ox, oy, ovx, ovy, r in objs:
+                    d = max(abs(ox + ovx * kf - mx), abs(oy + ovy * kf - my)) - r
+                    if d < margin:
+                        margin = d
+            mx = min(max(px + vx * self.LOOK, x0), x1)
+            my = min(max(py + vy * self.LOOK, y0), y1)
+            gd = max(abs(gx - mx), abs(gy - my))
+            key = (0, gd, -margin) if margin >= 0 else (1, -margin, gd)
+            if best is None or key < best[0]:
+                best = (key, b)
+        return best[1]
+
+
+class RobustPlanController(P.PlanController):
+    """Same as PlanController, but if a firing frame is skipped (due to Python delays), it still fires within 2 frames"""
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.fired = set()
+
+    def __call__(self, _t):
+        self.frame += 1
+        t = self.frame
+        if self.star_at is not None and t == self.star_at:
+            self.sim.u.mem_write(0x100000 + S2 + 0x510, b"\x01")
+        py, px = struct.unpack(">HH", bytes(self.sim.u.mem_read(0x105900, 4)))
+        nxt = next((a for a in self.actions if a[0] >= t), None)
+        due = next((a for a in self.actions if a[3] and a[0] <= t <= a[0] + 2 and a[0] not in self.fired), None)
+        if nxt is not None and not (self.approach and self.hold is not None and nxt[3] and nxt[0] - t > self.approach):
+            gx, gy = nxt[1], nxt[2]
+        else:
+            gx, gy = P.hold_at(self.hold, t), P.hold_y_at(self.hold, t)
+        bits = self._move_bits(t, px, py, gx, gy)
+        if due is not None and not self.prev_fire:
+            bits |= 16
+            self.fired.add(due[0])
+        self.prev_fire = bool(bits & 16)
+        return bits
+
+    def finished(self, t):
+        return all(a[0] < t for a in self.actions if a[3])
+
+
+class HpAwareShootController(P.ShootController):
+    """Same as ShootController, but does not fire when our shots already in flight (up to 2 normal shots) are enough for
+    the target zako's remaining HP.
+    Plans from the old search ("shoot"; e.g. formation 2 plans at speed 10 or more) assume zako with HP 5 and keep firing every other frame
+    until the target is destroyed. When the zako come with HP 1, after the first shot destroyed the target and detonated, the shots in flight destroyed the next zako in the column,
+    and there was no perfect (MAME tests 2026-12-02 to 03: 12 of 16 times for formation 2 at speed 10 or more)"""
+    SHOTS = (0x105B00, 0x105C00)     # 2P's normal shot objects
+
+    def __call__(self, _t: int) -> int:
+        bits = super().__call__(_t)
+        if not (bits & 16):
+            return bits
+        slot = self.target
+        if self.by_order:
+            if self.target >= len(self.order):
+                return bits
+            slot = self.order[self.target]
+        m = bytes(self.sim.u.mem_read(0x100000 + P.P2F + slot * 0x100, 0x100))
+        if not (m[0x28] and m[0x7B] in P.ZAKO_KINDS):
+            return bits
+        need = m[0x90] + (1 if m[0x7C] == 1 else 0)          # with a bubble, one more shot is needed to pop it
+        flying = sum(1 for a in self.SHOTS if bytes(self.sim.u.mem_read(a + 0x28, 1))[0])
+        if flying >= need:
+            bits &= ~16
+            self.prev_fire = False
+            if self.inputs:
+                self.inputs[-1] = bits
+        return bits
+
+
+# --- shifting shot times -------------------------------------------------------------------------
+# List the plan's "shots still to fire", and shift the times of selected shots a few frames earlier or later.
+# Used by: the rescue before aborting (PerfectPlayer._rescue; shift later by the time spent dodging, or slightly earlier/later).
+# Can also be used by processing that changes how the chain happens by changing shot times (e.g. avoiding normal attacks getting caught up).
+#   "act"  (RobustPlanController / PlanController): frame of the firing actions (frame, X, Y, True) in actions.
+#           Moving to that position also follows the shifted time
+#   "timed" (TimedController): hit frame h in shots (the firing frame is decided on the spot from the frames for the shot to reach)
+#   "shoot" / "seq": cannot be shifted (plan_shots returns an empty list)
+def plan_shots(ctl, t):
+    """Shots ctl will fire [(number, frame)] (in frame order). The number is passed to shift_shots.
+    The frame is the firing frame for act and the hit frame for timed. Shots that should have been fired before t (already fired) are not included"""
+    if isinstance(ctl, P.TimedController):
+        return sorted(((i, s_["h"]) for i, s_ in enumerate(ctl.shots) if i not in ctl.done and s_["h"] + ctl.LATE >= t),
+                      key=lambda x: x[1])
+    if isinstance(ctl, P.PlanController):
+        fired = getattr(ctl, "fired", set())
+        return [(i, a[0]) for i, a in enumerate(ctl.actions) if a[3] and a[0] >= t and a[0] not in fired]
+    return []
+
+
+def shift_shots(ctl, ids, delta, t=None):
+    """Shift the shots with plan_shots numbers ids of ctl (a copy) by delta frames (positive = later). Modifies ctl.
+    True if shifted. If the shifted time would be t or earlier, or overlap an already-fired mark, does nothing and returns False"""
+    ids = set(ids)
+    if not ids or not delta:
+        return False
+    if isinstance(ctl, P.TimedController):
+        if t is not None and any(ctl.shots[i]["h"] + delta <= t for i in ids):
+            return False
+        for i in ids:
+            ctl.shots[i] = dict(ctl.shots[i], h=ctl.shots[i]["h"] + delta)
+        return True
+    if isinstance(ctl, P.PlanController):
+        fired = getattr(ctl, "fired", set())
+        new = []
+        for i, a in enumerate(ctl.actions):
+            if i in ids:
+                f = a[0] + delta
+                if (t is not None and f <= t) or f in fired:
+                    return False
+                a = (f,) + tuple(a[1:])
+            new.append(a)
+        # swap without re-sorting so that the numbers (list positions) do not change (PlanController selects the next action as "the first
+        # whose frame is t or more", so shifts that would make list order and frame order disagree are not used)
+        if any(new[j][0] > new[j + 1][0] for j in range(len(new) - 1)):
+            return False
+        ctl.actions = new
+        return True
+    return False
+
+
+def shift_shot_targets(entry, ctl, t, used, ids, delta):
+    """Return a copy of the plan in which the times of shot_targets (used by _filter_fire: each shot's target and the HP before firing) are also
+    shifted to match the shifted shots. Unused shot_targets and shots still to fire (plan_shots) are matched one to one in frame order
+    (if the counts differ, from the front up to the smaller count)"""
+    tg = entry.get("shot_targets")
+    if not tg:
+        return entry
+    shots = [i for i, _f in plan_shots(ctl, t)]
+    rest = sorted((j for j in range(len(tg)) if j not in used), key=lambda j: tg[j][0])
+    e = dict(entry)
+    tg2 = [list(x) for x in tg]
+    for i, j in zip(shots, rest):
+        if i in ids:
+            tg2[j][0] += delta
+    e["shot_targets"] = tg2
+    return e
+
+
+def _hold(h):
+    return [tuple(w) for w in h] if isinstance(h, list) else h
+
+
+def make_controller(entry, sim, demo=False, robust=False):
+    """Make a controller (t -> input bits) from one plan in the library.
+    The write that treats a star coin as collected (star) is done only in demo (unusable in normal matches)"""
+    typ = entry["type"]
+    star_at = entry.get("star_at") if demo else None
+    if typ == "shoot":
+        cls = HpAwareShootController if robust else P.ShootController
+        return cls(sim, entry["target"], entry["start"], entry["tol"], by_order=True, star_at=star_at)
+    if typ == "seq":
+        return P.SequenceController(sim, [tuple(s) for s in entry["steps"]], entry["tol"], _hold(entry["hold"]),
+                                    star_at, lead=entry.get("lead", False))
+    if typ == "act":
+        cls = RobustPlanController if robust else P.PlanController
+        return cls(sim, [tuple(a) for a in entry["actions"]], _hold(entry["hold"]), star_at,
+                   avoid=entry.get("avoid", False), approach=entry.get("approach"))
+    if typ == "timed":
+        return P.TimedController(sim, entry["shots"], [tuple(w) for w in entry.get("steer", [])], _hold(entry["hold"]),
+                                 star_at, avoid=entry.get("avoid", True))
+    raise ValueError(typ)
+
+
+
+MIRROR_SUM = 0x16800     # left- and right-facing formations are (nearly) mirror-symmetric about the center of 2P's field X = $B400 (x0 + x1 = $16800)
+
+
+def _mx(x):
+    return None if x is None else MIRROR_SUM - x
+
+
+def _mhold(h):
+    if h is None:
+        return None
+    if isinstance(h, int):
+        return _mx(h)
+    return [[w[0], _mx(w[1])] + list(w[2:]) for w in h]
+
+
+def mirror_entry(entry):
+    """Mirror a plan left-right (for the same formation in the other direction). The order zako appear is the same on both sides.
+    Rounding differences can make left and right not perfectly symmetric, so check in the simulator before use"""
+    e = json.loads(json.dumps(entry))
+    e["px"] = _mx(e.get("px", 0xB400))
+    typ = e["type"]
+    if typ == "seq":
+        e["hold"] = _mhold(e["hold"])
+    elif typ == "act":
+        e["actions"] = [[a[0], _mx(a[1]), a[2], a[3]] for a in e["actions"]]
+        e["hold"] = _mhold(e["hold"])
+    elif typ == "timed":
+        for s_ in e["shots"]:
+            s_["dx"] = -s_["dx"]
+        e["steer"] = [[w[0], _mx(w[1])] + list(w[2:]) for w in e.get("steer", [])]
+        e["hold"] = _mhold(e["hold"])
+    e["note"] = "左右反転: " + e.get("note", "")   # "左右反転" = "mirrored". Kept in Japanese: the data tables (tss_plan_paths.json, tss_dodge_profiles.json) match plans by note text
+    e["mirrored"] = True
+    return e
+
+def load_library(path, style=None):
+    """style: "standard" puts advanced plans (style = "early"; detonate early, a little risky) last.
+    "early" uses them first. None keeps the library order"""
+    with open(path, encoding="utf-8") as f:
+        lib = json.load(f)
+    if style in ("standard", "early"):
+        for k, plans in lib["plans"].items():
+            plans.sort(key=lambda e: (e.get("style") == "early") == (style == "standard"))
+    return lib
+
+
+class PerfectPlayer:
+    """Built into tss_p2_agent.Agent. Call step(state) every frame; returns input bits while running a plan,
+    otherwise None (then the usual decide is used). pop_writes() is what MAME should write (for the demo)"""
+
+    DANGER_KINDS = (5, 9, 10, 11, 12, 20, 21, 22, 23)    # reapers, sent attacks, boss-related
+    DANGER_DIST = 40 * DOT     # abandon the plan if one comes closer than this
+    GAP = 90                   # demo: interval before spawning the next formation (frames)
+    MAX_T = 1000
+    # move ahead to the next formation's waiting position (uses tss_formation_seq predictions; normal matches only)
+    PREP = False               # move ahead to the waiting position (player position at plan start px, py)
+    PREP_MIN_P = 0.5           # move only when the probability of the next formation prediction is at least this
+    DECOY = False              # while the opponent's chain continues, stay at a "decoy" position away from the waiting position
+    DECOY_DX = 48 * DOT        # decoy position: this far to the side of the waiting position (about 24 frames to return)
+    DECOY_HOLD = 30            # the chain is considered continuing for this many frames after the opponent's chain count (destroyed by explosions $C50F) increases
+    FIELD_X2 = (0x9800, 0xD000)   # horizontal range 2P's player can move (tss_p2_agent.FIELD_X)
+
+    # Practice MOD practice menu (C+D): setting ZAKO to "BLOK" lets you spawn a chosen formation (the real script) while the game's formation processing keeps running.
+    # Settings on that screen (offsets from RAM $100000; P ROM $02B7BC-). Pressing C puts the script number, speed and direction (and orb)
+    # into the waiting side ($x50A = 4) and spawns it
+    ZAKO_MODE = 0xBA40         # 0 AUTO (normal) / 1 ZAKO (ZAKO TEST MODE; zako groups only, formation processing stops) / 2 BLOK
+    BK_SCRIPT, BK_SPEED, BK_LR, BK_ORB = 0xBA16, 0xBA17, 0xBA18, 0xBA19
+
+    def __init__(self, lib, demo=False, any_speed=False, keys=None, log=print, menu=False):
+        self.lib, self.demo, self.any_speed, self.log = lib, demo, any_speed, log
+        self.seq = None          # tss_formation_seq.SeqTracker (set by tss_p2_agent.py; next formation prediction)
+        self.prep_cache = None   # (number of formations appeared, fever) -> prediction
+        self.prep_last = None    # waiting goal of the previous frame (for display changes)
+        self.opp_chain = (None, -999)   # opponent's (1P) chain count and the frame it last increased
+        self.prep_stats = []     # distance from the waiting position when plans started (dots)
+        self.started_n = 0       # number of formations started (counted by the number of self.seq.spawns[1])
+        self.prev_st = None      # 2P's formation state $10D50A in the previous frame
+        self.agent_char = None   # 2P's character ($10D007)
+        # dodge and return to the plan (--dodge; tss_dodge.py)
+        self.dodge_table = None  # tss_dodge.DodgeTable (times and directions allowed for dodging, per plan)
+        self.evaluator = None    # (state, [input sequences]) -> lookahead results (tss_p2_agent.Agent.evaluate_plans; with --rom)
+        self.plan_sim = None     # simulator for looking ahead the rest of the plan (tss_p2_agent.GAME_SIM)
+        self.dodging = None      # (direction to press, frame to return to the plan)
+        self.n_dodges = 0
+        self.safe_until = -1     # known that "continuing the plan does not get hit" up to this frame
+        self.dodge_log = None
+        self.dodge_stats = {"continue": 0, "dodge": 0, "none": 0}
+        self.rescue_stats = {"tried": 0, "rescued": 0, "evade": 0, "dodge_checked": 0, "dodge_kept": 0,
+                             "out_of_time": 0, "carried": 0}
+        self.frame_deadline = None   # reply deadline for this frame (time.time(); none if FRAME_BUDGET is None)
+        self.rescue_resume = None    # when rescue candidates could not all be checked in time: (key, last t checked, candidate number, time used)
+        self.aim_stats = {"checked": 0, "danger": 0, "shift": 0, "no_shift": 0}
+        self.death_arrival = None  # tss_p2_agent.death_arrival (reaper arrival prediction)
+        self.death_skips = self.death_checks = 0
+        self.boss_skips = self.boss_checks = 0
+        try:
+            from tss_plan_paths import PlanPaths
+            self.plan_paths = PlanPaths()
+        except Exception:
+            self.plan_paths = None
+        self.agent = None        # tss_p2_agent.Agent (uses att_track, the record of sent attack appearance and launch)
+        self.aim_checked, self.pre_dodge = set(), None
+        # menu: when C is pressed on the practice menu screen with ZAKO set to BLOK, respawn the chosen formation (script number, speed, direction) on the 2P side
+        # with the same start as when the plan was made (player position etc.) and demonstrate the plan
+        self.menu = menu
+        self.menu_restore = False
+        if menu:
+            self.demo = True
+        self.ptrs = lib["script_ptrs"]
+        self.shim = RamShim()
+        self.active = None         # (key, entry, controller, start frame, bonus0, life0)
+        self.prev_ptr = None
+        self.keys = keys or [k for k in lib["plans"]]
+        self.demo_i = 0
+        self.demo_wait = 300       # demo: from round start until the first formation is spawned
+        self.pending_start = None
+        self.results = {}          # key -> [successes, attempts]
+        self.fails = {}            # key -> number of failures (changes the plan used next in the demo)
+        self.award = None          # demo: after the formation ends, waiting for the game's bonus (frame, before bonus, conditions met)
+
+    def pop_writes(self):
+        w = self.shim.writes
+        self.shim.writes = []
+        return w
+
+    def key_of(self, sc, d, speed):
+        """Library key: "formation/direction" at the speed the plans were made (lib["speed"]), "formation/direction@speed" otherwise"""
+        return f"{sc}/{d}" if speed == self.lib["speed"] else f"{sc}/{d}@{speed}"
+
+    @staticmethod
+    def parse_key(key, base_speed):
+        k, _, sp = key.partition("@")
+        sc, d = map(int, k.split("/"))
+        return sc, d, (int(sp) if sp else base_speed)
+
+    # --- demo: spawn a formation (same writes as tss_perfect.Env.start_script) --------------------------------
+    def _inject(self, key, entry):
+        sc, d, speed = self.parse_key(key, self.lib["speed"])
+        w = self.shim.u.mem_write
+        for i in range(32):
+            w(0x103400 + i * 0x100 + 0x28, b"\0")
+        for g in range(4):
+            w(0x10DD00 + g * 0x20, b"\0")
+        for i in range(4):
+            w(0x105B00 + i * 0x100 + 0x28, b"\0")
+        ptr = self.ptrs[sc]
+        wait = self.lib["script_waits"][sc]
+        w(0x10D502, struct.pack(">H", (wait * 8) & 0xFFFF))
+        w(0x10D504, struct.pack(">I", ptr + 2))
+        w(0x10D500, b"\0\0")
+        for a in (0x50D, 0x50E, 0x50F, 0x510, 0x512, 0x240, 0x220):
+            w(0x10D000 + a, b"\0")
+        w(0x10D509, bytes([sc]))
+        w(0x10D50A, b"\0")
+        w(0x10D50C, bytes([d]))
+        w(0x10D50B, bytes([speed]))
+        px, py = entry.get("px", 0xB400), entry.get("py", 0x5800)
+        w(0x105902, struct.pack(">H", px))
+        w(0x105900, struct.pack(">H", py))
+        w(0x10D088, b"\0\0")                    # clear the charge gauge and charging flag (so leftover holding does not fire a charged shot)
+        w(0x10D084, b"\0")
+        w(0x105978, b"\0")                       # clear the player's "slowed" flag (leftover from a previous hit)
+        w(0x100000 + MARK, bytes([MARK_VAL]))   # marker: confirm in the received RAM that the writes were made
+
+    # Plan time is counted in game logic runs ($10BB0A; does not increase on slowed-down frames), not screen frames.
+    # Plans were made and checked in the simulator with one game logic run as one frame. Counting screen frames would
+    # advance the plan by the slowdown and mismatch the zako movement (2026-12-02 test play: 60 slowdowns in 200 frames in formation 30)
+    LOGIC_TIME = True
+
+    # After detonation, if no luring of zako is needed (lookahead shows that moving there without firing keeps the perfect and avoids hits),
+    # move to a position that diverts the aim of incoming attacks to the screen edge. Attacks aim at the player position when they appear, so the aim can be pulled away from the waiting position.
+    # Positions checked in order: lower inside of the screen (bottom left of 2P's field), upper outside (top right)
+    LURE = True
+    LURE_GOALS = (("bottom-inner", 0x9C00, 0x5400), ("top-outer", 0xCC00, 0x9C00))   # when the next formation is unknown
+    # when the next formation's waiting position is known: check from these in order of distance from it (inside = left of 2P's field, outside = right)
+    LURE_CANDS = (("bottom-inner", 0x9C00, 0x5400), ("bottom-center", 0xB400, 0x5400), ("bottom-outer", 0xCC00, 0x5400),
+                  ("top-inner", 0x9C00, 0x9C00), ("top-center", 0xB400, 0x9C00), ("top-outer", 0xCC00, 0x9C00))
+    LURE_NEXT_GAP = 21         # frames from the end of a formation to the start of the next (usually 21-23)
+    LURE_MIN_STAY = 16         # do not use candidates where the player can stay at the destination for fewer frames than this
+    LURE_MIN_AWAY = 24 * DOT   # do not use candidates closer than this to the next waiting position (cannot divert the aim)
+
+    def _next_wait(self, s):
+        """Waiting position of the next formation's plan (x, y, key). None if unknown (same prediction as prep_goal)"""
+        ram = s.ram
+        if self.seq is None or ram is None:
+            return None
+        try:
+            fever = ram[S2 + 0x251] != 0
+            sp2 = self.seq.spawns[1]
+            if len(sp2) > self.started_n:
+                cands, d, speed = [(sp2[-1].script, 1.0)], sp2[-1].dir, ram[SPEED]
+            else:
+                pred = self.seq.predict(1, fever)
+                cands, d, speed = pred.get("cands") or [], pred.get("dir"), self.next_speed(ram)
+            for sc, pr in cands:
+                if pr < self.LURE_NEXT_MIN_P:
+                    break
+                for sp in (speed, speed - 1, speed + 1, speed - 2, speed + 2):
+                    key, entry = self.lookup(sc, d, sp)
+                    if entry is not None:
+                        gx, gy = entry.get("px", 0xB400), entry.get("py", 0x5800)
+                        if self.parse_key(key, self.lib["speed"])[0] in self.SIDE_RULE:
+                            gx = self._side_x(d, gx)
+                        return gx, gy, key
+        except Exception:
+            return None
+        return None
+    LURE_CHECK_MAX = 300       # maximum frames to advance in the lookahead until the formation ends
+    LURE_RETRY = 6             # interval for re-checking (frames)
+    LURE_TRIES = 4             # maximum number of checks per formation
+    LURE_NEXT = True           # choose the destination weighing the next formation's waiting position (False: always bottom left -> top right)
+    LURE_WAIT_MAX = 150        # after a formation where the player moved to the edge ends, keep heading to the next waiting position for at most this many frames
+    # use the next formation's waiting position only if the next formation is already chosen or the prediction probability is at least this
+    # (in MAME tests, predictions made after detonation (probability 0.5 or more) were right only 3 of 9 times)
+    LURE_NEXT_MIN_P = 0.95
+
+    def _lure_sim(self, s, t, ctl):
+        """Lookahead when moving by ctl's control without firing. (frame the formation ended (lookahead index) or None, hit?, (appeared, by explosions))"""
+        ram = s.ram
+        sim = self.plan_sim
+        life0 = ram[LIFE]
+        st = {"over": None, "hurt": False, "i": None}
+
+        # The state before lookahead frame i (from 1) is the agent's state at time t + i - 1. The input the agent returns at that time
+        # takes effect in the game from the next logic run (= lookahead frame i), so frame i is given the input of time t + i - 1
+        # (2026-12-03: previously the input of t + i was given, predicting the player one frame ahead of reality)
+        def inp(i):
+            m = bytes(sim.u.mem_read(0x100000 + S2, 0x520))
+            if m[0x14] < life0:
+                st["hurt"] = True
+                raise _LureStop()
+            if m[0x50A] != 0:
+                blk = bytes(sim.u.mem_read(0x100000 + P.P2F, 30 * 0x100))
+                if not any(blk[o + 0x28] and blk[o + 0x7B] in (1, 2, 3) for o in range(0, 30 * 0x100, 0x100)):
+                    st["over"], st["i"] = (m[0x50E], m[0x50F]), i - 1
+                    raise _LureStop()
+            return ctl(t + i - 1)
+        try:
+            sim.predict_run(ram, s.regs, self.LURE_CHECK_MAX, p2_input=inp)
+        except _LureStop:
+            pass
+        return st["i"], st["hurt"], st["over"]
+
+    def _lure_try(self, s, key, t):
+        """Whether moving to the edge position now without firing keeps the perfect and avoids hits. If so, (name, (x, y), next waiting position or None, leave time).
+        If the next formation's waiting position is known, check candidates farthest from it first, and head to it in time for the next formation"""
+        ok = lambda r: r[0] is not None and not r[1] and r[2][0] > 0 and r[2][1] + 1 == r[2][0]
+        nw = self._next_wait(s) if self.LURE_NEXT else None
+        if nw is not None:
+            g = self._lure_try_next(s, t, nw, ok)
+            if g is not None:
+                return g
+        # next waiting position unknown, or no candidate fits it: fixed order (bottom left -> top right)
+        for name, gx, gy in self.LURE_GOALS:
+            r = self._lure_sim(s, t, LureController(self.plan_sim, (gx, gy)))
+            if ok(r):
+                return name, (gx, gy), None, None
+        return None
+
+    def _lure_try_next(self, s, t, nw, ok):
+        """Check candidates in order of distance from the next waiting position nw = (x, y, key). Same form as _lure_try if found, else None"""
+        wx, wy, nkey = nw
+        v = max(1, self.cur_speed(s.ram))
+        cheb = lambda ax, ay, bx, by: max(abs(ax - bx), abs(ay - by))
+        cands = sorted(self.LURE_CANDS, key=lambda c: -cheb(c[1], c[2], wx, wy))
+        for name, gx, gy in cands:
+            away = cheb(gx, gy, wx, wy)
+            if away < self.LURE_MIN_AWAY:
+                break
+            # first, look ahead staying at the destination until the formation ends
+            r = self._lure_sim(s, t, LureController(self.plan_sim, (gx, gy)))
+            if not ok(r):
+                continue
+            arrive = -(-cheb(s.x, s.y, gx, gy) // v)            # until reaching the destination
+            back = -(-away // v)                                 # from the destination to the next waiting position
+            leave = t + r[0] + self.LURE_NEXT_GAP - back          # latest time to leave and reach the waiting position before the next formation starts
+            if leave - (t + arrive) < self.LURE_MIN_STAY:
+                continue                                          # too little time to stay (little diverting effect)
+            if leave < t + r[0]:
+                # leave before the formation ends: check that this movement also keeps the perfect and avoids hits
+                r2 = self._lure_sim(s, t, LureController(self.plan_sim, (gx, gy), (wx, wy), leave))
+                if not ok(r2):
+                    continue
+            return name, (gx, gy), (wx, wy, nkey), leave
+        return None
+
+    def _start(self, key, entry, frame, ram, now=None):
+        ctl = make_controller(entry, self.shim, demo=self.demo, robust=True)
+        self.active = [key, entry, ctl, frame, ram[BONUS], ram[LIFE]]
+        # from which plan frame this state is (now - frame; 0 or 1), compute the game logic count at plan frame 0
+        lc = struct.unpack(">H", ram[LOGIC:LOGIC + 2])[0]
+        self.lc0 = (lc - ((now - frame) if now is not None else 0)) & 0xFFFF
+        self.prev_t, self.prev_bits = None, None
+        self.last_lives = (ram[LIFE1], ram[LIFE])
+        self.lure, self.lure_next, self.lure_tries = None, 0, 0
+        self.lure_wait, self.lure_wait_plan = None, None
+        self.dodging, self.n_dodges, self.safe_until, self.dodge_log = None, 0, -1, None
+        self.aim_checked, self.pre_dodge = set(), None
+        # formation 12: split by missed bubbles (tss_bubble12.Bubble12)
+        self.bubble12 = None
+        if self.BUBBLE12 and self.parse_key(key, self.lib["speed"])[0] == 12 and entry.get("bubble_pops"):
+            from tss_bubble12 import Bubble12
+            # earlier plans (same key, usable by this character) to switch to when a bubble remains with a plan that does not move to the edge (edge_safe)
+            fb = next((e for e in self.lib["plans"].get(key, []) if not e.get("edge_safe") and not e.get("star_at")
+                       and not e.get("hurt_at") and self.char_ok(e)), None)
+            self.bubble12 = Bubble12(entry, fb)
+        self.fc_prev, self.fc_chain, self.fc_lost, self.fc_last_chain, self.lost_why = None, 0, 0, None, ""
+        self.chasing, self.coin_face, self.coin_flip = False, None, None
+        self.zorder, self.zorder_seen, self.st_used = [], set(), set()
+        self.log(f"[perfect] formation {key}: start plan ({entry['type']}, {entry.get('note', '')})")
+
+    def _finish(self, ok, why, round_over=False):
+        """round_over: the round ended midway through the formation. Counted as neither success nor failure (logged as "round over")"""
+        key = self.active[0]
+        # formation where the player moved to the edge after detonation: even after it ends, head to the chosen next waiting position until the next formation starts (prep_goal)
+        lw = getattr(self, "lure_wait_plan", None)
+        self.lure_wait = (lw[0], lw[1], lw[2], self.LURE_WAIT_MAX) if (lw and getattr(self, "lure", None) is not None) else None
+        r = self.results.setdefault(key, [0, 0])
+        if not round_over:
+            r[1] += 1
+            r[0] += int(ok)
+            if not ok:
+                self.fails[key] = self.fails.get(key, 0) + 1
+        if self.n_dodges and "dodges" not in why:
+            why += f", after {self.n_dodges} dodges"
+        res = "round over" if round_over else ("PERFECT" if ok else "no perfect")
+        self.log(f"[perfect] formation {key}: {res} ({why})  "
+                 f"[{r[0]}/{r[1]}]")
+        self.dodging = None
+        self.active = None
+        if self.menu:
+            self.menu_restore = True
+
+    def step(self, s) -> Optional[int]:
+        import time
+        ram = s.ram
+        if ram is None:
+            return None
+        self.frame_deadline = (time.time() + self.FRAME_BUDGET) if self.FRAME_BUDGET else None
+        self.shim.ram = ram
+        in_round = ram[0x5928] != 0 and ram[0x597A] == 1
+        ptr = struct.unpack(">I", ram[SCRIPT_PTR:SCRIPT_PTR + 4])[0]
+        sc, d = ram[S2 + 0x509], ram[S2 + 0x50C]
+        prev_st, self.prev_st = self.prev_st, ram[S2 + 0x50A]      # remember every frame (also while running a plan)
+        self.agent_char = ram[S2 + 0x007]                            # 2P's character
+
+        if self.active:
+            key, entry, ctl, f0, bonus0, life0 = self.active[:6]
+            if self.LOGIC_TIME:
+                t = (struct.unpack(">H", ram[LOGIC:LOGIC + 2])[0] - self.lc0) & 0xFFFF
+            else:
+                t = s.frame - f0
+            # End of round: either life reached 0 (2 frames later the zako in the scene disappear and the control flag $10597A becomes 0),
+            # left the round, or the game logic count went back (the next round started; t becomes large).
+            # The result kind $10BB04 keeps its previous value, so it is not used. Who won is decided by the life values at the frame life reached 0,
+            # or by the life last seen
+            lives = (ram[LIFE1], ram[LIFE])
+            if 0 in lives or not in_round or t >= 0x8000:
+                lv = lives if 0 in lives else self.last_lives
+                who = {(True, True): "double K.O.", (True, False): "2P won (1P K.O.)",
+                       (False, True): "2P lost (2P K.O.)"}.get((lv[0] == 0, lv[1] == 0), "ended")
+                when = f"t={t}" if t < 0x8000 else "detected at the next round"
+                self._finish(False, f"{when}: {who}; not counted", round_over=True)
+                self.prev_ptr = ptr
+                return None
+            self.last_lives = lives
+            if ((not self.demo or self.GUARD_IN_DEMO) and t >= self.STAR_CHECK_T and self.parse_key(key, self.lib["speed"])[0] in self.STAR_FORMS
+                    and not ram[S2 + 0x510]):
+                # Special bubble formations (32-39) spawn a star coin together with the formation (except e.g. when another coin is out).
+                # All plans assume collecting the star coin to pop the bubbles (no plan that perfects without collecting it has been found).
+                # Give up on the star coin (collected when $10D510 = 1) when:
+                #   - there is no star coin (did not appear, collected on the points face, left the screen)
+                #   - it has not been collected STAR_MARGIN after the frame it was collected when the plan was checked in the simulator (star_by)
+                why = None
+                self._coin_observe(s)
+                if not self._star_coin(s):
+                    why = "no star coin on the field (not appeared, taken on the score face, or gone)"
+                elif self.COIN_CHASE and (self.chasing or self.n_dodges
+                                          or (entry.get("star_by") and t > entry["star_by"] + self.STAR_MARGIN)):
+                    # go get it: look ahead the coin's movement (diagonal 1 dot/frame, bouncing off walls) and face (switching every 40 frames),
+                    # and head to the earliest reachable position while on the star face. Return to the plan once collected
+                    goal = self._coin_intercept(s)
+                    if goal is None:
+                        why = "the star coin cannot be reached on the star face before it leaves"
+                    elif not self.demo and self._danger(s):
+                        pass                      # something dangerous is near: leave it to the judgement below (continue the plan, dodge, or abandon)
+                    else:
+                        if not self.chasing:
+                            self.log(f"[perfect] formation {key}: t={t} the star coin was not taken — go and take it "
+                                     f"(at {goal[0]:#06x},{goal[1]:#06x} in {goal[2]} frames)")
+                            self.chasing = True
+                        b_ = self._move_to_coin(s, goal)
+                        if self.COIN_SAFE_CHECK and self._zako_near(s) and not self._coin_move_safe(s, b_):
+                            # the move to get it touches formation zako (bubble zako etc.): give up the coin and return to normal movement (evasion)
+                            self._finish(False, f"star coin chase at t={t}: zako contact predicted on the way — gave up the perfect")
+                            self.prev_ptr = ptr
+                            return None
+                        return b_
+                elif entry.get("star_by") and t > entry["star_by"] + self.STAR_MARGIN:
+                    why = f"the star coin was not taken by t={entry['star_by'] + self.STAR_MARGIN}"
+                if why:
+                    self._finish(False, f"star coin check at t={t}: {why} — gave up the perfect, back to normal play")
+                    self.prev_ptr = ptr
+                    return None
+            elif self.chasing and ram[S2 + 0x510]:
+                self.chasing = False
+                self.log(f"[perfect] formation {key}: t={t} took the star coin — back to the plan")
+            if t <= 20 and not self.demo:
+                # The previous formation's perfect bonus is added when the next formation is chosen, and may overlap the start of this formation.
+                # The bonus is not counted in the first 20 frames (the baseline is set to the value then; in MAME it arrived as late as frame 12)
+                self.active[4] = bonus0 = ram[BONUS]
+            if ram[LIFE] < life0 and self.demo and len(self.active) == 6:
+                self.active.append(t)
+                self.log(f"[perfect] formation {key}: hit at t={t} (continue)")
+            if ram[BONUS] < bonus0:
+                # The acceleration value drops by 4 on the opponent's perfect and may also drop by 1 over time. If it drops, lower the baseline to that value
+                # (previously judged by (now - baseline) % 256 >= 10, so a drop was mistaken for a perfect and the plan was abandoned)
+                self.active[4] = bonus0 = ram[BONUS]
+            if not self.menu and ram[BONUS] - bonus0 >= 10:
+                self._finish(True, f"bonus at t={t}")
+            elif ram[LIFE] < life0 and not self.demo:
+                self._finish(False, f"hit at t={t}")
+            elif not self.demo and self.FAIL_CHECK and self._perfect_lost(ram, t):
+                # The perfect can no longer be achieved (missed zako): abandon the plan. Leave it to normal movement (avoid dangerous things,
+                # and if safe move under remaining zako and fire; fire only when there is a target) to destroy or avoid the remaining zako
+                self._finish(False, f"perfect impossible at t={t}: {self.lost_why}, back to normal play")
+                self.prev_ptr = ptr
+                return None
+            elif t > self.MAX_T:
+                self._finish(False, "timeout")
+            elif self.demo and ram[S2 + 0x509] != self.parse_key(key, self.lib["speed"])[0]:
+                self.log(f"[perfect] formation {key}: interrupted by the game (formation state reset at t={t})")
+                self.active = None
+                if self.menu:
+                    self.menu_restore = True
+            elif ram[S2 + 0x50A] != 0 and not P.Env.zako(ram):
+                # The formation ended. The perfect condition is "destroyed by explosions + 1 = appeared" (the game adds the bonus
+                # when it chooses the next formation after the end wait: P ROM $02AF0E)
+                n_, c_ = ram[S2 + 0x50E], ram[S2 + 0x50F]
+                ok = n_ > 0 and c_ + 1 == n_
+                self._finish(ok, f"formation over at t={t}: {c_} of {n_} by explosion")
+                if self.demo:
+                    self.award = [s.frame, bonus0, ok]
+                    # shorten the end wait (hundreds of frames) so the game chooses the next formation at once (= judges the perfect and adds the bonus)
+                    self.shim.u.mem_write(0x100000 + S2 + 0x502, b"\0\x08")
+            else:
+                if (self.lure is None and self.LURE and not self.demo and self.plan_sim is not None and s.regs is not None
+                        and t >= self.lure_next and self.lure_tries < self.LURE_TRIES
+                        and ram[S2 + 0x50F] > 0 and ram[S2 + 0x50A] != 0):
+                    # the chain has started and all zako have appeared: look ahead whether moving to the edge without firing still gives a perfect
+                    self.lure_next = t + self.LURE_RETRY
+                    self.lure_tries += 1
+                    try:
+                        g = self._lure_try(s, key, t)
+                    except Exception as e:
+                        g = None
+                        self.log(f"[perfect] lure check failed ({e})")
+                    if g:
+                        name, goal, nw, leave = g
+                        self.lure = LureController(self.shim, goal, nw[:2] if nw else None, leave)
+                        self.lure_wait_plan = nw
+                        self.log(f"[perfect] formation {key}: t={t} the chain needs no more help: move to the {name} "
+                                 f"({goal[0]:#06x},{goal[1]:#06x}) to lure the attacks to the edge"
+                                 + (f"; leave at t={leave} for the next formation {nw[2]} waiting position ({nw[0]:#06x},{nw[1]:#06x})"
+                                    if nw else ""))
+                if self.lure is not None:
+                    ctl = self.lure             # from here, treat the move to the edge as the rest of the plan (danger checks and dodging use it too)
+                if self.dodging is not None:
+                    # while dodging: keep pressing the chosen direction (no shots). Return to the plan when done
+                    dir_, until = self.dodging
+                    if t < until:
+                        return dir_
+                    self.dodging = None
+                    self.log(f"[perfect] formation {key}: t={t} back to the plan")
+                if not self.demo and self.AIM_DODGE:
+                    # attacks launching midway through the plan: if they will come down aimed at the plan position, side-step just before launch to divert the aim
+                    try:
+                        self._aim_check(s, key, ctl, t)
+                    except Exception as e:
+                        self.log(f"[perfect] aim check failed ({e})")
+                    if self.pre_dodge is not None:
+                        a_, dir_, k_, why_ = self.pre_dodge
+                        if t >= a_:
+                            self.pre_dodge = None
+                            if t <= a_ + 2:
+                                from tss_dodge import DIR_NAME
+                                self.log(f"[perfect] formation {key}: t={t} {why_}: shift {DIR_NAME.get(dir_, dir_)} for {k_} frames, "
+                                         f"then back to the plan")
+                                self.dodging = (dir_, t + k_)
+                                self.n_dodges += 1
+                                self.aim_stats["shift"] += 1
+                                return dir_
+                if (not self.demo or self.GUARD_IN_DEMO) and self.ZAKO_GUARD and self.parse_key(key, self.lib["speed"])[0] in self.ZAKO_GUARD \
+                        and self._zako_near(s):
+                    # formations prone to zako contact: when zako are near, look ahead whether continuing the plan gets hit,
+                    # and if so (and cannot dodge), give up the perfect early for safety
+                    act = self._zako_guard(s, key, ctl, t)
+                    if act is None:
+                        self._finish(False, f"zako guard at t={t}: contact predicted, gave up the perfect for safety")
+                        self.prev_ptr = ptr
+                        return None
+                    if act != "continue":
+                        dir_, k = act
+                        self.dodging = (dir_, t + k)
+                        self.n_dodges += 1
+                        return dir_
+                if not self.demo and self._danger(s):
+                    act = self._dodge_decision(s, key, ctl, t) if self.DODGE else None
+                    if act is None:
+                        o = self._danger_obj(s)
+                        self._finish(False, f"danger at t={t}: kind {o.kind} {max(abs(o.x - s.x), abs(o.y - s.y)) // DOT} dots, "
+                                            f"back to dodging" + (f" (after {self.n_dodges} dodges)" if self.n_dodges else ""))
+                        self.prev_ptr = ptr
+                        return None
+                    if act != "continue":
+                        dir_, k = act
+                        self.dodging = (dir_, t + k)
+                        self.n_dodges += 1
+                        return dir_
+                if self.bubble12 is not None and not self.demo:
+                    b12 = self.bubble12.step(t, ram, self.agent_char, bool(ram[0x5978]))
+                    for m in self.bubble12.log:
+                        self.log(f"[perfect] formation {key}: {m}")
+                    self.bubble12.log.clear()
+                    if isinstance(b12, tuple) and b12[0] == "switch":
+                        # switch to the earlier plan (frames from the plan start stay the same)
+                        entry = self.active[1] = b12[1]
+                        ctl = self.active[2] = make_controller(entry, self.shim, demo=self.demo, robust=True)
+                    elif isinstance(b12, tuple):
+                        self._finish(False, f"bubble check at t={t}: {b12[1]} — gave up the perfect, back to normal play")
+                        self.prev_ptr = ptr
+                        return None
+                    elif b12 is not None:
+                        return b12
+                if self.LOGIC_TIME and t == self.prev_t and self.prev_bits is not None:
+                    return self.prev_bits    # the game did not advance due to slowdown: do not advance the plan, keep the previous input
+                ctl.frame = t - 1            # even if frames are skipped, align to the frames since the formation start
+                bits = self._filter_fire(ctl(t), t, key, entry, ram)
+                self.prev_t, self.prev_bits = t, bits
+                return bits
+            if self.demo:
+                self.demo_wait = self.GAP
+            self.prev_ptr = ptr
+            return 0 if self.demo else None
+
+        if self.demo:
+            self._clean(ram)
+        if self.demo and self.award:
+            # wait for the game to add the perfect bonus (show when added). If it takes too long, move on
+            f_, b0, ok = self.award
+            if ram[BONUS] != b0:
+                self.log(f"[perfect]   -> the game added the perfect bonus (attack speed {b0} -> {ram[BONUS]})")
+                self.award = None
+            elif s.frame - f_ > 150:
+                if ok:
+                    self.log("[perfect]   -> (the game did not add the bonus within 150 frames)")
+                self.award = None
+            else:
+                return 0
+            self.demo_wait = self.GAP
+            return 0
+        if self.demo and self.pending_start:
+            key, entry, f_inj = self.pending_start
+            if ram[MARK] == MARK_VAL:
+                # the first state after the writes = plan frame 1
+                self.pending_start = None
+                self.shim.u.mem_write(0x100000 + MARK, b"\0")
+                self._start(key, entry, s.frame - 1, ram, now=s.frame)
+                return self._filter_fire(self.active[2](1), 1, key, entry, ram)
+            if s.frame - f_inj > 30:
+                self.pending_start = None      # not written (e.g. Lua's CONFIG.perfect_demo is false)
+                self.log("[perfect] demo: injection not seen (CONFIG.perfect_demo = true ?)")
+                if self.menu:
+                    self.menu_restore = True
+                self.demo_wait = self.GAP
+            return 0
+        if self.menu:
+            return self._menu_step(s, ram, in_round)
+        if self.demo:
+            # spawn only when the formation machinery is running (the round has really started). At round start the formation speed is 0,
+            # and spawning then is delayed until the game restarts formations (about 40 frames), shifting the plan frames.
+            # Also, spawning between formations ($10D509 = $FF) leaves it stopped until the game starts the next formation, so
+            # spawn while a game formation is in progress (overwriting it)
+            if (not in_round or not (ram[0xBB31] & 0x80) or ram[SPEED] == 0 or ram[S2 + 0x509] == 0xFF
+                    or ram[S2 + 0x50A] > 1):
+                self.demo_wait = max(self.demo_wait, 60)
+                return None
+            self.demo_wait -= 1
+            if self.demo_wait > 0:
+                return 0
+            key = self.keys[self.demo_i % len(self.keys)]
+            self.demo_i += 1
+            plans = self.lib["plans"][key]
+            # for formations that did not work, use the next plan in the library next time
+            entry = plans[self.fails.get(key, 0) % len(plans)]
+            self._inject(key, entry)
+            self.pending_start = (key, entry, s.frame)
+            return 0
+
+        # Normal: detect formation starts. When the game chooses the next formation it sets state 2 ($02AE98), and on the next frame loads the script and
+        # sets state 0 ($02AF42). Scripts with initial wait 0 (70% of all) also spawn the first group within the loading frame, so
+        # the state where the script position is "start + 2" is never seen. So "the frame state 2 ended" is the start, and
+        #   first group not yet out ($x50D = 0): that state is plan frame 0 (same as the state where the demo writes the formation)
+        #   first group already out           : that state is plan frame 1
+        started = (in_round and prev_st == 2 and self.prev_st != 2 and sc < len(self.ptrs))
+        self.prev_ptr = ptr
+        if not started:
+            return None
+        first_now = ram[S2 + 0x50D] == 0
+        if self.seq is not None:
+            self.started_n = len(self.seq.spawns[1])     # formations chosen so far have already started
+        if not self.side_ok(sc, d, s.x):
+            self.log(f"[perfect] formation {sc}/{d}: the player was on the same side as the formation's direction "
+                     f"(X {s.x:#06x}) — the yellow zako follow the player, so give up the perfect")
+            self.prep_last = None
+            return None
+        key, entry = self.lookup(sc, d, ram[SPEED])
+        if entry is None:
+            if key is None:
+                if ram[SPEED] != self.lib["speed"]:
+                    self.log(f"[perfect] formation {sc}/{d}: no plan for speed {ram[SPEED]} (skip)")
+            else:
+                self.log(f"[perfect] formation {key}: no plan usable in a real match (star coin / hit / too slow character) (skip)")
+            return None
+        if not self.demo and self.DEATH_CHECK:
+            why = self._death_check(s, key, entry)
+            if why:
+                # a reaper reaches the player midway through the plan: do not start the plan; leave it to normal movement (dodge reapers, chase and shoot remaining formation zako)
+                self.log(f"[perfect] formation {key}: {why} — do not start the plan, stay safe instead")
+                self.death_skips += 1
+                self.prep_last = None
+                return None
+        if not self.demo and self.BOSS_CHECK:
+            why = self._boss_check(s, key, entry, first_now)
+            if why:
+                # the boss comes into the plan's path: do not start the plan; leave it to normal movement (avoid the boss)
+                self.log(f"[perfect] formation {key}: {why} — do not start the plan, stay safe instead")
+                self.boss_skips += 1
+                self.prep_last = None
+                return None
+        gx, gy = entry.get("px", 0xB400), entry.get("py", 0x5800)
+        dist = max(abs(s.x - gx), abs(s.y - gy)) // DOT
+        self.prep_stats.append(dist)
+        prepared = self.prep_last[3] if self.prep_last is not None else "-"
+        since = s.frame - getattr(self, "prep_since", s.frame) if self.prep_last is not None else -1
+        self.log(f"[perfect] f={s.frame} formation {key}: start {dist} dots from the waiting position (prepared for {prepared}, "
+                 f"last mode {self.prep_last[2] if self.prep_last else '-'} for {since} frames)")
+        self.prep_last = None
+        if first_now:
+            self._start(key, entry, s.frame, ram, now=s.frame)       # this state is frame 0. This input is used for frame 0 -> 1
+            return 0
+        self._start(key, entry, s.frame - 1, ram, now=s.frame)       # this state is frame 1
+        return self._filter_fire(self.active[2](1), 1, key, entry, ram)
+
+    # player movement per frame by character ($x007) (normal; P ROM $0E4CE table; see tss_speeds.py)
+    CHAR_SPEED = {c: v[0] for c, v in SPD.MOVE.items()}
+    BASE_CHAR_SPEED = SPD.MOVE[SPD.BASE_CHAR][0]   # speed of 2P (character 3) in the simulator starting state used to make plans
+
+    def cur_speed(self, ram=None):
+        """2P's current player speed (the slower one after touching a formation; P ROM table)"""
+        slowed = bool(ram[0x5978]) if ram is not None else False
+        return SPD.move_speed(self.agent_char, slowed, self.BASE_CHAR_SPEED)
+
+    # characters checked per character with tss_char_check.py (perfect/char_bases holds simulator starting states)
+    CHECKED_CHARS = {1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12}
+    CHAR_MIN_OK = 2             # use only plans that succeeded at least this many of the 3 starts
+
+    # characters with the same performance: character 0 uses plans checked with character 10
+    #   (same speed table. In the simulator, running 40 keys with only the character number set to 0 was identical every frame)
+    CHAR_ALIAS = {0: 10}
+
+    def char_ok(self, entry):
+        """Whether a plan is usable by 2P's character.
+        Checked characters (CHECKED_CHARS): only plans checked and successful from that character's starting state ("chars").
+        Character 3 (the character plans were made with) and characters not yet checked (0, 5, 9): not used if the player is slower than
+        the character the plan was made with (char_speed)"""
+        c = self.CHAR_ALIAS.get(self.agent_char, self.agent_char)
+        if entry.get("for_chars") and c not in entry["for_chars"]:
+            return False                      # a plan added for other characters
+        if c in self.CHECKED_CHARS:
+            n = entry.get("chars", {}).get(str(c))
+            return n is not None and n >= self.CHAR_MIN_OK
+        need = entry.get("char_speed", self.BASE_CHAR_SPEED)
+        have = self.CHAR_SPEED.get(c)
+        return have is None or have >= need
+
+    def lookup(self, sc, d, speed):
+        """(key, plan usable in actual matches) from script, direction and speed. (None, None) if there is no plan,
+        (key, None) if there are plans but none usable. Special bubble formations 36-39 use the same scripts as 32-35, so their plans are used too"""
+        for sc_ in ([sc, sc - 4] if 36 <= sc <= 39 else [sc]):
+            key = self.key_of(sc_, d, speed)
+            plans = self.lib["plans"].get(key)
+            if not plans and self.any_speed:
+                key = f"{sc_}/{d}"
+                plans = self.lib["plans"].get(key)
+            if plans:
+                entry = next((e for e in plans if not e.get("star_at") and not e.get("hurt_at") and self.char_ok(e)), None)
+                return key, entry
+        return None, None
+
+    @staticmethod
+    def next_speed(ram):
+        """Speed of the next formation ($02AE16: $x212 + $x228, +3 during fever, max 20)"""
+        v = ram[S2 + 0x212] + ram[S2 + 0x228] + (3 if ram[S2 + 0x251] else 0)
+        return min(v, 20)
+
+    def prep_goal(self, s):
+        """Call when not running a plan. If moving ahead to the waiting position of the next formation's plan, (x, y, "wait"/"decoy", key);
+        None if not moving.
+
+        - The next formation is predicted with self.seq (tss_formation_seq.SeqTracker). Among candidates with probability PREP_MIN_P or more,
+          choose one that has a plan.
+        - While zako of the current formation remain on your field and the opponent's (1P) chain continues, "decoy":
+          sent attacks aim at the player position at the time they appear (X with a random offset) and do not chase afterwards.
+          So meanwhile stay DECOY_DX to the side of the waiting position, diverting the attacks' aim from the waiting position.
+          When the chain stops (or the current formation's zako are gone), head to the waiting position
+          (from when all zako of the current formation are gone until the next formation starts there are usually only 21-23 frames)."""
+        ram = s.ram
+        lw = getattr(self, "lure_wait", None)
+        if lw is not None and not self.active and not self.demo:
+            # a formation where the player moved to the edge after detonation ended: until the next formation starts, head to the next waiting position chosen then
+            x, y, k, left = lw
+            if left <= 0:
+                self.lure_wait = None
+            else:
+                self.lure_wait = (x, y, k, left - 1)
+                return (x, y, "wait", k)
+        if (not self.PREP and not self.SIDE_RULE) or self.demo or self.seq is None or self.active or ram is None:
+            return None
+        if not (ram[0x5928] != 0 and ram[0x597A] == 1):
+            return None
+        # state of the opponent's chain
+        c1 = ram[0xC50F]
+        n0, f0 = self.opp_chain
+        if n0 is None or c1 != n0:
+            self.opp_chain = (c1, s.frame if (n0 is not None and c1 > n0) else f0)
+        chain_on = s.frame - self.opp_chain[1] <= self.DECOY_HOLD
+        fever = ram[S2 + 0x251] != 0
+        sp2 = self.seq.spawns[1]
+        if self.started_n > len(sp2):          # the round changed and the record was cleared
+            self.started_n = 0
+        if len(sp2) > self.started_n:
+            # the game has already chosen the next formation but it has not started (between state 2 -> 0): the chosen formation itself
+            pred = {"cands": [(sp2[-1].script, 1.0)], "dir": sp2[-1].dir}
+            speed = ram[SPEED]
+        else:
+            ck = (len(sp2), fever, self.seq.synced)
+            if self.prep_cache is None or self.prep_cache[0] != ck:
+                self.prep_cache = (ck, self.seq.predict(1, fever))
+            pred = self.prep_cache[1]
+            speed = self.next_speed(ram)
+        if not pred.get("cands"):
+            return None
+        if not self.PREP:
+            # without --prep: only for formations with a position condition (16 etc.), put the player on the correct side
+            for sc, pr in pred["cands"]:
+                if pr < self.PREP_MIN_P:
+                    break
+                if sc in self.SIDE_RULE:
+                    return self._side_goal(s, sc, pred["dir"], pr, None)
+            self.prep_last = None
+            return None
+        best = None
+        for sc, pr in pred["cands"]:
+            if pr < self.PREP_MIN_P:
+                break
+            # the expected speed may change at the moment of choosing. If there is no plan for that speed, use the waiting position of a plan at a nearby speed
+            for sp in (speed, speed - 1, speed + 1, speed - 2, speed + 2, speed - 3, speed + 3):
+                key, entry = self.lookup(sc, pred["dir"], sp)
+                if entry is not None:
+                    best = (key, entry, pr)
+                    break
+            if best:
+                break
+        if best is None:
+            if self.prep_last is not None:
+                self.prep_last = None
+            return None
+        key, entry, pr = best
+        gx, gy = entry.get("px", 0xB400), entry.get("py", 0x5800)
+        sc_ = self.parse_key(key, self.lib["speed"])[0]
+        if sc_ in self.SIDE_RULE:
+            gx = self._side_x(pred["dir"], gx)          # restrict the waiting position to the side opposite the formation direction
+        own_zako = any(o.kind in (1, 2, 3) for o in s.objects)
+        mode = "wait"
+        x, y = gx, gy
+        if self.DECOY and chain_on and own_zako:
+            room_r, room_l = self.FIELD_X2[1] - gx, gx - self.FIELD_X2[0]
+            x = gx + self.DECOY_DX if room_r >= room_l else gx - self.DECOY_DX
+            x = min(max(x, self.FIELD_X2[0]), self.FIELD_X2[1])
+            mode = "decoy"
+        goal = (x, y, mode, key)
+        if self.prep_last is None or self.prep_last[2:] != goal[2:]:
+            self.prep_since = s.frame
+            self.log(f"[perfect] f={s.frame} next formation {key} ({pr:.0%}): {'decoy' if mode == 'decoy' else 'go to waiting position'} "
+                     f"[now {max(abs(s.x - x), abs(s.y - y)) // DOT} dots away, own zako {sum(o.kind in (1, 2, 3) for o in s.objects)}] "
+                     f"({x:#06x}, {y:#06x})" + (f", waiting position ({gx:#06x}, {gy:#06x})" if mode == "decoy" else ""))
+        self.prep_last = goal
+        return goal
+
+    # Formations (script numbers) whose zako positions depend on the player position at spawn.
+    # Formation 16: the position of the yellow zako (1st group) depends on the player X at spawn. But if the player is, relative to 2P's center line (X = $B400),
+    # on the side opposite the formation direction (X >= $B400 for direction 0, X <= $B400 for direction 1), the yellow zako position is the same regardless of the player
+    # (apparently a coordinate calculation bug; confirmed in the simulator). Plans were made for this "same" case, so
+    # restrict the waiting position to the opposite side, and give up the perfect if on the same side at spawn.
+    STAR_FORMS = set(range(32, 40))   # formations assuming the star coin is collected (special bubble formations)
+    COIN_CHASE = True                 # if the star coin is likely to be missed, look ahead its movement and go get it
+    COIN_X = (0x9800, 0xD000)         # range in which the coin bounces (2P side; P ROM $0237B6-)
+    COIN_Y = (0x5000, 0xA800)
+    COIN_FACE_PERIOD = 40             # interval at which the coin face (points / star) switches (frames; confirmed in the simulator)
+    COIN_REACH = 4 * DOT              # consider it collected if this close (margin for aiming slightly short)
+    COIN_LOOK = 220                   # how many frames ahead to look
+
+    def _coin_observe(self, s):
+        c = getattr(s, "coin", None)
+        if c is None:
+            return
+        if self.coin_face is not None and c.face != self.coin_face:
+            self.coin_flip = s.frame
+        self.coin_face = c.face
+
+    def _coin_intercept(self, s):
+        """Earliest coin position the player can reach while on the star face (x, y, frames later). None if none"""
+        c = getattr(s, "coin", None)
+        if c is None or c.state != 1:
+            return None if c is None or c.state != 2 else (c.x, max(s.y, 0x5000), 0)   # while being carried, wait under it
+        spd = self.cur_speed(getattr(s, "ram", None))
+        x, y, dx, dy, b = c.x, c.y, c.dx, c.dy, c.bounces
+        face = c.face
+        # frame when the face next switches (if no switch has been seen, somewhere within 40 frames from now: to be safe, assume right now)
+        nxt = (self.coin_flip + self.COIN_FACE_PERIOD - s.frame) if self.coin_flip is not None else 1
+        while nxt <= 0:
+            nxt += self.COIN_FACE_PERIOD
+        for k in range(1, self.COIN_LOOK):
+            x += dx; y += dy
+            if not (self.COIN_X[0] <= x <= self.COIN_X[1]):
+                x = min(max(x, self.COIN_X[0]), self.COIN_X[1]); dx = -dx; b += 1
+            if not (self.COIN_Y[0] <= y <= self.COIN_Y[1]):
+                y = min(max(y, self.COIN_Y[0]), self.COIN_Y[1]); dy = -dy; b += 1
+            if b > 5:
+                return None                       # after more than 5 bounces it leaves and disappears
+            if k == nxt:
+                face = 0 if face == 2 else 2
+                nxt += self.COIN_FACE_PERIOD
+            if face != 2 or k + 2 >= nxt or k < nxt - self.COIN_FACE_PERIOD + 3:   # on the star face, not just after or just before a switch
+                continue
+            # the player can move spd per frame in each of up/down/left/right (diagonals both)
+            if max(abs(x - s.x), abs(y - s.y)) <= spd * k + self.COIN_REACH:
+                return (x, y, k)
+        return None
+
+    COIN_KEEP = 12 * DOT              # do not come closer than this to a coin on the points face (collecting it on the points face does not pop the bubbles)
+
+    def _coin_path(self, s, n):
+        """(x, y, face) of the coin for the next n frames"""
+        c = s.coin
+        x, y, dx, dy, face = c.x, c.y, c.dx, c.dy, c.face
+        nxt = (self.coin_flip + self.COIN_FACE_PERIOD - s.frame) if self.coin_flip is not None else 10 ** 6
+        while nxt <= 0:
+            nxt += self.COIN_FACE_PERIOD
+        out = []
+        for k in range(1, n + 1):
+            if c.state == 1:
+                x += dx; y += dy
+                if not (self.COIN_X[0] <= x <= self.COIN_X[1]):
+                    x = min(max(x, self.COIN_X[0]), self.COIN_X[1]); dx = -dx
+                if not (self.COIN_Y[0] <= y <= self.COIN_Y[1]):
+                    y = min(max(y, self.COIN_Y[0]), self.COIN_Y[1]); dy = -dy
+            if k == nxt:
+                face = 0 if face == 2 else 2
+                nxt += self.COIN_FACE_PERIOD
+            out.append((x, y, face))
+        return out
+
+    # look ahead whether the move to get the star coin touches formation zako (MAME test 2026-12-02: in special bubble formations,
+    # there were hits from touching bubble zako on the way to the coin)
+    COIN_SAFE_CHECK = True
+    COIN_HIT_H = 10            # dangerous if life drops within this many frames
+    COIN_NEAR_H = 6            # dangerous if the box gap falls to Agent.MARGIN or less within this many frames
+
+    def _coin_move_safe(self, s, b):
+        if self.evaluator is None or s.regs is None:
+            return True
+        try:
+            ev = self.evaluator(s, [[b] * self.DODGE_H])[0]
+        except Exception:
+            return True
+        return ev[6] > self.COIN_HIT_H and ev[0] > self.COIN_NEAR_H
+
+    def _move_to_coin(self, s, goal):
+        """Head to goal, but do not come closer than COIN_KEEP to a coin on the points face (look at 9 directions 6 frames ahead)"""
+        spd = self.cur_speed(getattr(s, "ram", None))
+        path = self._coin_path(s, 6)
+        best = None
+        for b in (0, 1, 2, 4, 8, 5, 9, 6, 10):
+            vx = (spd if b & 8 else 0) - (spd if b & 4 else 0)
+            vy = (spd if b & 1 else 0) - (spd if b & 2 else 0)
+            safe = True
+            for k, (cx, cy, face) in enumerate(path, 1):
+                mx = min(max(s.x + vx * k, self.COIN_X[0]), self.COIN_X[1])
+                my = min(max(s.y + vy * k, 0x5000), 0xA000)
+                if face != 2 and max(abs(cx - mx), abs(cy - my)) < self.COIN_KEEP:
+                    safe = False
+                    break
+            mx, my = s.x + vx, s.y + vy
+            d = max(abs(goal[0] - mx), abs(goal[1] - my))
+            key = (not safe, d)
+            if best is None or key < best[0]:
+                best = (key, b)
+        return best[1]
+
+    def _move_to(self, s, gx, gy):
+        b = 0
+        tol = DOT // 2
+        if gx > s.x + tol:
+            b |= 8
+        elif gx < s.x - tol:
+            b |= 4
+        if gy > s.y + tol:
+            b |= 1
+        elif gy < s.y - tol:
+            b |= 2
+        return b
+    STAR_CHECK_T = 12                 # from this frame on, give up if there is no star coin (and it has not been collected)
+    STAR_MARGIN = 10                  # give up if not collected this many frames past the plan's star_by (frame the star coin is collected)
+
+    @staticmethod
+    def _star_coin(s):
+        c = getattr(s, "coin", None)
+        return c is not None and c.type == 0 and c.state in (1, 2)
+
+    SIDE_RULE = {16}
+    CENTER_X = 0xB400
+    SIDE_MARGIN = 6 * DOT      # aim this far inside the center line
+
+    def side_ok(self, sc, d, x):
+        if sc not in self.SIDE_RULE:
+            return True
+        return x >= self.CENTER_X if d == 0 else x <= self.CENTER_X
+
+    def _side_x(self, d, x):
+        if d == 0:
+            return max(x, self.CENTER_X + self.SIDE_MARGIN)
+        return min(x, self.CENTER_X - self.SIDE_MARGIN)
+
+    def _side_goal(self, s, sc, d, pr, key):
+        """Goal to move to if the player is not on the correct side (SIDE_MARGIN inside it). None if it is (as usual)"""
+        tx = self._side_x(d, s.x)
+        if tx == s.x:
+            if self.prep_last is not None and self.prep_last[2] == "side":
+                self.prep_last = None
+            return None
+        goal = (tx, s.y, "side", key or f"{sc}/{d}")
+        if self.prep_last is None or self.prep_last[2:] != goal[2:]:
+            self.prep_since = s.frame
+            self.log(f"[perfect] f={s.frame} next formation {sc}/{d} ({pr:.0%}): move to the {'right' if d == 0 else 'left'} "
+                     f"half (formation {sc} needs the player on the side opposite to its direction)")
+        self.prep_last = goal
+        return goal
+
+    def _menu_step(self, s, ram, in_round):
+        """Practice menu (ZAKO = BLOK): when C is pressed, spawn the chosen formation on the 2P side and demonstrate the plan"""
+        self.menu_restore = False
+        if not in_round or ram[self.ZAKO_MODE] != 2:
+            return None
+        if not ((ram[0xFD97] | ram[0xFD9D]) & 0x40):      # frame C was pressed ($10FD97 / $10FD9D: newly pressed buttons)
+            return None
+        sc, sp, d, orb = ram[self.BK_SCRIPT], ram[self.BK_SPEED], ram[self.BK_LR] & 1, ram[self.BK_ORB]
+        key = self.key_of(sc, d, sp)
+        if orb:
+            self.log(f"[perfect] menu: {key} with orb {orb} — plans are made without the orb (skip)")
+            return None
+        plans = self.lib["plans"].get(key)
+        if not plans:
+            self.log(f"[perfect] menu: no plan for {key} (BLOK {sc} SPEED {sp} L-R {d})")
+            return None
+        entry = plans[self.fails.get(key, 0) % len(plans)]
+        # the game also puts the same formation on the 2P side (when waiting), but respawn it here to get the same start as when the plan was made
+        self._inject(key, entry)
+        self.pending_start = (key, entry, s.frame)
+        self.log(f"[perfect] menu: BLOK {sc} SPEED {sp} L-R {d} -> {key}")
+        return 0
+
+    def _clean(self, ram):
+        """Demo: remove reapers and sent attacks from 2P's field (the same formation-only situation as when the plan was made)"""
+        for i in range(30):
+            o = 0x3400 + i * 0x100
+            if ram[o + 0x28] and ram[o + 0x7B] in (5, 9, 10, 11, 12):
+                self.shim.u.mem_write(0x100000 + o + 0x28, b"\0")
+
+    DODGE = False              # when a dangerous object approaches, do not abandon the plan at once; dodge and return (uses the table from tss_dodge.py)
+    DODGE_H = 24               # lookahead frames (same as tss_p2_agent.Agent.H)
+    # Condition for continuing the plan when a dangerous object is near. True: in addition to no life loss in the lookahead, the hitbox gap
+    # must not fall to Agent.MARGIN (3 dots) or less (plans that barely graze are not continued, since a slight difference between
+    # lookahead input and actual input makes them hit). False: continue if life does not drop (the old behaviour)
+    CONTINUE_MARGIN = True
+    # Lower bound of the box gap with CONTINUE_MARGIN (do not continue if it falls to this or less). Previously Agent.MARGIN (3 dots) was used.
+    # 3 dots was a margin for the lookahead input being one frame earlier than reality (fixed 2026-12-03); after the fix, predictions of the player position
+    # 8 frames ahead from recorded states matched reality 907 of 907 times. With 3 dots, gaps of 2-3 dots that actually do not hit
+    # also abandoned the plan (in MAME tests there were scenes that would have been perfects if continued), so it is smaller
+    CONTINUE_GAP = 1 * DOT
+    PLAYER_SPEED = 0xD0        # player movement per frame (for estimates without --rom)
+
+    def _plan_inputs(self, s, ctl, t, n):
+        """Inputs for the next n frames if the plan continues as is (obtained by running a copy of the controller in the simulator)"""
+        from tss_dodge import clone_controller
+        c = clone_controller(ctl)
+        c.sim = self.plan_sim
+        out = []
+
+        # The state before lookahead frame i (from 1) is the agent's state at time t + i - 1. The input the agent returns at that time
+        # takes effect in the game from the next logic run (= lookahead frame i), so frame i is given the input of time t + i - 1
+        # (2026-12-03: previously the input of t + i was given, predicting the player one frame ahead of reality)
+        def inp(i):
+            c.frame = t + i - 2
+            b = c(t + i - 1)
+            out.append(b)
+            return b
+        self.plan_sim.predict_run(s.ram, s.regs, n, p2_input=inp)
+        out += [0] * (n - len(out))
+        return out[:n]
+
+    # Reaper: before starting a plan, predict whether a reaper reaches the player midway through it
+    #   Player movement: the plan's path (perfect/tss_plan_paths.json made by tss_plan_paths.py; player positions when the plan was run
+    #   in the simulator). Without a plan path, the player is assumed to stay at the plan's start position (px, py).
+    #   Reaper movement: tss_p2_agent.death_arrival (predict_deaths; also accounts for the whole game being stopped).
+    #   If any reaper's box gap falls to DEATH_MARGIN or less before the formation ends (t_end + DEATH_AFTER), the plan is not started.
+    DEATH_CHECK = True
+    DEATH_MARGIN = 4 * DOT     # margin for differences between the plan path and actual movement
+    DEATH_AFTER = 20           # also check this many frames after the formation ends (at the plan's end position)
+
+    def _death_check(self, s, key, entry):
+        """A description string if a reaper reaches the player midway through the plan. None if not"""
+        if not s.deaths or self.death_arrival is None:
+            return None
+        pp = self.plan_paths.get(key, entry, self.lib["plans"].get(key, [])) if self.plan_paths is not None else None
+        if pp is not None:
+            t_end, at = pp
+            how = "along the plan's path"
+        else:
+            px, py = entry.get("px", 0xB400), max(0x5000, entry.get("py", 0x5800))
+            t_end, at = (entry.get("perfect_at") or 300), (lambda t: (px, py))
+            how = "at the plan's start position (no path)"
+        # At plan start the player may be away from the waiting position (plans have an approach). Assume the player approaches
+        # the plan path from the current position at the player's speed (within speed x t in each of X and Y after t frames)
+        v = self.cur_speed(s.ram)
+        x0, y0 = s.x, s.y
+
+        def me_at(t, _at=at):
+            tx, ty = _at(t)
+            lim = v * t
+            return x0 + max(-lim, min(lim, tx - x0)), y0 + max(-lim, min(lim, ty - y0))
+        ag = self.agent
+        info = self.death_arrival(s, t_end + self.DEATH_AFTER, me_path=me_at, margin=self.DEATH_MARGIN,
+                                  freeze=(ag.freeze_left if ag is not None else 0))
+        hits = [(r["hit_t"], r["slot"]) for r in info if r["hit_t"] is not None]
+        self.death_checks += 1
+        if not hits:
+            self.log(f"[perfect] formation {key}: {len(info)} reaper(s) on the field, but none reaches the player {how} "
+                     f"before the formation ends (t={t_end}): start the plan")
+            return None
+        t, slot = min(hits)
+        return f"a reaper (slot {slot}) would reach the player at t={t} {how} (the formation ends at t={t_end})"
+
+    # Boss: before starting a plan, look ahead whether the boss body (kind 20) or damageable parts (21) come near the player when moving as planned
+    # (2026-12-04 test play: the next formation's waiting position was in the path of a boss coming straight down; the plan was started
+    # as is, and the player hit the boss). Only checked when the boss is on your field. Player movement is the plan controller
+    # run in the simulator (starting from the current position). Lookahead runs to the formation end + BOSS_AFTER frames (up to BOSS_LOOK).
+    # If the box gap falls to BOSS_MARGIN or less, the plan is not started
+    BOSS_CHECK = True
+    BOSS_KINDS = (20, 21)
+    BOSS_MARGIN = 6 * DOT
+    BOSS_AFTER = 20
+    BOSS_LOOK = 200
+
+    def _boss_check(self, s, key, entry, first_now):
+        """A description string if the boss comes near the player midway through the plan. None if not"""
+        if self.plan_sim is None or s.regs is None or s.ram is None:
+            return None
+        if not any(o.kind in self.BOSS_KINDS for o in s.objects):
+            return None
+        pp = self.plan_paths.get(key, entry, self.lib["plans"].get(key, [])) if self.plan_paths is not None else None
+        t_end = pp[0] if pp is not None else (entry.get("perfect_at") or 300)
+        n = max(1, min(self.BOSS_LOOK, t_end + self.BOSS_AFTER))
+        sim = self.plan_sim
+        try:
+            c = make_controller(entry, sim, demo=self.demo, robust=True)
+        except Exception:
+            return None
+        t0 = 0 if first_now else 1                 # plan frame of this state (same as step)
+
+        def inp(i):
+            tt = t0 + i - 1
+            if tt <= 0:
+                return 0
+            c.frame = tt - 1
+            return c(tt)
+        self.boss_checks += 1
+        try:
+            frames = sim.predict_run(s.ram, s.regs, n, kinds=self.BOSS_KINDS, p2_input=inp)
+        except Exception as e:
+            self.log(f"[perfect] formation {key}: boss check failed ({e})")
+            return None
+        path, boxes = sim.last_player_path, sim.last_boxes
+        me_def = (-3 * DOT, 3 * DOT, -3 * DOT, 3 * DOT)
+        ob_def = (-16 * DOT, 16 * DOT, -16 * DOT, 16 * DOT)
+
+        def gap(ax, ay, ab, bx, by, bb):
+            gx = max(bx + bb[2] - (ax + ab[3]), ax + ab[2] - (bx + bb[3]))
+            gy = max(by + bb[0] - (ay + ab[1]), ay + ab[0] - (by + bb[1]))
+            return max(gx, gy)
+        for i, objs in enumerate(frames):
+            if i >= len(path):
+                break
+            mx, my = path[i]
+            bx = boxes[i] if i < len(boxes) else {}
+            mb = bx.get("me") or me_def
+            for slot, kind, ox, oy, hp in objs:
+                g = gap(mx, my, mb, ox, oy, bx.get(slot) or ob_def)
+                if g <= self.BOSS_MARGIN:
+                    return (f"the boss (kind {kind}) would come {max(0, g) // DOT} dots near the player at t={t0 + i + 1} "
+                            f"along the plan (the formation ends at t={t_end})")
+        self.log(f"[perfect] formation {key}: the boss is on the field, but it does not come near the plan "
+                 f"(checked {len(frames)} frames)")
+        return None
+
+    # Diverting the aim of parabolic attacks (kinds 10-12) that launch midway through a plan
+    #   An attack waits 27 runs after appearing, then aims at the player X at the launch frame (see tss_p2_agent.Agent.lure_goal).
+    #   Horizontal speed at launch is "(aimed X - current X) / T" (T: frames until the attack reaches the player's height), vertical speed
+    #   does not depend on the player position (confirmed in the simulator). So if the player X at launch is off by d,
+    #   the attack X τ frames after launch is off by d × τ / T.
+    #   1. When an attack appears (during the plan, or before it starts and launching midway), look ahead once, past the launch,
+    #      the case of continuing the plan as is (player path and attack path)
+    #   2. If the attack comes closer than AIM_SAFE, among the sideways shifts (k frames) allowed by the dodge table (tss_dodge)
+    #      that finish at the moment of launch, recompute the attack path with the formula above and choose the one that gets farthest away
+    #   3. Press that direction from k frames before launch (no shots). Then return to the plan
+    BUBBLE12 = True            # check for missed bubbles in formation 12 (tss_bubble12.py)
+    AIM_DODGE = True
+    AIM_DRY = False            # for testing: only predict, do not side-step
+    AIM_AFTER = 110            # how many frames after launch to look ahead
+    AIM_SAFE = 20 * DOT        # divert the aim if the attack comes closer than this
+    AIM_GAIN = 6 * DOT         # only use diversions that gain at least this much distance
+    AIM_DIRS = (4, 8, 5, 9)    # left, right, up-left, up-right
+
+    def _aim_check(self, s, key, ctl, t):
+        ag = self.agent
+        if ag is None or self.plan_sim is None or s.regs is None or self.dodge_table is None or self.pre_dodge is not None:
+            return
+        for slot, a in list(ag.att_track.items()):
+            if slot in self.aim_checked or a["launch"] is not None or a["appear"] is None:
+                continue
+            self.aim_checked.add(slot)
+            lin = a["appear"] + ag.LAUNCH_WAIT - ag.logic_t          # until launch (game logic runs)
+            if lin < 11:
+                continue                                              # no time to side-step
+            self.aim_stats["checked"] += 1
+            r = self._aim_plan(s, key, ctl, t, slot, lin)
+            if r is not None:
+                a["aim"] = "dry" if self.AIM_DRY else "shifted"
+                if not self.AIM_DRY:
+                    self.pre_dodge = r
+                    return
+
+    def _aim_plan(self, s, key, ctl, t, slot, lin):
+        from tss_dodge import clone_controller
+        c = clone_controller(ctl)
+        c.sim = self.plan_sim
+
+        # The state before lookahead frame i (from 1) is the agent's state at time t + i - 1. The input the agent returns at that time
+        # takes effect in the game from the next logic run (= lookahead frame i), so frame i is given the input of time t + i - 1
+        # (2026-12-03: previously the input of t + i was given, predicting the player one frame ahead of reality)
+        def inp(i):
+            c.frame = t + i - 2
+            return c(t + i - 1)
+        n = lin + self.AIM_AFTER
+        pred = self.plan_sim.predict_run(s.ram, s.regs, n, kinds=(10, 11, 12), p2_input=inp)
+        me = self.plan_sim.last_player_path
+        att = []
+        for fr in pred:
+            p = [(x, y) for sl, k_, x, y, hp in fr if sl == slot]
+            if not p:
+                break
+            att.append(p[0])
+        m = min(len(att), len(me))
+        L = next((i for i in range(1, m) if att[i] != att[i - 1]), None)      # launch frame (lookahead index)
+        if L is None:
+            return None
+        dist = lambda i, ax, mx_: max(abs(ax - mx_), abs(att[i][1] - me[i][1]))
+        d0 = min((dist(i, att[i][0], me[i][0]) for i in range(L, m)), default=1 << 30)
+        if d0 >= self.AIM_SAFE:
+            return None
+        self.aim_stats["danger"] += 1
+        # T: frames for the attack to come down to the player's height at launch
+        my = me[L - 1][1]
+        T = next((i - L for i in range(L + 1, len(att)) if att[i - 1][1] >= my > att[i][1]), None)
+        if not T or T < 10:
+            return None
+        tL = t + L                                    # launch in plan frames
+        cands_ = []
+        speed = self.cur_speed(s.ram)
+        best = None
+        for k in (10, 20):
+            a0 = tL - k
+            if a0 <= t:
+                continue
+            for d, kk in self.dodge_table.allowed(key, a0, self.active[1] if self.active else None):
+                if kk != k or d not in self.AIM_DIRS:
+                    continue
+                sh = speed * k * (1 if d & 8 else -1)
+                # while shifted it widens up to sh, and returns to 0 while returning (k frames)
+                def me_x(i):
+                    j = i - (L - k)
+                    if j <= 0:
+                        return me[i][0]
+                    if j <= k:
+                        return me[i][0] + sh * j // k
+                    return me[i][0] + sh * max(0, 2 * k - j) // k
+                dmin = min(dist(i, att[i][0] + sh * (i - L) // T, me_x(i)) for i in range(max(1, L - k), m))
+                cands_.append((dmin, a0, d, k))
+        need = max(self.AIM_SAFE, d0 + self.AIM_GAIN)
+        best = None
+        unsafe = 0
+        for c_ in sorted(cands_, reverse=True):
+            if c_[0] < need:
+                break
+            if self.AIM_SAFE_CHECK and not self._shift_safe(s, ctl, t, c_[1], c_[2], c_[3]):
+                unsafe += 1                   # touches zako (or attacks) at the shifted position
+                continue
+            best = c_
+            break
+        if best is None and unsafe:
+            self.aim_stats["no_shift"] += 1
+            self.agent.att_track[slot]["aim"] = "noshift"
+            self.log(f"[perfect] formation {key}: t={t} attack (slot {slot}) launching at t={tL} will come {d0 // DOT} dots "
+                     f"near the plan; every shift that helps would touch a zako ({unsafe} tried)")
+            return None
+        if best is None and cands_:
+            best = max(cands_)
+        if best is None or best[0] < need:
+            self.aim_stats["no_shift"] += 1
+            self.agent.att_track[slot]["aim"] = "noshift"
+            self.log(f"[perfect] formation {key}: t={t} attack (slot {slot}) launching at t={tL} will come {d0 // DOT} dots "
+                     f"near the plan; no shift helps" + (f" (best {best[0] // DOT} dots)" if best else ""))
+            return None
+        dmin, a0, d, k = best
+        return (a0, d, k, f"attack (slot {slot}) launching at t={tL} would come {d0 // DOT} dots near the plan "
+                          f"(after shifting: {dmin // DOT} dots)")
+
+    # when side-stepping to divert an attack's aim, look ahead whether the player touches zako or attacks at the shifted position
+    # (MAME test 2026-12-02: after --prep made plans start near the waiting position, hits from touching zako at the shifted position increased)
+    AIM_SAFE_CHECK = True
+    SHIFT_CONTACT = 7 * DOT    # while shifted until a while after returning, consider it touching if closer than this to a formation zako center
+    SHIFT_AFTER = 12           # also check this many frames after returning
+    # When replies are late, the side-step input stays for a few frames (2026-12-03 test play: after shifting toward a column of zako,
+    # the return was delayed by late replies and the player touched a zako). Also check with the same criterion with the shift extended by SHIFT_LAG frames
+    SHIFT_LAG = 4
+
+    def _shift_path(self, s, ctl, t, a0, d, k, plan_only=False, lag=0):
+        """From a0 (plan frame), press d for k frames (as planned if plan_only), then look ahead the movement returning to the plan.
+        (life dropped?, closest distance to a formation zako center from a0 to a0 + k + SHIFT_AFTER)"""
+        from tss_dodge import clone_controller
+        sim = self.plan_sim
+        c = clone_controller(ctl)
+        c.sim = sim
+        life0 = s.ram[LIFE]
+        st = {"hurt": False, "min": 1 << 30}
+        end = a0 + k + lag + self.SHIFT_AFTER
+
+        # The state before lookahead frame i (from 1) is the agent's state at time t + i - 1. The input the agent returns at that time
+        # takes effect in the game from the next logic run (= lookahead frame i), so frame i is given the input of time t + i - 1
+        # (2026-12-03: previously the input of t + i was given, predicting the player one frame ahead of reality)
+        def inp(i):
+            tt = t + i - 1
+            if tt > a0:
+                if bytes(sim.u.mem_read(0x10D014, 1))[0] < life0:
+                    st["hurt"] = True
+                    raise _LureStop()
+                m = bytes(sim.u.mem_read(0x100000, 0x6000))     # objects on 2P's field and the player ($103400-$1059FF)
+                py, px = struct.unpack(">HH", m[0x5900:0x5904])
+                for o in range(P.P2F, P.P2F + 30 * 0x100, 0x100):
+                    if m[o + 0x28] and m[o + 0x7B] in (1, 2, 3):
+                        zy, zx = struct.unpack(">HH", m[o:o + 4])
+                        st["min"] = min(st["min"], max(abs(zx - px), abs(zy - py)))
+            if not plan_only and a0 <= tt < a0 + k + lag:
+                return d
+            c.frame = tt - 1
+            return c(tt)
+        try:
+            sim.predict_run(s.ram, s.regs, max(1, end - t + 1), p2_input=inp)
+        except _LureStop:
+            pass
+        return st["hurt"], st["min"]
+
+    def _shift_safe(self, s, ctl, t, a0, d, k):
+        """Whether the side-step does not lose life and does not come closer to formation zako than following the plan (or not closer than SHIFT_CONTACT)"""
+        if self.plan_sim is None or s.regs is None:
+            return True
+        for lag in ((0, self.SHIFT_LAG) if self.SHIFT_LAG else (0,)):
+            hurt, mn = self._shift_path(s, ctl, t, a0, d, k, lag=lag)
+            if hurt:
+                return False
+            if mn >= self.SHIFT_CONTACT:
+                continue
+            bk = (t, a0, k + lag)
+            base = self._shift_base.get(bk) if hasattr(self, "_shift_base") else None
+            if base is None:
+                base = self._shift_path(s, ctl, t, a0, d, k + lag, plan_only=True)[1]   # as planned (checked over the same time span)
+                if not hasattr(self, "_shift_base") or any(k_[0] != t for k_ in self._shift_base):
+                    self._shift_base = {}
+                self._shift_base[bk] = base
+            if mn < base - DOT:                                  # shifting comes closer than following the plan
+                return False
+        return True
+
+    def _dodge_decision(self, s, key, ctl, t, why="danger"):
+        """When a dangerous object is near: "continue" (continuing the plan does not get hit) / (direction, k) (dodge) / None (abandon the plan)"""
+        if t <= self.safe_until:
+            return "continue"
+        allowed = self.dodge_table.allowed(key, t, self.active[1] if self.active else None) if self.dodge_table else []
+        H = self.DODGE_H
+        use_sim = self.evaluator is not None and self.plan_sim is not None and s.regs is not None
+        if use_sim:
+            try:
+                plan_seq = self._plan_inputs(s, ctl, t, H)
+                cands = [plan_seq] + [[d] * min(k, H) + [0] * max(0, H - k) for d, k in allowed]
+                evs = self.evaluator(s, cands)
+            except Exception as e:
+                self.log(f"[perfect] dodge: prediction failed ({e}); stop the plan")
+                return None
+            real_hit = lambda ev: ev[6]
+            if real_hit(evs[0]) > H and (not self.CONTINUE_MARGIN or evs[0][1] > self.CONTINUE_GAP):
+                self.safe_until = t + 3            # re-check every 3 frames
+                if self.dodge_log != (key, "continue"):
+                    self.log(f"[perfect] formation {key}: t={t} {why} nearby, but the plan is predicted safe: continue")
+                    self.dodge_log = (key, "continue")
+                self.dodge_stats["continue"] += 1
+                return "continue"
+            best = None
+            safe = []
+            for (d, k), ev in zip(allowed, evs[1:]):
+                if real_hit(ev) <= H:
+                    continue
+                sc = (ev[0], ev[1], -k)            # boxes approach later, larger gap, shorter
+                safe.append((sc, (d, k)))
+                if best is None or sc > best[0]:
+                    best = (sc, (d, k))
+            if best is not None and self.RESCUE and self.RESCUE_DODGE_CHECK:
+                # look ahead dodge candidates to the formation end after returning to the plan, and choose those that keep the perfect
+                r = self._rescue(s, key, ctl, t, why, dodges=[dk for _sc, dk in sorted(safe, reverse=True)], only_dodges=True)
+                if r is not None and r != "pending":
+                    return r
+            if best is not None and self.DODGE_VERIFY:
+                # the evaluation above assumes "stop after dodging". Actually the player returns to the plan, so look ahead the dodge-and-return movement
+                # for k + DODGE_TAIL frames and choose, best first, those that really do not hit (2026-12-04 test play:
+                # after dodging down for 20 frames, returning to the plan moved toward a boss coming straight down and hit it at the bottom of the screen)
+                best = self._verify_dodges(s, ctl, t, [dk for _sc, dk in sorted(safe, reverse=True)], key)
+            if best is None:
+                self.dodge_stats["none"] += 1
+                if allowed:
+                    self.log(f"[perfect] formation {key}: t={t} no safe dodge among {len(allowed)} allowed")
+                if (self.RESCUE and self.RESCUE_SKIP_NEAR and real_hit(evs[0]) <= self.RESCUE_SKIP_NEAR):
+                    # following the plan hits soon: skip the time-consuming rescue lookahead and leave it to normal evasion at once (do not delay the reply)
+                    return None
+                if self.RESCUE:
+                    r = self._rescue(s, key, ctl, t, why, dodges=list(allowed))
+                    if r == "pending":
+                        # candidates could not all be checked within this frame's time. If the hit when following the plan is still further ahead,
+                        # continue the plan for just one frame and check the remaining candidates on the next frame
+                        if real_hit(evs[0]) > self.RESCUE_CARRY_MIN:
+                            self.rescue_stats["carried"] += 1
+                            return "continue"
+                        r = None
+                    if r is not None:
+                        return r
+                return None
+        else:
+            # without --rom: among allowed (direction, k), the one that gets farthest from the dangerous object (assuming it moves straight at its current movement)
+            objs = [o for o in s.objects if o.kind in self.DANGER_KINDS]
+            best = None
+            for d, k in allowed:
+                v_ = self.cur_speed(s.ram)
+                vx = (v_ if d & 8 else 0) - (v_ if d & 4 else 0)
+                vy = (v_ if d & 1 else 0) - (v_ if d & 2 else 0)
+                dmin = 1 << 30
+                for i in range(1, H + 1):
+                    j = min(i, k)
+                    mx, my = s.x + vx * j, s.y + vy * j
+                    for o in objs:
+                        dmin = min(dmin, max(abs(o.x + o.dx * i - mx), abs(o.y + o.dy * i - my)))
+                if dmin >= self.ATTACK_NEAR and (best is None or dmin > best[0]):
+                    best = (dmin, (d, k))
+            if best is None:
+                self.dodge_stats["none"] += 1
+                return None
+        d, k = best[1]
+        from tss_dodge import DIR_NAME
+        self.dodge_stats["dodge"] += 1
+        self.dodge_log = (key, "dodge", t)
+        self.log(f"[perfect] formation {key}: t={t} dodge {DIR_NAME.get(d, d)} for {k} frames, then back to the plan")
+        return (d, k)
+
+    DODGE_VERIFY = True
+    DODGE_TAIL = 16            # after dodging and returning to the plan, also confirm no hit for this many frames
+    RESCUE_SKIP_NEAR = 6       # if following the plan hits within this many frames, do not do the rescue lookahead
+
+    def _verify_dodges(self, s, ctl, t, dodges, key):
+        """Of dodges (best first), look ahead the dodge-and-return movement for k + DODGE_TAIL frames, and return one that loses no life
+        and whose box gap in the first DODGE_H frames is larger than CONTINUE_GAP (as (evaluation, (d, k)); None if none).
+        After the per-frame time (FRAME_BUDGET) has passed, check no more (the first one is always checked)"""
+        from tss_dodge import clone_controller
+        sim = self.plan_sim
+        life0 = s.ram[LIFE]
+        H = self.DODGE_H
+        for n_, (d, k) in enumerate(dodges):
+            if n_ > 0 and self._time_left() <= 0.003:
+                self.dodge_stats["verify_timeout"] = self.dodge_stats.get("verify_timeout", 0) + 1
+                break
+            c = clone_controller(ctl)
+            c.sim = sim
+            out = []
+            hurt = [False]
+
+            def inp(i, d=d, k=k, c=c, out=out, hurt=hurt):
+                tt = t + i - 1
+                if i > 1 and bytes(sim.u.mem_read(0x100000 + LIFE, 1))[0] < life0:
+                    hurt[0] = True
+                    raise _LureStop()
+                if tt < t + k:
+                    b = d
+                else:
+                    c.frame = tt - 1
+                    b = c(tt)
+                out.append(b)
+                return b
+            try:
+                sim.predict_run(s.ram, s.regs, k + self.DODGE_TAIL, p2_input=inp)
+                if bytes(sim.u.mem_read(0x100000 + LIFE, 1))[0] < life0:
+                    hurt[0] = True
+            except _LureStop:
+                pass
+            if hurt[0]:
+                self.dodge_stats["verify_hit"] = self.dodge_stats.get("verify_hit", 0) + 1
+                continue
+            seq = (out + [0] * H)[:H]
+            ev = self.evaluator(s, [seq])[0]
+            if ev[6] > H and ev[1] > self.CONTINUE_GAP:
+                return ((ev[0], ev[1], -k), (d, k))
+            self.dodge_stats["verify_close"] = self.dodge_stats.get("verify_close", 0) + 1
+        return None
+
+    # Rescue before aborting: when the short-range (DODGE_H frames) lookahead shows "continuing the plan gets hit, and the dodge table's dodges do not work either",
+    # do not abandon at once; look ahead the following changes to the formation end, and if one perfects without being hit, continue with it.
+    #   1. shift shot times (only the next shot / all remaining by ±1-4 frames)
+    #   2. dodge and return to the plan (those allowed by the dodge table, then 8 directions x RESCUE_KS frames)
+    #   3. in addition to 2, delay shots by the dodge time (k frames) (only the next shot / all remaining)
+    #   4. evade without firing (when the chain has started or no shots remain; RESCUE_EVADE below)
+    # The lookahead uses the same input as the actual movement (press the direction while dodging, then back to the controller; the plan's shots go through _filter_fire).
+    # The chosen one is confirmed to also satisfy the short-range judgement (box gap larger than CONTINUE_GAP).
+    # RESCUE_DODGE_CHECK: even when the dodge table has safe dodges, first choose ones that keep the perfect after returning to the plan
+    # (previously the one with the best short-range evaluation was chosen, and the chain sometimes broke after returning). If none is found, choose as before
+    RESCUE = True
+    RESCUE_DODGE_CHECK = True
+    RESCUE_MAX = 400           # maximum lookahead frames (if the formation has not ended by then, considered a failure)
+    RESCUE_BUDGET = 0.6        # upper limit of lookahead time per rescue (seconds)
+    RESCUE_SHIFTS = (1, -1, 2, -2, 3, -3, 4, -4)
+    RESCUE_DIRS = (4, 8, 1, 2, 5, 9, 6, 10)    # left, right, up, down, up-left, up-right, down-left, down-right
+    RESCUE_KS = (4, 8, 12)
+    # 4. Evade without firing (EvadeController): abandon the plan and move to the current position or an edge position (LURE_CANDS) while avoiding formation zako,
+    #    waiting for the chain to end (also after dodging). Effective when the chain is already progressing and no more shots are needed.
+    #    If found, this control is treated as the rest of the plan from then on (same as lure, moving to the edge after detonation)
+    RESCUE_EVADE = True
+    RESCUE_DEBUG = False       # for testing: log all candidates tried in the rescue and their results
+    # Real-time limit (2026-12-03 test play: a rescue lookahead took 184-612 ms, during which MAME could not wait for replies
+    # (Lua py_timeout = 0.05 s) and proceeded with the previous input; input stopped for 6+ frames and the player was hit).
+    # FRAME_BUDGET: time allowed for thinking per frame (seconds since step was called). None = no limit (for tests where the game waits for replies).
+    # The rescue lookahead is cut off at this deadline; if candidates remain and the hit when following the plan is more than RESCUE_CARRY_MIN frames away,
+    # continue the plan for one frame and check the remaining candidates on the next frame (up to RESCUE_BUDGET seconds in total)
+    FRAME_BUDGET = None
+    RESCUE_CARRY_MIN = 6
+
+    def _time_left(self):
+        import time
+        return 1e9 if self.frame_deadline is None else self.frame_deadline - time.time()
+
+    def _full_check(self, s, key, ctl, entry, t, dodge=None, ids=None, delta=0, alt=None):
+        """From now (plan frame t), dodge with dodge = (direction, k) (None: no dodge), shift shots ids by delta,
+        and look ahead continuing the plan to the formation end. (perfect without hit?, input sequence, description). None if shifting is not possible.
+        alt: control used instead of the plan (e.g. EvadeController that evades without firing; followed after dodging)"""
+        import types, time
+        from tss_dodge import clone_controller
+        sim = self.plan_sim
+        c = clone_controller(alt if alt is not None else ctl)
+        c.sim = sim
+        e2 = entry
+        if ids:
+            e2 = shift_shot_targets(entry, c, t, self.st_used, ids, delta)
+            if not shift_shots(c, ids, delta, t):
+                return None
+        fp = types.SimpleNamespace(zorder=list(self.zorder), zorder_seen=set(self.zorder_seen), st_used=set(self.st_used),
+                                   SHOT_CHECK=self.SHOT_CHECK, log=lambda *a: None)
+        life0 = s.ram[LIFE]
+        st = {"res": None, "prev": None, "chain": None, "lost": 0}
+        out = []
+
+        dl = self.frame_deadline
+
+        def inp(i):
+            tt = t + i - 1
+            if dl is not None and time.time() > dl:
+                st["res"] = "out of time"
+                raise _LureStop()
+            # read only the field objects ($100000-$105FFF; _filter_fire also looks only here) and 2P's values ($10D000-)
+            # (copying all 64KB makes each lookahead several times slower)
+            ram = bytes(sim.u.mem_read(0x100000, 0x6000))
+            s2 = bytes(sim.u.mem_read(0x100000 + S2, 0x520))
+            if s2[0x14] < life0:
+                st["res"] = f"hit at t={tt}"
+                raise _LureStop()
+            cur = {o // 0x100 for o in range(0, 30 * 0x100, 0x100)
+                   if ram[P.P2F + o + 0x28] and ram[P.P2F + o + 0x7B] in P.ZAKO_KINDS}
+            chain = s2[0x50F]
+            if st["prev"] is not None:
+                died = st["prev"] - cur
+                st["lost"] += max(0, len(died) - (chain - st["chain"]) % 256)
+                if st["lost"] >= 2:
+                    st["res"] = f"2 zako lost outside the chain by t={tt}"
+                    raise _LureStop()
+            st["prev"], st["chain"] = cur, chain
+            if s2[0x50A] != 0 and not cur:
+                n_, c_ = s2[0x50E], s2[0x50F]
+                st["res"] = "perfect" if (n_ > 0 and c_ + 1 == n_) else f"over at t={tt}: {c_} of {n_} by explosion"
+                st["end"] = tt
+                raise _LureStop()
+            if dodge is not None and tt < t + dodge[1]:
+                b = dodge[0]
+            else:
+                c.frame = tt - 1
+                b = c(tt) if alt is not None else PerfectPlayer._filter_fire(fp, c(tt), tt, key, e2, ram)
+            out.append(b)
+            return b
+        try:
+            sim.predict_run(s.ram, s.regs, self.RESCUE_MAX, p2_input=inp)
+        except _LureStop:
+            pass
+        res = st["res"] or f"not over by t={t + self.RESCUE_MAX}"
+        if res == "out of time":
+            return "timeout"
+        if res != "perfect":
+            return False, out, res
+        # short-range judgement (same criterion as when continuing the plan)
+        H = self.DODGE_H
+        seq = (out + [0] * H)[:H]
+        ev = self.evaluator(s, [seq])[0]
+        if not (ev[6] > H and ev[1] > self.CONTINUE_GAP):
+            return False, out, f"perfect at t={st['end']}, but too close in the next {H} frames (gap {ev[1] // DOT} dots)"
+        return True, out, f"perfect at t={st['end']}"
+
+    def _rescue(self, s, key, ctl, t, why, dodges=(), only_dodges=False):
+        """Rescue before aborting (described above). If found, returns "continue" or (direction, k); if shots are shifted, the actual plan
+        (controller and shot_targets) is shifted too. None if not found"""
+        import time
+        if self.plan_sim is None or s.regs is None or self.evaluator is None or not self.active:
+            return None
+        from tss_dodge import DIR_NAME
+        entry = self.active[1]
+        t0 = time.time()
+        shots = plan_shots(ctl, t)
+        nxt = [shots[0][0]] if shots else []
+        alls = [i for i, _f in shots]
+        cands = []                                   # (dodge or None, shots to shift, amount, description)
+        if only_dodges:
+            for d, k in dodges:
+                cands.append(((d, k), None, 0, ""))
+        else:
+            shift = [(None, nxt, dl, f"shift the next shot by {dl:+d}") for dl in self.RESCUE_SHIFTS if nxt]
+            shift += [(None, alls, dl, f"shift all {len(alls)} remaining shots by {dl:+d}")
+                      for dl in self.RESCUE_SHIFTS if len(alls) > 1]
+            seen = set()
+            table, other = [], []
+            for dk in list(dodges) + [(d, k) for k in self.RESCUE_KS for d in self.RESCUE_DIRS]:
+                if dk not in seen:
+                    seen.add(dk)
+                    (table if dk in dodges else other).append((dk, None, 0, ""))
+            delay = []
+            for k in self.RESCUE_KS:
+                for d in self.RESCUE_DIRS:
+                    if alls:
+                        delay.append(((d, k), nxt, k, f"and delay the next shot by {k}"))
+                    if len(alls) > 1:
+                        delay.append(((d, k), alls, k, f"and delay all remaining shots by {k}"))
+            evade = []
+            chain = s.ram[S2 + 0x50F] > 0                # the chain (detonation) has already started
+            if self.RESCUE_EVADE and (chain or not shots):
+                # evade without firing: at the current position (avoiding zako only) and at edge positions (LURE_CANDS). Also after dodging
+                goals = [("stay", None)] + [(nm, (gx, gy)) for nm, gx, gy in self.LURE_CANDS]
+                evade += [(None, None, 0, f"stop shooting and evade ({nm})", g) for nm, g in goals]
+                evade += [((d, k), None, 0, "then stop shooting and evade (stay)", None)
+                          for k in self.RESCUE_KS for d in self.RESCUE_DIRS]
+                n_first = len(evade)                     # current position, and current position after dodging (tried first)
+                evade += [((d, k), None, 0, f"then stop shooting and evade ({nm})", g)
+                          for nm, g in goals[1:] for k in self.RESCUE_KS for d in self.RESCUE_DIRS]
+            else:
+                n_first = 0
+            # order: if no shots remain, evading without firing first (returning to the plan would only move).
+            # if shots remain, continuing the plan first (evading without firing only when the chain has started)
+            if not shots:
+                cands = evade + table + other
+            else:
+                cands = shift + table + evade[:n_first] + other + delay + evade[n_first:]
+        if not cands:
+            return None
+        cands = [c_ if len(c_) == 5 else c_ + (False,) for c_ in cands]     # 5th: goal when evading without firing (False: continue the plan)
+        # whether this continues one that timed out on the previous frame (same formation, same kind of rescue, continuing from the previous frame)
+        rk = (key, only_dodges)
+        start, spent = 0, 0.0
+        rr = self.rescue_resume
+        self.rescue_resume = None
+        if rr is not None and rr[0] == rk and 0 < t - rr[1] <= 2:
+            start, spent = rr[2], rr[3]
+        else:
+            self.rescue_stats["dodge_checked" if only_dodges else "tried"] += 1
+        n = 0
+        found = None
+        last = ""
+        timed_out = False
+        i = start
+        while i < len(cands):
+            dk, ids, dl, desc, eg = cands[i]
+            if time.time() - t0 + spent > self.RESCUE_BUDGET:
+                break
+            if self._time_left() <= 0.002:
+                timed_out = True
+                break
+            alt = EvadeController(self.plan_sim, eg) if eg is not False else None
+            r = self._full_check(s, key, ctl, entry, t, dk, ids, dl, alt=alt)
+            if r == "timeout":
+                timed_out = True
+                if i == start:
+                    i += 1             # skip candidates that cannot be checked even within one frame's time (so as not to stay stuck on the same one)
+                break
+            i += 1
+            if r is None:
+                continue
+            n += 1
+            ok, _inputs, res = r
+            last = res
+            if self.RESCUE_DEBUG:
+                self.log(f"[perfect]   rescue candidate: dodge={dk} shift={dl if ids else 0} evade={eg} {desc}: {res}")
+            if ok:
+                found = (dk, ids, dl, desc, res, eg)
+                break
+        ms = int((time.time() - t0) * 1000)
+        if found is None and timed_out and i < len(cands) and time.time() - t0 + spent <= self.RESCUE_BUDGET:
+            self.rescue_resume = (rk, t, i, spent + time.time() - t0)
+            self.rescue_stats["out_of_time"] += 1
+            if self.RESCUE_DEBUG:
+                self.log(f"[perfect] formation {key}: t={t} rescue ({why}): out of time after {i} of {len(cands)} ({ms} ms)")
+            return "pending"
+        if found is None:
+            if not only_dodges:
+                self.log(f"[perfect] formation {key}: t={t} rescue ({why}): none of {i} variants keeps the perfect "
+                         f"({ms} ms; last: {last})")
+            return None
+        dk, ids, dl, desc, res, eg = found
+        if eg is not False:
+            # from here on, evade without firing (treated like lure, moving to the edge after detonation: danger checks and rescue continue with this control)
+            self.lure = EvadeController(self.shim, eg)
+            self.lure_wait_plan = None
+            self.rescue_stats["evade"] += 1
+        if ids:
+            self.active[1] = shift_shot_targets(entry, ctl, t, self.st_used, ids, dl)
+            shift_shots(ctl, ids, dl, t)
+        if eg is not False:
+            what = (f"dodge {DIR_NAME.get(dk[0], dk[0])} for {dk[1]} frames, " if dk else "") + desc
+        else:
+            what = (f"dodge {DIR_NAME.get(dk[0], dk[0])} for {dk[1]} frames then back to the plan" if dk else "continue the plan") \
+                + (f" ({desc})" if desc else "")
+        if only_dodges:
+            self.rescue_stats["dodge_kept"] += 1
+            self.log(f"[perfect] formation {key}: t={t} {why} nearby: {what} — the full lookahead keeps the perfect "
+                     f"({res}; {n} checked, {ms} ms)")
+        else:
+            self.rescue_stats["rescued"] += 1
+            self.log(f"[perfect] formation {key}: t={t} rescue ({why}): {what} — the full lookahead keeps the perfect "
+                     f"({res}; {n} checked, {ms} ms)")
+        if dk is None:
+            self.safe_until = t + 3
+            return "continue"
+        self.dodge_stats["dodge"] += 1
+        self.dodge_log = (key, "dodge", t)
+        return dk
+
+    # formations (script numbers) for which the perfect is given up early on zako contact. Those prone to zako contact because of the detonation position
+    ZAKO_GUARD = {15, 25, 30}
+    GUARD_IN_DEMO = False      # for testing: also give up early on zako contact in the demo
+    GUARD_NO_SIM = False       # even without --rom, give up based on the current-movement estimate (in tests gave up 71 of 101 times; too many)
+    GUARD_NEAR = 32 * DOT      # check when a formation zako is closer than this
+    GUARD_LOOK = 12            # without --rom: how many frames ahead to look at the current movement
+    GUARD_HIT = 7 * DOT        # without --rom: consider it a hit if closer than this
+
+    def _zako_near(self, s):
+        return any(o.kind in (1, 2, 3) and max(abs(o.x - s.x), abs(o.y - s.y)) < self.GUARD_NEAR for o in s.objects)
+
+    def _zako_guard(self, s, key, ctl, t):
+        """"continue" / (direction, k) / None (give up). With --rom, lookahead (also while a bubble pops and the zako comes out, following the game's routines)"""
+        if t <= self.safe_until:
+            return "continue"
+        if self.evaluator is not None and self.plan_sim is not None and s.regs is not None:
+            return self._dodge_decision(s, key, ctl, t, why="zako")
+        if not self.GUARD_NO_SIM:
+            return "continue"        # not used without --rom (the current-movement estimate gave up too often)
+        for o in s.objects:
+            if o.kind not in (1, 2, 3):
+                continue
+            for i in range(0, self.GUARD_LOOK + 1):
+                if max(abs(o.x + o.dx * i - s.x), abs(o.y + o.dy * i - s.y)) < self.GUARD_HIT:
+                    return None
+        self.safe_until = t + 2
+        return "continue"
+
+    # checking the HP of shot targets (uses the shot_targets that tss_shot_targets.py put into plans)
+    SHOT_CHECK = True
+
+    def _filter_fire(self, bits, t, key, entry, ram):
+        """Do not fire if the zako targeted by the shot the plan is about to fire is already at or below the target HP (or has no bubble left, or is gone).
+        Handles formation zako that come out with reduced HP, e.g. early in stage 1"""
+        # remember the order zako appeared (from the plan start)
+        for z in P.Env.zako(ram):
+            if z[0] not in self.zorder_seen:
+                self.zorder_seen.add(z[0])
+                self.zorder.append(z[0])
+        if not (bits & 16) or not self.SHOT_CHECK:
+            return bits
+        tg = entry.get("shot_targets")
+        if not tg:
+            return bits
+        rec = None
+        for i, (f, k, hp0, bub0) in enumerate(tg):
+            if i in self.st_used or abs(f - t) > 2:
+                continue
+            if rec is None or abs(f - t) < abs(tg[rec][0] - t):
+                rec = i
+        if rec is None:
+            return bits
+        self.st_used.add(rec)
+        f, k, hp0, bub0 = tg[rec]
+        if k >= len(self.zorder):
+            return bits                       # the target has not appeared yet (differs from the plan): fire as is
+        o = P.P2F + self.zorder[k] * 0x100
+        alive = ram[o + 0x28] and ram[o + 0x7B] in P.ZAKO_KINDS
+        hp, bub = ram[o + 0x90], ram[o + 0x7C]
+        skip = None
+        if not alive:
+            skip = "already gone"
+        elif bub0 and bub != 1:
+            skip = "the bubble is already off"
+        elif not bub0 and hp <= hp0 - 1:
+            skip = f"its health is already {hp} (the plan expects {hp0} before this shot)"
+        if skip:
+            self.log(f"[perfect] formation {key}: t={t} skip the shot at zako #{k + 1}: {skip}")
+            return bits & ~16
+        return bits
+
+    # judging missed zako (abandon the plan once the perfect can no longer be achieved)
+    FAIL_CHECK = True
+    CHAIN_GAP = 45             # after detonation, if no zako is destroyed by the chain for this many frames, the chain is considered over
+                               # (a blast appears 8 frames after destruction and lasts about 29 frames)
+
+    def _perfect_lost(self, ram, t):
+        """The perfect condition is "destroyed by explosions + 1 = appeared". If 2 or more zako disappeared other than by the chain (destroyed by shots, left the screen),
+        or zako remain (or are still coming) after the chain stopped following detonation, it can no longer be achieved"""
+        cur = {z[0] for z in P.Env.zako(ram)}
+        chain = ram[S2 + 0x50F]
+        if self.fc_prev is None or t <= 1:
+            self.fc_prev, self.fc_chain, self.fc_lost, self.fc_last_chain = cur, chain, 0, None
+            return False
+        died = self.fc_prev - cur
+        dchain = (chain - self.fc_chain) % 256
+        nonchain = max(0, len(died) - dchain)
+        self.fc_lost += nonchain
+        if dchain:
+            self.fc_last_chain = t
+        if nonchain and self.fc_last_chain is None:
+            self.fc_last_chain = t            # detonation (the chain starts here)
+        self.fc_prev, self.fc_chain = cur, chain
+        if self.fc_lost >= 2:
+            self.lost_why = f"{self.fc_lost} zako were lost outside the chain (shot or escaped)"
+            return True
+        still_coming = ram[S2 + 0x50A] == 0           # the script is still running (more zako to come)
+        if self.fc_lost >= 1 and self.fc_last_chain is not None and t - self.fc_last_chain > self.CHAIN_GAP \
+                and (cur or still_coming):
+            self.lost_why = f"the chain stopped {t - self.fc_last_chain} frames ago with {len(cur)} zako left" \
+                            + (" (more to come)" if still_coming else "")
+            return True
+        return False
+
+    ATTACK_KINDS = (9, 10, 11, 12)
+    ATTACK_LOOK = 24           # sent attacks: how many frames ahead to look at their current movement
+    ATTACK_NEAR = 14 * DOT     # sent attacks: dangerous if they come closer than this meanwhile
+    # "path": judge sent attacks by where they are heading / "dist": the old judgement (dangerous within DANGER_DIST) /
+    # "both": dangerous within DANGER_DIST, or if closer than ATTACK_NEAR where they are heading (default. In the 2026-12-03 test play, an attack falling fast
+    # straight down was not noticed until 40 dots (about 6 frames before) and hit. After noticing, lookahead checks whether continuing the plan gets hit,
+    # so noticing early does not abandon the plan for attacks that do not hit)
+    DANGER_MODE = "both"
+
+    def _danger_obj(self, s):
+        """Dangerous object for which the plan should be abandoned (None if none).
+        Reapers and boss-related are dangerous within DANGER_DIST. Sent attacks decide their aim when they appear and do not chase the player
+        afterwards (they move straight or in a parabola), so advance them ATTACK_LOOK frames at their current movement and treat them as dangerous only if they come
+        closer than ATTACK_NEAR (do not abandon the plan for attacks that just pass nearby)"""
+        mode = self.DANGER_MODE
+        if mode == "both" and not (self.DODGE and self.plan_sim is not None):
+            mode = "dist"              # when lookahead cannot confirm, noticing early would abandon plans too often
+        for o in s.objects:
+            if o.kind not in self.DANGER_KINDS:
+                continue
+            d0 = max(abs(o.x - s.x), abs(o.y - s.y))
+            if o.kind in self.ATTACK_KINDS and mode in ("path", "both"):
+                if d0 < (self.DANGER_DIST if mode == "both" else self.ATTACK_NEAR):
+                    return o
+                if d0 > self.DANGER_DIST + self.ATTACK_LOOK * 6 * DOT:
+                    continue
+                for t in range(1, self.ATTACK_LOOK + 1):
+                    if max(abs(o.x + o.dx * t - s.x), abs(o.y + o.dy * t - s.y)) < self.ATTACK_NEAR:
+                        return o
+            elif d0 < self.DANGER_DIST:
+                return o
+        return None
+
+    def _danger(self, s):
+        return self._danger_obj(s) is not None
+
+
+# ---------------------------------------------------------------------------------------------
+# Practice: spawn the specified formations on the 1P side in order (a human practices as 1P, records with --record, and tss_human_ref.py turns it into plans)
+
+S1 = 0xC000                    # 1P-side values ($10C000-)
+P1F = 0x0000                   # objects on 1P's field
+
+
+class Practice1P:
+    """Same usage as PerfectPlayer (step / pop_writes). 2P is controlled by the agent as usual (step returns None), and
+    formations specified in library key form ("21/0@15", etc.) are spawned on the 1P side in order. To avoid disturbing the human's practice,
+    reapers and sent attacks that come to 1P's field are removed. Shows the result (perfect or not). Needs Lua's CONFIG.perfect_demo = true"""
+
+    GAP = 120
+    MAX_T = 1200
+
+    def __init__(self, lib, keys, log=print):
+        self.lib, self.keys, self.log = lib, keys, log
+        self.ptrs = lib["script_ptrs"]
+        self.shim = RamShim()
+        self.demo = True               # used to check Lua's write permission (tss_p2_agent)
+        self.i = 0
+        self.wait = 300
+        self.active = None             # (key, start frame)
+        self.pending = None
+        self.results = {}
+
+    def pop_writes(self):
+        w = self.shim.writes
+        self.shim.writes = []
+        return w
+
+    def _inject(self, key):
+        sc, d, speed = PerfectPlayer.parse_key(key, self.lib["speed"])
+        w = self.shim.u.mem_write
+        for i in range(32):
+            w(0x100000 + P1F + i * 0x100 + 0x28, b"\0")
+        for g in range(4):
+            w(0x10CD00 + g * 0x20, b"\0")
+        ptr = self.ptrs[sc]
+        wait = self.lib["script_waits"][sc]
+        w(0x10C502, struct.pack(">H", (wait * 8) & 0xFFFF))
+        w(0x10C504, struct.pack(">I", ptr + 2))
+        w(0x10C500, b"\0\0")
+        for a in (0x50D, 0x50E, 0x50F, 0x510, 0x512, 0x240, 0x220):
+            w(0x10C000 + a, b"\0")
+        w(0x10C509, bytes([sc]))
+        w(0x10C50A, b"\0")
+        w(0x10C50C, bytes([d]))
+        w(0x10C50B, bytes([speed]))
+        w(0x100000 + MARK, bytes([MARK_VAL]))
+
+    def _clean(self, ram):
+        for i in range(30):
+            o = P1F + i * 0x100
+            if ram[o + 0x28] and ram[o + 0x7B] in (5, 9, 10, 11, 12):
+                self.shim.u.mem_write(0x100000 + o + 0x28, b"\0")
+
+    def step(self, s):
+        ram = s.ram
+        if ram is None:
+            return None
+        self.shim.ram = ram
+        in_round = ram[0x2528] != 0 and ram[0x5928] != 0
+        if in_round:
+            self._clean(ram)
+        if self.active:
+            key, f0 = self.active
+            t = s.frame - f0
+            zs = [i for i in range(30) if ram[P1F + i * 0x100 + 0x28] and ram[P1F + i * 0x100 + 0x7B] in (1, 2, 3)]
+            sc = PerfectPlayer.parse_key(key, self.lib["speed"])[0]
+            if ram[S1 + 0x509] != sc or t > self.MAX_T:
+                self.log(f"[practice] {key}: interrupted (t={t})")
+                self.active = None
+            elif ram[S1 + 0x50A] != 0 and not zs:
+                n_, c_ = ram[S1 + 0x50E], ram[S1 + 0x50F]
+                ok = n_ > 0 and c_ + 1 == n_
+                r = self.results.setdefault(key, [0, 0])
+                r[0] += ok
+                r[1] += 1
+                self.log(f"[practice] {key}: {'PERFECT' if ok else 'no perfect'} ({c_} of {n_} by explosion, t={t})  [{r[0]}/{r[1]}]")
+                self.shim.u.mem_write(0x100000 + S1 + 0x502, b"\0\x08")
+                self.active = None
+                self.wait = self.GAP
+            return None
+        if self.pending:
+            key, f_inj = self.pending
+            if ram[MARK] == MARK_VAL:
+                self.pending = None
+                self.shim.u.mem_write(0x100000 + MARK, b"\0")
+                self.active = (key, s.frame - 1)
+                self.log(f"[practice] {key}: start")
+            elif s.frame - f_inj > 30:
+                self.pending = None
+                self.log("[practice] injection not seen (CONFIG.perfect_demo = true ?)")
+                self.wait = self.GAP
+            return None
+        if (not in_round or not (ram[0xBB31] & 0x80) or ram[S1 + 0x50B] == 0 or ram[S1 + 0x509] == 0xFF
+                or ram[S1 + 0x50A] > 1):
+            self.wait = max(self.wait, 60)
+            return None
+        self.wait -= 1
+        if self.wait > 0:
+            return None
+        key = self.keys[self.i % len(self.keys)]
+        self.i += 1
+        self._inject(key)
+        self.pending = (key, s.frame)
+        return None

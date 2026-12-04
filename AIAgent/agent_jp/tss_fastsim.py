@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+"""
+Twinkle Star Sprites  先読みの高速版（tss_sim.GameSim と同じ使い方）
+
+tss_sim.GameSim は unicorn で 68000 を動かし、フレームの区切りや当たり判定の箱の記録を Python で行う。
+この FastSim は、それらを C の拡張モジュール _tss_fastsim（68000 の実行は Musashi）で行う。
+メモリの割り当て、フレームの区切り、入力の与え方、戻り値は GameSim と同じ。
+
+    from tss_fastsim import FastSim
+    sim = FastSim("twinspri.zip", "neogeo.zip")
+    frames = sim.predict_run(ram, regs, 24, p2_input=lambda t: 8)
+
+使えるもの（GameSim と同じ）:
+    predict_run / predict_field / predict / hitbox / coin / field_objects / player_pos /
+    record_boxes / last_boxes / last_player_path / faults / waits / max_insn_per_frame /
+    u.mem_read / u.mem_write / u.reg_read（unicorn のレジスタの番号を受け付ける）
+
+ビルド: python3 setup_fastsim.py build_ext --inplace
+"""
+import math
+import struct
+from typing import Callable, List, Optional, Tuple
+
+import _tss_fastsim
+
+FRAME_WAIT = 0x00492A
+RAM_BASE = 0x100000
+RAM_SIZE = 0x10000
+A6 = 0x108000
+P2_FIELD = 0x103400
+P2_PLAYER = 0x105900
+BOSS_SLOTS = range(10, 30)
+STOP = 0xF00000
+
+# unicorn の m68k のレジスタの番号 → get_regs() の並び（d0..d7, a0..a6, sp, sr, pc）
+_UC_TO_IDX = {9 + i: i for i in range(8)}
+_UC_TO_IDX.update({1 + i: 8 + i for i in range(7)})
+_UC_TO_IDX.update({8: 15, 17: 16, 18: 17})
+
+
+def _p1_to_cpu(raw: bytes) -> bytes:
+    b = bytearray(len(raw))
+    b[0::2], b[1::2] = raw[1::2], raw[0::2]
+    return bytes(b[0x100000:] + b[:0x100000])
+
+
+def _read_zip(path: str, name: str) -> bytes:
+    import zipfile
+    with zipfile.ZipFile(path) as z:
+        for n in z.namelist():
+            if n.lower() == name.lower():
+                return z.read(n)
+    raise FileNotFoundError(f"{name} not in {path}")
+
+
+class _U:
+    """unicorn の Uc のうち、他のファイルが使う部分（mem_read / mem_write / reg_read / reg_write）"""
+
+    def __init__(self, core):
+        self._c = core
+
+    def mem_read(self, addr: int, n: int) -> bytearray:
+        return self._c.mem_read(addr, n)
+
+    def mem_write(self, addr: int, data) -> None:
+        self._c.mem_write(addr, bytes(data))
+
+    def reg_read(self, reg: int) -> int:
+        return self._c.get_regs()[_UC_TO_IDX[reg]]
+
+    def reg_write(self, reg: int, value: int) -> None:
+        self._c.set_reg(_UC_TO_IDX[reg], value & 0xFFFFFFFF)
+
+
+# 先読みでは飛ばす、画面の表示だけのための処理（入口に RTS を置く。2026-12-04）。
+# ゲーム中の 1 フレームの 68000 の命令の約 6 割がこれらで、飛ばしても 2P の盤面の物体・自機・当たり判定の箱・コイン・
+# ボムの数・体力は変わらない（README_fastsim.md の「表示の処理を飛ばす」）。
+SKIP_DISPLAY = (
+    0x0021B0,   # 物体を表示の順に並べ替える（$108500 の一覧）
+    0x00307A,   # スプライトの表示（映像の部品 $3C0000 へ書く）
+    0x002FE8,   # 文字の面（FIX）への転送
+    0x004744,   # 色の計算（$109000〜 の色の表）
+)
+
+
+class FastSim:
+    def __init__(self, rom_zip: str, bios_zip: Optional[str] = None, bios_name: str = "sp-s2.sp1",
+                 skip_display: bool = True):
+        p = _p1_to_cpu(_read_zip(rom_zip, "224-p1.p1"))
+        c = self.core = _tss_fastsim.Core()
+        # GameSim と同じ割り当て
+        for addr, size in ((0x000000, 0x100000), (RAM_BASE, RAM_SIZE), (0x200000, 0x100000), (0x300000, 0x100000),
+                           (0x400000, 0x2000), (0xC00000, 0x20000), (0xD00000, 0x10000), (STOP, 0x10000)):
+            c.map(addr, size)
+        # ROM の領域（P ROM の固定の領域・バンクの領域、BIOS）へのゲームの書き込みは、実機と同じく無視する。
+        # 無視しないと、壊れた局面（CPU が BIOS の中にいるときなど）から先読みしたときに ROM が書き換わり、
+        # それ以降の先読みがすべて狂う（2026-12-02 のテストプレイの被弾の原因）
+        for addr, size in ((0x000000, 0x100000), (0x200000, 0x100000), (0xC00000, 0x20000)):
+            c.map_readonly(addr, size)
+        c.mem_write(0, p[:0x100000])
+        c.mem_write(0x200000, p[0x100000:])
+        c.mem_write(0xC00000, b"\x4e\x75" * 0x10000)       # BIOS の呼び出しは何もせず戻る
+        self.skip_display = skip_display
+        if skip_display:
+            for a in SKIP_DISPLAY:
+                c.mem_write(a, b"\x4e\x75")                   # RTS
+        c.mem_write(STOP, b"\x4e\x71" * 8)
+        sin_tab = [min(65535, round(65536 * abs(math.sin(i * math.pi / 128)))) for i in range(256)]
+        for i, v in ((64, 1), (192, 1), (94, 48634), (222, 48634), (110, 26580), (238, 26580)):
+            sin_tab[i] = v
+        c.mem_write(0xC04000, b"".join(struct.pack(">H", v) for v in sin_tab))
+        rng = None
+        if bios_zip:
+            try:
+                import zipfile
+                b = _read_zip(bios_zip, bios_name)
+                sw = bytearray(len(b)); sw[0::2], sw[1::2] = b[1::2], b[0::2]
+                rng = bytes(sw[0x4200:0x4300])
+                c.mem_write(0xC04000, bytes(sw[0x4000:0x4200]))
+            except (FileNotFoundError, KeyError, zipfile.BadZipFile):
+                rng = None
+        if rng is None:
+            import random
+            r = list(range(256)); random.Random(1).shuffle(r); rng = bytes(r)
+        c.mem_write(0xC04200, rng)
+        self.u = _U(c)
+        self.max_insn_per_frame = 300000
+        self.record_boxes = False
+        self.last_boxes = []
+        self.last_player_path = []
+        self.memshift_sites = {}            # GameSim との互換（Musashi では補う必要がない）
+        self.exceptions = [0]
+
+    # GameSim と同じ名前の値
+    @property
+    def faults(self) -> int:
+        return self.core.faults
+
+    @faults.setter
+    def faults(self, v: int):
+        self.core.faults = v
+
+    @property
+    def waits(self) -> int:
+        return self.core.waits
+
+    @waits.setter
+    def waits(self, v: int):
+        self.core.waits = v
+
+    @property
+    def rom_writes(self) -> int:
+        """無視した ROM への書き込みの回数"""
+        return self.core.rom_writes
+
+    def hitbox(self, obj: int):
+        return self.core.hitbox(obj)
+
+    def coin(self):
+        return self.core.coin()
+
+    def field_objects(self, kinds=None):
+        return self.core.field_objects(kinds)
+
+    def player_pos(self) -> Tuple[int, int]:
+        y, x = struct.unpack(">HH", bytes(self.core.mem_read(P2_PLAYER, 4)))
+        return x, y
+
+    # 入力に整数の並び・整数を渡せることと、stop_on_hit を使えること（tss_sim.GameSim にはない）
+    FAST_INPUTS = True
+
+    def predict_run(self, ram: bytes, regs, frames: int, kinds=None,
+                    p2_input: Optional[Callable[[int], int]] = None,
+                    p1_input: Optional[Callable[[int], int]] = None, stop_on_hit: bool = False):
+        """GameSim.predict_run と同じ。p2_input / p1_input は関数のほか、整数の並び（t = 1.. の順）と
+        整数（ずっと同じ値）も受け付ける。並びや整数なら、先読みの途中で Python を呼ばないので速い。
+        stop_on_hit: 2P の体力（$10D014）が減ったフレームまでで止める（戻り値はそのフレームまでの一覧）"""
+        c = self.core
+        c.mem_write(RAM_BASE, bytes(ram))
+        out, ppos, boxes, _ = c.run(tuple(regs), frames, kinds, p2_input, p1_input, ram[0xFD96], ram[0xFD9C],
+                                    self.max_insn_per_frame * max(1, frames), bool(self.record_boxes),
+                                    ram[0xD014] if stop_on_hit else -1)
+        self.last_player_path = ppos
+        self.last_boxes = boxes if boxes is not None else []
+        return out
+
+    # ---- 1 フレームごとに処理を呼ぶ方式（GameSim.predict_field / predict と同じ） ----
+    _LONG_COUNTERS = (0x108204, 0x108208, 0x10820C, 0x108220, 0x108224)
+    _BYTE_COUNTERS = (0x10B924, 0x10BB0B)
+
+    def _tick(self):
+        c = self.core
+        for a in self._LONG_COUNTERS:
+            v = struct.unpack(">I", bytes(c.mem_read(a, 4)))[0]
+            c.mem_write(a, struct.pack(">I", (v + 1) & 0xFFFFFFFF))
+        for a in self._BYTE_COUNTERS:
+            v = c.mem_read(a, 1)[0]
+            c.mem_write(a, bytes([(v + 1) & 0xFF]))
+
+    def _call_addr(self, addr: int, a5: int = 0, count: int = 2000000):
+        if not (0x400 <= addr < 0x100000 or 0x200000 <= addr < 0x300000):
+            return
+        self.core.call(addr, a5, count)
+
+    def _call(self, obj: int):
+        routine = struct.unpack(">I", bytes(self.core.mem_read(obj + 4, 4)))[0]
+        self._call_addr(routine, obj, 200000)
+
+    def game_frame(self):
+        self._tick()
+        pre = struct.unpack(">I", bytes(self.core.mem_read(0x10B930, 4)))[0]
+        if pre:
+            self._call_addr(pre)
+        self._call_addr(0x002238)
+        post = struct.unpack(">I", bytes(self.core.mem_read(0x10B934, 4)))[0]
+        if post:
+            self._call_addr(post)
+
+    def _record_boxes(self, objs, boxes):
+        if not self.record_boxes:
+            return
+        c = self.core
+        d = {s: c.hitbox(P2_FIELD + s * 0x100) for s, *_ in objs}
+        d["me"] = c.hitbox(P2_PLAYER)
+        d["coin"] = c.coin()
+        d["bombs"] = c.mem_read(0x10D021, 1)[0]
+        d["life"] = c.mem_read(0x10D014, 1)[0]
+        boxes.append(d)
+
+    def predict_field(self, ram: bytes, frames: int, kinds=None,
+                      p2_input: Optional[Callable[[int], int]] = None,
+                      p1_input: Optional[Callable[[int], int]] = None):
+        c = self.core
+        c.mem_write(RAM_BASE, bytes(ram))
+        prev = {1: ram[0xFD96], 2: ram[0xFD9C]}
+        res, ppos, boxes = [], [], []
+        for t in range(1, frames + 1):
+            for side, fn, base in ((1, p1_input, 0x10FD94), (2, p2_input, 0x10FD9A)):
+                cur = (fn(t) if fn else 0) & 0xFF
+                c.mem_write(base + 1, bytes([prev[side], cur, cur & ~prev[side] & 0xFF]))
+                prev[side] = cur
+            self.game_frame()
+            res.append(c.field_objects(kinds))
+            ppos.append(self.player_pos())
+            self._record_boxes(res[-1], boxes)
+        self.last_player_path = ppos
+        self.last_boxes = boxes
+        return res
+
+    def _snapshot(self, kinds=(20, 21, 22, 23)):
+        return [(s, k, x, y) for s, k, x, y, hp in self.core.field_objects(kinds) if s in BOSS_SLOTS]
+
+    def predict(self, ram: bytes, frames: int, me_path=None):
+        c = self.core
+        c.mem_write(RAM_BASE, bytes(ram))
+        res = []
+        for t in range(1, frames + 1):
+            self._tick()
+            if me_path:
+                x, y = me_path(t - 1)
+                c.mem_write(P2_PLAYER, struct.pack(">HH", y & 0xFFFF, x & 0xFFFF))
+            for i in BOSS_SLOTS:
+                obj = P2_FIELD + i * 0x100
+                if c.mem_read(obj + 0x28, 1)[0] == 0 or not (20 <= c.mem_read(obj + 0x7B, 1)[0] <= 23):
+                    continue
+                self._call(obj)
+            res.append(self._snapshot())
+        return res
+
+
+# tss_sim と同じ名前でも使えるように
+GameSim = FastSim

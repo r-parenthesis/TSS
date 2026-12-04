@@ -1,0 +1,1771 @@
+#!/usr/bin/env python3
+"""
+Twinkle Star Sprites (MAME: twinspri) 2P AI agent - Python side.
+
+MAME 側の tss_p2_agent.lua から毎フレーム状態を受け取り、2P の入力を返します。
+
+使い方:
+    python3 tss_p2_agent.py            # 127.0.0.1:5555 で待ち受け
+    python3 tss_p2_agent.py --port 6000 --log agent.log
+    python3 tss_p2_agent.py --rom twinspri.zip --bios neogeo.zip   # 先読み（tss_sim.py）を使う（要 pip install unicorn）
+その後で MAME を起動:
+    mame twinspri -autoboot_script tss_p2_agent.lua
+
+decide() を書き換えて AI を作ります。
+
+対戦記録を集める（--record DIR。形式と読み方は tss_record.py）:
+    ・AI 対 ゲームの CPU（放っておいて集める）
+        Lua の CONFIG: mode = "agent", p1_cpu = true, autostart = true
+        python3 tss_p2_agent.py --rom twinspri.zip --bios neogeo.zip --workers 3 --record rec
+        mame twinspri -autoboot_script tss_p2_agent.lua -nothrottle      （速度制限なしで速く回せる）
+        ゲームオーバーやコンティニューの画面でも自動でコイン・スタート・A を押して遊び続ける。
+    ・あなた（1P）対 AI（2P）
+        Lua の CONFIG: mode = "agent", p1_cpu = false, autostart = false。いつもどおり 1P でスタートする
+        python3 tss_p2_agent.py --rom twinspri.zip --bios neogeo.zip --workers 3 --record rec
+    ・あなた（1P）対 ゲームの CPU（人の操作のお手本として）
+        Lua の CONFIG: mode = "record"（2P はゲームの CPU のまま。何も操作せず、状態を送るだけ）
+        python3 tss_p2_agent.py --record rec            （--rom はいらない）
+    記録には毎フレームの RAM が入っているので、両方の入力（1P $10FD96 / 2P $10FD9C）、キャラクター
+    （$10C007 / $10D007）、体力（$10C014 / $10D014。ラウンド開始時 40、0 になると負け）などを後から取り出せる。
+
+--workers N: 9 通りの候補の先読みを N 個のプロセスで並べて行う。1 つだと 1 回 40〜100 ミリ秒かかり、
+    1 フレーム（約 17 ミリ秒）に間に合わない。CPU のコア数 - 1 くらい（最大 9）にする。
+
+通信の形式（1 行ずつ、改行区切り、数値は 10 進）:
+    MAME -> Python
+        S <frame> <x> <y> <slowed 0/1> <shots> <物体の数> <gauge> <gauge_max> <charging 0/1>
+          <bombs> <bombing 0/1> <bomb_lock 0/1> <boss 0/1> <boss_x> <boss_y> <boss_hp> <boss_state>
+          <death_next_hp> <death_turn> <death_speed>
+        O <kind> <x> <y> <dx> <dy> <hp> <harmful 0/1> <ylo> <yhi> <xlo> <xhi> <heading> <dtimer>
+                (物体の数だけ。箱がなければ "-"。heading / dtimer は死神の向きと 120 フレームの時計、他は 0)
+                <slot> も最後に付く（2P 側のフィールドの枠の番号 0〜29）
+        R 65536      (Lua の CONFIG.send_ram の条件のとき。この行の直後に RAM の 64KB が続く)
+        C <d0>..<d7> <a0>..<a6> <sp> <sr> <pc>   (R と同じとき。68000 のレジスタ 18 個。先読みに使う)
+        E
+        M <mode> <p1_cpu 0/1>   (つないだ最初に 1 回。Lua の CONFIG.mode と p1_cpu)
+    Python -> MAME
+        A <bits> <frame>   bits: 1=上 2=下 4=左 8=右 16=ショット 32=ボム。frame はどの S への返事か
+
+座標は内部単位（128 = 1 ドット、Y は上が大きい）。2P のフィールドは
+X = 0x9800..0xD000, Y = 0x5000..0xA000。
+物体の kind: 1 ザコ, 2 泡ザコ, 3 オーブ, 5 死神, 9-12 送られた攻撃, 20-23 ボス関係。
+dx, dy は 1 フレームの移動量。ザコ・送られた攻撃（kind 1-3, 9-12）は物体に記録された値、
+死神（kind 5）は向きと速さから計算した値、ボス関係（kind 20-23）は前のフレームとの位置の差
+（出た最初のフレームは 0）。それ以外は 0。
+gauge は溜めゲージ（$1000 で 1 段階）、gauge_max はその上限（$1000〜$3000）、
+charging は溜め撃ちを撃っている最中（この間は A を押しても通常ショットも出ない）。
+溜め撃ちは A を「放したフレーム」に、gauge // 0x1000 の段階で出る
+（1: キャラ別の溜め撃ち、2: レベル2 の EX、3: 相手側にボスがいなければボスアタック、いればレベル3 の EX）。
+bombs はボムの残り数（ラウンド開始時 2、最大 8）、bombing はボムの効果中（この間はショットも出ない）、
+bomb_lock はボムを使えない間（B を押しても出ない）。
+boss は自分のフィールドにいるボスの本体（種類 20 の物体）。いなければ None。
+  boss.hp は体力。送られてくる途中は 0、着くと体力が入り（例 22）、倒されると 0 に戻って落ちていく。
+  boss.state はボスの物体の +$40（動きの段階）。ボスの体の部品（種類 21）や弾（22, 23）は objects に入っている。
+deaths は自分のフィールドにいる死神（種類 5 の物体）の一覧。位置と体力 hp。
+  死神は画面の上から入ってきて、フィールドの外まで動き回る（dx, dy は 0 として届く）。
+death_next_hp は次に出る死神の体力（出るたびに +3、上限 100）。
+死神の dx, dy は、向き heading（1 周 = 0x8000、0 = 右、反時計回り）と移動速度 death_speed から計算した値
+（実際の動きとの差は 1〜2 単位）。死神は 2P の自機の方向（32 方向に丸めた向き）へ、
+毎フレーム death_turn ずつ向きを変えながら進む。death_turn は初期 0x40・上限 0x180、
+death_speed は初期 0x60・上限 0x100。120 フレームごとに +6 / +4、死神が 1 体消えるたびに +12 / +8 され、
+ラウンド開始時にしか戻らない。
+箱（ylo..xhi）は物体の位置からの相対値。
+"""
+import argparse
+import math
+import tss_speeds as SPD
+import socket
+import sys
+import time
+from dataclasses import dataclass, field
+from typing import List, Optional, Tuple
+
+UP, DOWN, LEFT, RIGHT, FIRE, BOMB = 1, 2, 4, 8, 16, 32
+DOT = 128
+FIELD_X = (0x5000 + 0x4800, 0x8800 + 0x4800)
+FIELD_Y = (0x5000, 0xA000)
+
+
+@dataclass
+class Obj:
+    kind: int
+    x: int
+    y: int
+    dx: int
+    dy: int
+    hp: int
+    harmful: bool
+    box: Optional[tuple]  # (ylo, yhi, xlo, xhi) relative, or None
+    heading: int = 0      # 死神（kind 5）の向き。1 周 = 0x8000、0 = 右、反時計回り
+    dtimer: int = 0       # 死神の 120 フレームの時計（0 になると速さが上がり、119 に戻る）
+    slot: int = -1        # 2P 側のフィールドの枠の番号（0〜29）
+
+
+@dataclass
+class Coin:
+    """2P 側のコイン（フィールドの枠 31）"""
+    x: int
+    y: int
+    dx: int
+    dy: int
+    state: int      # 1 = 取れる（斜めに 1 ドット/フレームで動き、壁で跳ね返る）、2 = 運ばれている（画面の上を横切る物体の下）
+    face: int       # 今の面: 0 = 点数、1 = ボム、2 = 星（取ったときの面の効果が出る）
+    type: int       # 1 = ボムコイン（面が 0 と 1 で入れ替わる）、0 = 星コイン（0 と 2）
+    bounces: int    # 跳ね返った回数（5 回を超えると跳ね返らずに外へ出て消える）
+
+    @property
+    def is_bomb_coin(self) -> bool:
+        return self.type == 1
+
+
+@dataclass
+class Boss:
+    x: int
+    y: int
+    hp: int
+    state: int
+    dx: int = 0      # 前のフレームとの位置の差（種類 20 の物体から）
+    dy: int = 0
+
+
+@dataclass
+class State:
+    frame: int
+    x: int
+    y: int
+    slowed: bool
+    shots: int
+    gauge: int = 0
+    gauge_max: int = 0
+    charging: bool = False
+    bombs: int = 0
+    bombing: bool = False
+    bomb_lock: bool = False
+    boss: Optional[Boss] = None
+    death_next_hp: int = 0
+    death_turn: int = 0
+    death_speed: int = 0
+    ram: Optional[bytes] = None     # RAM $100000-$10FFFF（Lua の CONFIG.send_ram の条件のとき届く）
+    regs: Optional[Tuple[int, ...]] = None   # 68000 のレジスタ 18 個（d0..d7, a0..a6, sp, sr, pc。RAM と一緒に届く）
+    objects: List[Obj] = field(default_factory=list)
+    coin: Optional[Coin] = None     # 2P 側のコイン（なければ None）
+
+    @property
+    def boss_shots(self) -> List["Obj"]:
+        """ボスの弾（種類 22 = ボムで消える、23 = ボムで消えない）の一覧。dx, dy は前のフレームとの位置の差"""
+        return [o for o in self.objects if o.kind in (22, 23)]
+
+    @property
+    def deaths(self) -> List["Obj"]:
+        """自分のフィールドにいる死神（種類 5）の一覧"""
+        return [o for o in self.objects if o.kind == 5]
+
+    @property
+    def level(self) -> int:
+        """今 A を放したときの溜め撃ちの段階（0〜3）"""
+        return self.gauge // 0x1000
+
+    @property
+    def level_max(self) -> int:
+        """今溜められる最大の段階"""
+        return self.gauge_max // 0x1000
+
+
+def parse_state(lines: List[str]) -> State:
+    h = lines[0].split()
+    st = State(int(h[1]), int(h[2]), int(h[3]), h[4] == "1", int(h[5]))
+    if len(h) >= 10:
+        st.gauge, st.gauge_max, st.charging = int(h[7]), int(h[8]), h[9] == "1"
+    if len(h) >= 13:
+        st.bombs, st.bombing, st.bomb_lock = int(h[10]), h[11] == "1", h[12] == "1"
+    if len(h) >= 18 and h[13] == "1":
+        st.boss = Boss(int(h[14]), int(h[15]), int(h[16]), int(h[17]))
+    if len(h) >= 19:
+        st.death_next_hp = int(h[18])
+    if len(h) >= 21:
+        st.death_turn, st.death_speed = int(h[19]), int(h[20])
+    for ln in lines[1:]:
+        p = ln.split()
+        if p and p[0] == "K" and len(p) >= 9:
+            st.coin = Coin(*(int(v) for v in p[1:9]))
+            continue
+        if not p or p[0] != "O":
+            continue
+        box = None if p[8] == "-" else tuple(int(v) for v in p[8:12])
+        st.objects.append(Obj(int(p[1]), int(p[2]), int(p[3]), int(p[4]), int(p[5]),
+                              int(p[6]), p[7] == "1", box, int(p[12]) if len(p) > 12 else 0,
+                              int(p[13]) if len(p) > 13 else 0,
+                              int(p[14]) if len(p) > 14 else -1))
+    if st.boss:
+        for o in st.objects:
+            if o.kind == 20:
+                st.boss.dx, st.boss.dy = o.dx, o.dy
+                break
+    return st
+
+
+# ---------------------------------------------------------------------------
+# 死神の動きの再現（ゲームの処理を 16 ビットの計算のまま写したもの）
+#   向きを決める $029754 / 向きを変える $023CF6 / 進む $0297DC / 速さを上げる $023D44
+# ---------------------------------------------------------------------------
+# sin の表（BIOS $C04000 と同じ値。i = 0..63、1/4 周 = 64）
+_SIN = [round(65536 * math.sin(i * math.pi / 128)) for i in range(64)]
+# 32 方向に丸めるときの境目（P ROM $01139C。tan(5.625°), tan(16.875°), ... の 16.16 固定小数点）
+_TAN = [0x1937, 0x4DA8, 0x88D4, 0xD218, 0x137EF, 0x1DEF3, 0x34BEC, 0xA270D]
+P2_XOFS = 0x4800
+
+
+def death_target_dir(dx_pos: int, dy_pos: int, tx: int, ty: int) -> int:
+    """死神 (dx_pos, dy_pos) から目標 (tx, ty) への向き（32 方向に丸めた値、1 周 = 0x8000）"""
+    neg_y = neg_x = False
+    d1 = (ty - dy_pos) & 0xFFFF
+    if ty < dy_pos:
+        neg_y = True
+        d1 = (dy_pos - ty) & 0xFFFF
+    if tx == dx_pos:
+        d3 = 0xFFFFFFFF
+    else:
+        d2 = (tx - dx_pos) & 0xFFFF
+        if tx < dx_pos:
+            neg_x = True
+            d2 = (dx_pos - tx) & 0xFFFF
+        q1, r1 = divmod(d1, d2)
+        q2 = ((r1 << 16) // d2) & 0xFFFF
+        d3 = ((q1 & 0xFFFF) << 16) | q2
+    k = 7
+    while k >= 0 and not (d3 >= _TAN[k]):
+        k -= 1
+    ang = (k + 1) * 8
+    if neg_x:
+        ang = 0x80 - ang
+    if neg_y:
+        ang = 0x100 - ang
+    return (ang << 7) & 0xFFFF
+
+
+def death_turn_step(heading: int, target: int, turn: int) -> int:
+    """向きを target の方へ turn だけ回す（近い回り方。ぴったり合わせる処理はない）"""
+    d1, d0 = heading, target
+    if d1 <= 0x4000:
+        d2 = d1 + 0x4000
+        if d0 == d1:
+            return d1
+        add = (d0 > d1) and (d0 < d2)
+    else:
+        d2 = d1 - 0x4000
+        if d0 == d1:
+            return d1
+        add = (d0 > d1) or (d0 < d2)
+    if add:
+        d1 = (d1 + turn) & 0xFFFF
+        if d1 & 0x8000:
+            d1 = (d1 - 0x8000) & 0xFFFF
+    else:
+        d1 = (d1 - turn) & 0xFFFF
+        if d1 & 0x8000:
+            d1 = (d1 + 0x8000) & 0xFFFF
+    return d1
+
+
+def death_move_step(x: int, y: int, heading: int, speed: int):
+    """向き heading に speed だけ進んだ位置"""
+    d1 = (heading >> 7) & 0x1FF
+    neg_y = neg_x = False
+    if d1 > 0x80:
+        neg_y = True
+        d1 = 0x100 - d1
+    if d1 == 0x40:
+        y = (y + (-speed if neg_y else speed)) & 0xFFFF
+        return x, y
+    if d1 > 0x40:
+        neg_x = True
+        d1 = 0x80 - d1
+    if d1 == 0:
+        x = (x + (-speed if neg_x else speed)) & 0xFFFF
+        return x, y
+    vy = (_SIN[d1] * speed) >> 16
+    vx = (_SIN[0x40 - d1] * speed) >> 16
+    y = (y + (-vy if neg_y else vy)) & 0xFFFF
+    x = (x + (-vx if neg_x else vx)) & 0xFFFF
+    return x, y
+
+
+def predict_deaths(s: "State", frames: int, me_path=None, freeze: int = 0):
+    """死神の動きを frames フレーム先まで再現する。
+
+    me_path: 自機の位置を返す関数 f(t) -> (x, y)。t フレーム後の自機の位置（t = 0 は今の位置）。
+             省略すると今の位置のまま。
+             死神は自機が動く前に向きを決めるので、t フレーム目の死神は t-1 フレーム後の自機を狙う
+             （MAME の記録と比べて確認済み）。
+    戻り値: 死神ごとの予測のリスト。各予測は [(x, y, heading), ...]（t = 1..frames）。
+            途中でフィールドの外に出て消える場合は、そこで打ち切られる。
+    死神が複数いるときは、旋回速度と移動速度を共有するので、まとめて計算する。
+    freeze: 始めの何フレームは、ゲーム全体が止まっていて死神も動かないか（$10BB40 = 1 の間。death_arrival を参照）。
+    """
+    turn, speed = s.death_turn, s.death_speed
+    ds = [[d.x, d.y, d.heading, d.dtimer, True] for d in s.deaths]
+    out = [[] for _ in ds]
+    for t in range(1, frames + 1):
+        tx, ty = me_path(t - 1) if me_path else (s.x, s.y)
+        for i, d in enumerate(ds):
+            if not d[4]:
+                continue
+            if t <= freeze:
+                out[i].append((d[0], d[1], d[2]))
+                continue
+            x, y, h, tm, _ = d
+            tgt = death_target_dir(x, y, tx, ty)
+            h = death_turn_step(h, tgt, turn)
+            x, y = death_move_step(x, y, h, speed)
+            if tm:
+                tm -= 1
+            else:
+                tm = 0x77
+                turn = min(turn + 6, 0x180)
+                speed = min(speed + 4, 0x100)
+            if not (0x3800 < y < 0xB800) or not (0x3800 < ((x - P2_XOFS) & 0xFFFF) < 0xA000):
+                d[4] = False          # フィールドの外に出て消える（このとき旋回 +12・移動 +8）
+                turn = min(turn + 12, 0x180)
+                speed = min(speed + 8, 0x100)
+                continue
+            d[0], d[1], d[2], d[3] = x, y, h, tm
+            out[i].append((x, y, h))
+    return out
+
+
+DEATH_LOOK = 600         # 死神の到達を何フレーム先まで調べるか
+DEATH_ME_BOX = (-3 * 128, 3 * 128, -3 * 128, 3 * 128)   # 自機の箱が分からないときの代わり
+DEATH_BOX = (-8 * 128, 8 * 128, -8 * 128, 8 * 128)      # 死神の箱が分からないときの代わり
+
+
+def player_box(s: "State"):
+    """2P の自機の今の当たり判定の箱 (ylo, yhi, xlo, xhi)。--rom があれば、絵の一覧表（P ROM $040000）から求める"""
+    if GAME_SIM is None or s.ram is None:
+        return None
+    try:
+        import struct as _st
+        o = 0x5900
+        fid = _st.unpack(">H", s.ram[o + 8:o + 10])[0]
+        p, = _st.unpack(">I", bytes(GAME_SIM.u.mem_read(0x040000 + fid, 4)))
+        if p < 8 or p >= 0x300000:
+            return None
+        f8, f6, f4, f2 = _st.unpack(">hhhh", bytes(GAME_SIM.u.mem_read(p - 8, 8)))
+        if f2 == 0 and f4 == 0 and f6 == 0 and f8 == 0:
+            return None
+        y1, y2 = -f2, -f6
+        x1, x2 = (-f8, -f4) if s.ram[o + 0x21] >= 0x80 else (f4, f8)
+        return (min(y1, y2), max(y1, y2), min(x1, x2), max(x1, x2))
+    except Exception:
+        return None
+
+
+FREEZE_LEN = 35          # $10BB40 = 1（ゲーム全体が止まる）が続く、ゲームの処理の回数（MAME の記録で 14 回とも 35。画面のフレームでは 46〜47）
+
+
+def death_arrival(s: "State", frames: int = DEATH_LOOK, me=None, me_box=None, margin: int = 0, freeze: int = 0,
+                  me_path=None):
+    """死神の軌道を予測し、自機が me（省略すると今の位置）にとどまるとき、死神が自機に届くか・届くなら何フレーム後かを求める。
+
+    死神の動き（predict_deaths）: 毎フレーム、自機への向き（32 方向に丸める）へ旋回速度だけ向きを変え、移動速度で進む。
+    旋回速度・移動速度は 120 フレームごと・死神が 1 体消えるたびに上がる（死神どうしで共有）。フィールドの外へ出ると消える。
+    届く = 死神の箱と自機の箱のすき間が margin 以下になる（margin = 0 で重なる）。
+    me_path: 自機が動く場合の位置 f(t) -> (x, y)（t フレーム後。t = 0 は今）。渡すと me より優先する
+             （パーフェクトの手順の通り道など。tss_perfect_play.PerfectPlayer._death_check）。
+    freeze: ゲーム全体が止まっている残りのフレーム数（$10BB40 = 1 の間。この間は死神も動かない）。
+            $10BB40 = 3（ラウンドの終わり）のときは、死神はもう動かないので、届かない扱いにする。
+    MAME の記録の局面 65 個で、ゲームの処理（自機は動かない）と比べ、届くと予測した 55 個はすべて同じフレームに届いた
+    （ほかの物体に当たってはじかれた・ラウンドが終わった局面は除く）。
+
+    戻り値: s.deaths と同じ順の一覧。各要素は dict:
+        hit_t   届く最初のフレーム（t フレーム後。1 = 次のフレーム）。届かなければ None
+        min_gap 調べた範囲（届くまで、または消えるまで）で、いちばん近づいたときのすき間（内部単位。0 以下は重なり）
+        min_t   いちばん近づくフレーム
+        exit_t  フィールドの外へ出て消えるフレーム（frames までに消えなければ None）
+        slot    フィールドの枠の番号
+    """
+    if not s.deaths:
+        return []
+    mx, my = me if me is not None else (s.x, s.y)
+    path = me_path or (lambda t: (mx, my))
+    mbox = me_box or player_box(s) or DEATH_ME_BOX
+    if s.ram is not None and s.ram[0xBB40] == 3:
+        freeze = frames
+    preds = predict_deaths(s, frames, me_path=path, freeze=freeze)
+    out = []
+    for d, dpath in zip(s.deaths, preds):
+        box = d.box or DEATH_BOX
+        r = {"slot": d.slot, "hit_t": None, "min_gap": 1 << 30, "min_t": None,
+             "exit_t": (len(dpath) + 1) if len(dpath) < frames else None}
+        for t, (x, y, _h) in enumerate(dpath, 1):
+            px_, py_ = path(t)
+            g = _gap(px_, py_, mbox, x, y, box)
+            if g < r["min_gap"]:
+                r["min_gap"], r["min_t"] = g, t
+            if g <= margin:
+                r["hit_t"] = t
+                break
+        out.append(r)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 先読み（tss_sim.py。ゲーム本来の処理を 68000 エミュレーターで実行する）
+# ---------------------------------------------------------------------------
+GAME_SIM = None          # main() で --rom を指定すると作られる
+# 気絶中の連打: 自機（2P）の状態 $105940 が 6（気絶）の間、この 2 つを 1 フレームごとに交互に押す。
+# 気絶の時間（自機の +$68）は、押した瞬間のボタン（$10D0C3）1 つにつき 4 減る（毎フレーム 2 ずつも減る）。
+# ボム（B）は回復した瞬間に押していると出てしまうので使わない。シミュレーターでの比較（2026-12-03 のテストプレイの気絶の局面、
+# 残り 177）: 何もしない 55 フレーム（その間に再び被弾）/ 上・右・A を 1 フレームおき 24 / この押し方 16 / 全ボタン 1 フレームおき 15
+STUN_MASH = True
+STUN_PATTERN = (0x15, 0x0A)     # 上・左・A / 下・右
+STUN_STATE = 6
+
+PERFECT = None           # 編隊のパーフェクトの手順（tss_perfect_play.PerfectPlayer）。main() の --perfect で読み込む
+
+
+def predict_field(s: "State", frames: int, p2_input=None, kinds=None, p1_input=None):
+    """ゲームのロジックを丸ごと frames フレーム進めたときの、2P 側のフィールドの物体。
+
+    ザコの編隊（これから出る編隊を含む）、送られた攻撃（エキストラアタック・ボスアタックを含む）、
+    ボスとその弾、死神、連爆の爆発、2P の自機の動きとショットが、すべてゲーム本来の処理で動く。
+    p2_input(t): t フレーム目（1〜frames）の 2P の入力（A <bits> と同じビット）。省略すると何も押さない。
+    p1_input(t): 1P（相手）の入力。省略すると、今押しているボタンを押し続けるものとする。
+    kinds: 返す物体の種類を絞る（例 (1, 2, 3) でザコだけ、(9, 10, 11, 12) で送られた攻撃だけ）。
+    戻り値: [t=1 の一覧, t=2 の一覧, ...]。各一覧は [(slot, kind, x, y, hp), ...]。
+            RAM が届いていないか、--rom が指定されていなければ None。
+
+    レジスタ（C の行）が届いていれば、MAME の CPU が止まった場所から主な流れをそのまま続ける
+    （GameSim.predict_run）。連爆の演出などで主な流れが途中で次のフレームを待つ場面も、ゲームと同じ順に進む。
+    届いていなければ、1 フレームごとに「前の処理 → 物体の処理 → 後の処理」を呼ぶ方式（predict_field）。
+    処理落ちのフレームは予測できない（ゲームでは 1 フレーム飛ぶ）。
+    """
+    if GAME_SIM is None or s.ram is None:
+        return None
+    pin = _input_fn(p2_input)
+    if p1_input is None:
+        held1 = s.ram[0xFD96]
+        p1_input = lambda t: held1
+    if s.regs is not None:
+        return GAME_SIM.predict_run(s.ram, s.regs, frames, kinds=kinds, p2_input=pin, p1_input=p1_input)
+    return GAME_SIM.predict_field(s.ram, frames, kinds=kinds, p2_input=pin, p1_input=p1_input)
+
+
+def _input_fn(p):
+    """入力の指定（関数・整数・None）を「t → ビット」の関数にし、A <bits> のビットを BIOS の並びに変える"""
+    if p is None:
+        return None
+    f = p if callable(p) else (lambda t, v=p: v)
+    return lambda t: to_bios_bits(f(t))
+
+
+def to_bios_bits(bits: int) -> int:
+    """A <bits>（1 上 2 下 4 左 8 右 16 A 32 B）を BIOS のパッドの値（1 上 2 下 4 左 8 右 16 A 32 B …）にする"""
+    return bits & 0x3F
+
+
+def predict_attacks(s: "State", frames: int, p2_input=None, p1_input=None):
+    """送られた攻撃（種類 9〜12）だけを返す predict_field。
+    戻り値: [t=1 の一覧, ...]。各一覧は [(slot, kind, x, y, hp), ...]。使えなければ None。"""
+    return predict_field(s, frames, p2_input=p2_input, kinds=(9, 10, 11, 12), p1_input=p1_input)
+
+
+def predict_boss(s: "State", frames: int, me_path=None):
+    """ボス関係の物体（本体 20、部品 21、弾 22/23）だけを動かす軽い先読み。
+    戻り値: [t=1 の一覧, ...]。各一覧は [(slot, kind, x, y), ...]。使えなければ None。
+    me_path: 自機の位置を返す関数 f(t) -> (x, y)（t = 0 は今の位置）。省略すると動かないものとする。"""
+    if GAME_SIM is None or s.ram is None:
+        return None
+    return GAME_SIM.predict(s.ram, frames, me_path)
+
+
+# ---------------------------------------------------------------------------
+# ここを書き換えて AI を作る
+# ---------------------------------------------------------------------------
+def edge_room(x: int, y: int) -> int:
+    """2P の自機の位置からフィールドの上下左右の端までの最小の距離（内部単位）"""
+    return min(x - FIELD_X[0], FIELD_X[1] - x, y - FIELD_Y[0], FIELD_Y[1] - y)
+
+
+# コインが跳ね返る範囲（2P 側。P ROM $0237B6〜$023808）
+COIN_X = (0x5000 + 0x4800, 0x8800 + 0x4800)
+COIN_Y = (0x5000, 0xA800)
+
+STAY = 0
+MOVES = (STAY, UP, DOWN, LEFT, RIGHT, UP | LEFT, UP | RIGHT, DOWN | LEFT, DOWN | RIGHT)
+# 避ける物体の種類
+#   1 編隊ザコ / 2 泡ザコ / 3 オーブ / 5 死神 / 9〜12 送られた攻撃
+#   20 ボスの本体 / 21 ボスの体の部品（本体と一緒に動く体の一部なので本体と同じく避ける）/ 22, 23 ボスの弾
+DODGE_KINDS = (1, 2, 3, 5, 9, 10, 11, 12, 20, 21, 22, 23)
+
+
+def _gap(ax, ay, abox, bx, by, bbox) -> int:
+    """2 つの箱のすき間（内部単位）。重なっていれば 0 以下（深く重なるほど小さい）。
+    箱は (ylo, yhi, xlo, xhi) の相対値。X と Y のすき間の大きいほう（チェビシェフ距離）。"""
+    gx = max(bx + bbox[2] - (ax + abox[3]), ax + abox[2] - (bx + bbox[3]))
+    gy = max(by + bbox[0] - (ay + abox[1]), ay + abox[0] - (by + bbox[1]))
+    return max(gx, gy)
+
+
+# 候補の先読みを、2P の体力が減ったフレームで打ち切る（--no-stop-on-hit で止める）。
+# 打ち切った候補は、被弾した後のフレームを評価に使わない（最小のすき間・ボムコイン・最後の位置は被弾までの値）。
+# 候補の並べ方は「本当に体力が減るフレーム」がいちばん先なので、変わりうるのは、同じフレームに被弾する候補どうしの順だけ
+STOP_ON_HIT = True
+
+
+def score_candidate(sim, ram: bytes, regs, inputs, kinds, margin, safe_gap, me_box, obj_box, value_t=None):
+    """候補の入力 inputs（t = 1.. の 2P の入力の並び）でゲームを進めたときの
+    (最初に当たるフレーム, 最小のすき間, ボムが増えたか, コインを無駄に取ったか, ボムコインまでの最小の距離, 評価,
+     本当に体力が減るフレーム, 最後の位置の端までの余裕)。
+    本当に体力が減るフレーム: 先読みの中で 2P の体力（$10D014）が減った最初のフレーム（減らなければ len(inputs) + 1）。
+    最初に当たるフレームは箱のすき間が margin 以下になったフレームで、余裕を持たせた判定。こちらは実際の被弾。
+    端までの余裕: 最後の位置からフィールドの上下左右の端までの最小の距離（内部単位）。
+    評価: VALUE_NET（--value で読み込む学習済みの評価）があれば、先読みの最後の局面で 2P が勝つ見込み（0〜1）。
+    なければ 0。value_t はその局面がラウンドの始めから何フレーム目か。
+    当たらなければ最初に当たるフレームは len(inputs) + 1。すき間は safe_gap で頭打ち。
+    「コインを無駄に取った」は、ボムコインがボムの面でないときに自機の近くで消えた（点数の面で取った）こと。
+    ボムコインまでの距離は内部単位（チェビシェフ距離）。ボムコインがないか、ボムが 8 個なら 0。
+    sim は GameSim（record_boxes = True にしておく）。1P（相手）は今押しているボタンを押し続けるものとする。"""
+    n = len(inputs)
+    p2 = lambda t: inputs[t - 1]
+    held1 = ram[0xFD96]
+    p1 = lambda t: held1
+    if regs is not None and getattr(sim, "FAST_INPUTS", False):
+        # C の先読み（tss_fastsim）: 入力は並びと整数で渡し（途中で Python を呼ばない）、
+        # STOP_ON_HIT なら体力が減ったフレームで打ち切る（その先は評価に使わないので省く）
+        frames = sim.predict_run(ram, regs, n, kinds=kinds, p2_input=list(inputs), p1_input=held1,
+                                 stop_on_hit=STOP_ON_HIT)
+    elif regs is not None:
+        frames = sim.predict_run(ram, regs, n, kinds=kinds, p2_input=p2, p1_input=p1)
+    else:
+        frames = sim.predict_field(ram, n, kinds=kinds, p2_input=p2, p1_input=p1)
+    path, boxes = sim.last_player_path, sim.last_boxes
+    first_hit, min_gap = n + 1, safe_gap
+    for t, objs in enumerate(frames):
+        if t >= len(path):
+            break
+        mx, my = path[t]
+        bx = boxes[t] if t < len(boxes) else {}
+        mbox = bx.get("me") or me_box
+        # 今は当たらない物体（出てくる途中など）も、先で当たるようになるので避ける対象に入れる
+        for slot, kind, ox, oy, hp in objs:
+            g = _gap(mx, my, mbox, ox, oy, bx.get(slot) or obj_box)
+            if g < min_gap:
+                min_gap = g
+            if g <= margin and first_hit > t + 1:
+                first_hit = t + 1
+    # ボムコイン
+    bombs0 = ram[0xD021]
+    bomb_gain = wasted = False
+    coin_dist = 0
+    if bombs0 < 8:
+        prev_coin = None
+        coin_dist = None
+        for t in range(min(len(path), len(boxes))):
+            bx = boxes[t]
+            c = bx.get("coin")
+            if bx.get("bombs", bombs0) > bombs0:
+                bomb_gain = True
+            mx, my = path[t]
+            if c and c[4] == 1:
+                d = max(abs(c[0] - mx), abs(c[1] - my))
+                coin_dist = d if coin_dist is None else min(coin_dist, d)
+            elif prev_coin and prev_coin[2] == 1 and not bomb_gain:
+                if max(abs(prev_coin[0] - mx), abs(prev_coin[1] - my)) < 24 * DOT:
+                    wasted = True          # ボムの面でないときに取ってしまった
+            prev_coin = c if (c and c[4] == 1) else None
+        coin_dist = coin_dist or 0
+    life0 = ram[0xD014]
+    real_hit = n + 1
+    for t in range(min(len(path), len(boxes))):
+        if boxes[t].get("life", life0) < life0:
+            real_hit = t + 1
+            break
+    room = edge_room(*path[-1]) if path else 0
+    value = 0.0
+    if VALUE_NET is not None:
+        value, _ = VALUE_NET.value(bytes(sim.u.mem_read(0x100000, 0x10000)), 2, value_t or 0)
+    return first_hit, min_gap, bomb_gain, wasted, coin_dist, value, real_hit, room
+
+
+# 候補の評価を別のプロセスで並べて行う（main() の --workers で作る）。
+# 9 通りの先読みは 1 つのプロセスだと 1 回 40〜100 ミリ秒かかり、1 フレーム（約 17 ミリ秒）に収まらない。
+EVAL_POOL = None
+_W_SIM = None
+VALUE_NET = None         # 学習済みの局面の評価（tss_learn.ValueNet）。main() の --value で読み込む
+
+
+# 先読み（tss_fastsim）で画面の表示の処理を飛ばす（--no-skip-display で止める）
+SKIP_DISPLAY = True
+
+
+def new_game_sim(rom, bios, kind: str = "auto"):
+    """先読みのシミュレーターを作る。
+    kind: "fast" = C の拡張モジュール（tss_fastsim。68000 の実行は Musashi。unicorn の版の約 4〜5 倍速い）、
+          "unicorn" = tss_sim（unicorn）、"auto" = tss_fastsim がビルドされていればそれ、なければ unicorn。
+    どちらも使い方と結果は同じ（tss_fastsim.py の説明）。"""
+    if kind in ("auto", "fast"):
+        try:
+            from tss_fastsim import FastSim
+            return FastSim(rom, bios, skip_display=SKIP_DISPLAY)
+        except ImportError:
+            if kind == "fast":
+                raise
+    from tss_sim import GameSim
+    return GameSim(rom, bios)
+
+
+# 処理プロセスへの RAM の渡し方（2026-12-03）: 以前は候補ごとに 64KB の RAM を写して送っていた（9 候補で約 590KB / フレーム）。
+# 今は、フレームごとに 1 回だけ共有メモリ（EVAL_SHM）に置き、候補には「何番目の RAM か」だけを付けて送る。
+# 処理プロセスは、番号が変わったときだけ共有メモリから読む（評価が終わるまで次の RAM は書かないので、読み違いはない）
+EVAL_SHM = None
+EVAL_SHM_SEQ = 0
+RAM_SIZE = 0x10000
+_W_SHM = None
+_W_RAM = (None, None)        # (番号, RAM)
+
+
+def _worker_init(script_dir, rom, bios, value_path=None, sim_kind="auto", shm_name=None, stop_on_hit=True,
+                 skip_display=True):
+    global _W_SIM, VALUE_NET, _W_SHM, STOP_ON_HIT, SKIP_DISPLAY
+    STOP_ON_HIT = stop_on_hit
+    SKIP_DISPLAY = skip_display
+    if script_dir not in sys.path:
+        sys.path.insert(0, script_dir)
+    _W_SIM = new_game_sim(rom, bios, sim_kind)
+    _W_SIM.record_boxes = True
+    if value_path:
+        from tss_learn import ValueNet
+        VALUE_NET = ValueNet.load(value_path)
+    if shm_name:
+        from multiprocessing import shared_memory
+        _W_SHM = shared_memory.SharedMemory(name=shm_name)
+
+
+def _worker_score(args):
+    global _W_RAM
+    if isinstance(args[0], int):                 # 共有メモリの RAM の番号
+        seq = args[0]
+        if _W_RAM[0] != seq:
+            _W_RAM = (seq, bytes(_W_SHM.buf[:RAM_SIZE]))
+        args = (_W_RAM[1],) + tuple(args[1:])
+    return score_candidate(_W_SIM, *args)
+
+
+class Agent:
+    """フィールドの物体（DODGE_KINDS: 編隊ザコ・泡ザコ・オーブ・死神・送られた攻撃・ボスとその弾）をまとめて避ける例。
+
+    考え方: 「このまま H フレーム同じ方向を押し続けたらどうなるか」を、止まる・上下左右・斜めの 9 通りについて
+    先読みし、いちばん長く当たらず、いちばん余裕のある方向を選ぶ。
+
+    --rom を指定したとき（いちばん正確）
+        候補ごとに predict_field() でゲームのロジックを丸ごと H フレーム進める。
+        2P の自機も候補の入力どおりゲーム本来の処理で動き（壁で止まる、編隊接触後の減速なども含む）、
+        死神は動いた自機を狙って曲がり、編隊・送られた攻撃・ボスとその弾もゲームどおりに動く
+        （これから出る編隊や弾、ショットで倒れるザコも入る）。
+        当たり判定は、先読みの各フレームの自機と物体の絵の箱（GameSim.last_boxes）で調べる。
+    --rom がないとき
+        死神は predict_deaths()（自機の動きに合わせて狙いを変える）、そのほかは今の移動量（dx, dy）のまま進める。
+        自機は候補の方向に self.speed ずつ進むものとする（実際に動いた量から覚える）。
+
+    どの方向でも当たらず、すき間も SAFE_GAP 以上あるなら、自分より上にいる一番近いザコの真下へ寄る
+    （前の例と同じ。ショットでザコを倒しに行く）。
+    どの方向でも DANGER_BOMB フレーム以内に当たるなら、ボムを使う。
+
+    ボムコイン（State.coin。type 1）が出ていてボムが 8 個未満なら、危険な物体とのすき間が COIN_GAP 以上ある範囲で
+    取りに行く。--rom を指定したときは、先読みの中でボムが増える候補（ボムの面で取れる）を選び、点数の面で取って
+    しまう候補は避ける。--rom がないときは、コインが今の移動量で進み壁で跳ね返るとして近づく（面は考えない）。
+    """
+    H = 24               # 何フレーム先まで見るか。速い攻撃（左右から加速してくる攻撃ザコなど）は、20 フレーム以上前から
+                         # 逃げ始めないと間に合わないことがある（記録で確認: 12 だと気づいたときには手遅れだった）
+    REPLAN = 3           # 何フレームごとに選び直すか（9 通りの先読みは 1 つのプロセスで 1 回 100〜200 ミリ秒ほどかかる。
+                         # --workers で並べるとよい。間に合わないフレームは前の入力のまま進む）
+    # 安全なときは選び直す間を延ばす（2026-12-03。先読みの回数を減らし、返事の遅れを減らす）:
+    # 前に選んだ動きで H フレーム先まで箱が近づかず（すき間が SAFE_GAP 以上）、本当に当たることもないなら、
+    # REPLAN_SAFE フレームごと（すき間が REPLAN_MID_GAP 以上なら REPLAN_MID フレームごと）に選び直す。ただし、新しい危ない物体（ザコ以外。死神・送られた攻撃・ボスとその弾・泡・オーブ）が
+    # 出たとき、目標の位置（待機位置・誘導の位置など）が変わったときは、すぐ選び直す。0 で使わない（いつも REPLAN）
+    REPLAN_SAFE = 0        # 既定は使わない（2026-12-04 の MAME の試験: 6 にすると被弾が 10 分あたり 2.4 → 4.1〜4.5 に増えた）
+    FREEZE_KEEP = 8        # フィールドが止まっている間は、選んだ動きの残りがこれより少なくなるまで選び直さない（0 で使わない）
+    REPLAN_MID = 4         # すき間が REPLAN_MID_GAP 以上（SAFE_GAP 未満）なら、このフレームごと
+    REPLAN_MID_GAP = 6 * DOT
+    REPLAN_NEAR = 64 * DOT # ザコ以外の危ない物体がこれより近くにいる間は、いつも REPLAN フレームごと
+    LAUNCH_DV = DOT        # 移動量がこれより変わったら「飛び出した」とみなし、すぐ選び直す
+    GOAL_REPLAN = 8 * DOT  # 目標の位置がこれより動いたら「変わった」とみなす（ザコを追いかける目標は毎フレーム少しずつ動く）
+    MARGIN = 3 * DOT     # 箱のすき間がこれ以下なら「当たる」とみなす（予測のずれの分の余裕）
+    SAFE_GAP = 12 * DOT  # すき間がこれ以上あれば、どの方向でも同じくらい安全とみなす
+                         # （ザコはいつも近くにいるので、大きくしすぎるとザコの下へ寄らなくなる）
+    DANGER_BOMB = 5      # どの方向でもこのフレーム数以内に当たるならボム（2026-12-04: 3 → 5。返事が 2〜3 フレーム遅れると、
+                         # 3 フレーム前に決めたボムが被弾に間に合わなかった。--bomb-frames で変えられる）
+    COIN_GAP = 6 * DOT   # 危険な物体とのすき間がこれ以上あれば、ボムコインを取りに行くことを優先する
+    VALUE_STEP = 0.02    # 学習済みの評価（勝つ見込み）をこの幅で丸めて比べる
+    ROOM = 16 * DOT      # フィールドの端までこれだけ余裕があれば同じとみなす（それより端に寄る候補を避ける）
+    EMERGENCY_FIRST = 4  # どの方向でも被弾するとき、途中で向きを変える動きを、よい方から何個の方向で試すか
+    EMERGENCY_SWITCH = 6 # 何フレーム目で向きを変えるか
+    BOMB_REAL = True     # ボムを使う判断を、本当に体力が減るか（True）/ 箱の判定（False）で行う
+    ME_BOX = (-3 * DOT, 3 * DOT, -3 * DOT, 3 * DOT)    # 自機の箱が分からないときの代わり
+    OBJ_BOX = (-8 * DOT, 8 * DOT, -8 * DOT, 8 * DOT)   # 物体の箱が分からないときの代わり
+
+    GOAL_DEAD = DOT // 2  # 待機位置にこれ以内なら止まる
+    GOAL_GAP = 8 * DOT    # 待機位置へ向かう間、物体とのすき間がこれ以上あれば、すき間より行きたい方向を優先する
+    GOAL_SAFE = 6 * DOT   # 待機位置へ向かう間の、ボムコインより優先するすき間（ふだんの COIN_GAP の代わり）
+    GOAL_HOLD_FIRE = 6 * DOT   # 待機位置にこれ以内で、自分のフィールドにザコがいなければ撃たない
+                               # （手順は「編隊が始まったときにショットが出ていない」状態で作ってある）
+
+    # 撃つ目標があるときだけ撃つ（編隊の合間などに撃ったショットが、次の編隊に当たってしまうのを防ぐ）
+    SHOOT_KINDS = (1, 2, 3, 5, 9, 10, 11, 12, 20, 21)   # ショットで撃てる物体（ザコ・泡・オーブ・死神・送られた攻撃・ボス）
+    SHOT_RANGE = 0x3400       # ショットが届く高さ（自機より上へ。通常ショットは約 50 × $100 で消える）
+    SHOT_LOOK = 12            # 何フレーム先の位置まで見て、ショットの通り道に入るか
+    SHOT_HALF = 6 * DOT       # ショットの通り道の幅の半分（物体の箱が分からないときの物体の半幅を含む）
+
+    def has_target(self, s: State) -> bool:
+        """自機の真上（ショットの届く高さまで）に、撃てる物体がある（SHOT_LOOK フレーム先までに入ってくる）か"""
+        for o in s.objects:
+            if o.kind not in self.SHOOT_KINDS:
+                continue
+            half = self.SHOT_HALF if o.box is None else max(abs(o.box[2]), abs(o.box[3])) + 3 * DOT
+            for t in (0, self.SHOT_LOOK // 2, self.SHOT_LOOK):
+                ox, oy = o.x + o.dx * t, o.y + o.dy * t
+                if 0 < oy - s.y <= self.SHOT_RANGE and abs(ox - s.x) <= half:
+                    return True
+        return False
+
+    # 残った編隊ザコを追いかけて撃つ（手順を実行していないとき）
+    CHASE = True
+    RESUME_GAP = 3            # decide がこれより長く呼ばれなかったら（手順の実行など）、動きを選び直す
+    HURT_LOG = True           # 手順を実行していない間の被弾で、直前 30 フレームの様子を表示する
+    CHASE_BELOW = 0x1C00      # 狙うザコのこれだけ下から撃つ（ショットの届く高さ SHOT_RANGE の内側）
+    CHASE_MIN_UP = 0x0C00     # ザコが自機の動ける下端（$5000）からこれより下にいれば撃てないので狙わない
+    CHASE_THREAT = 24 * DOT   # この先 40 フレームでこれより近づくザコを先に狙う
+    CHASE_DIVE = 0x40         # これより速く降りてきて自機に近づくザコは、追いかけない
+    SHOT_VY = 0x2C0           # ショットの 1 フレームの上向きの速さ（RAM がないときの代わり。キャラクター 3。tss_speeds.SHOT）
+
+    def chase_goal(self, s: State):
+        """撃つ位置 (x, y, "chase", None) か None。狙う順: 近づいてくるザコ → 低いザコ → 体力の少ないザコ"""
+        zs = [o for o in s.objects if o.kind in (1, 2, 3) and o.hp > 0]
+        if not zs:
+            return None
+
+        def threat(o):
+            for t in range(0, 41, 4):
+                if max(abs(o.x + o.dx * t - s.x), abs(o.y + o.dy * t - s.y)) < self.CHASE_THREAT:
+                    return t
+            return 99
+        zs.sort(key=lambda o: (threat(o), o.y, o.hp))
+        for o in zs:
+            if o.dy < -self.CHASE_DIVE and threat(o) < 99:
+                continue                              # 自機の方へ降りてくるザコの通り道には入らない（避ける処理に任せる）
+            gy = max(FIELD_Y[0], min(o.y - self.CHASE_BELOW, FIELD_Y[1]))
+            if o.y - gy < self.CHASE_MIN_UP:
+                continue                              # 低すぎて撃てない（避けるだけにする）
+            k = max(1, (o.y - gy) // (self.shot_vy or self.SHOT_VY))   # ショットが届くまでのフレーム数（おおよそ）
+            gx = min(max(o.x + o.dx * k, FIELD_X[0]), FIELD_X[1])
+            gy = max(FIELD_Y[0], min(o.y + o.dy * k - self.CHASE_BELOW, FIELD_Y[1]))
+            return (gx, gy, "chase", None)
+        return None
+
+    # 送られた攻撃（放物線で飛ぶもの）を画面の端へ誘導する（手順を実行していないとき。lure_goal を参照）
+    LURE = True
+    LURE_IN = 10 * DOT        # 端からこれだけ内側で待つ（端にぴったり付くと、避ける余裕がない）
+    LURE_LOW = 0x1800         # 待つ高さの上限（下端からこれだけ上まで）
+    ATTACK_KINDS = (9, 10, 11, 12)
+    DEATH_LOOK = DEATH_LOOK   # 死神の到達を何フレーム先まで調べるか（death_arrival）
+    DEATH_LOG = False         # --death-log: 死神の到達の予測を表示する
+    AIM_KINDS = (10, 11, 12)  # 飛び出したフレームの自機の X を狙って放物線で飛ぶ攻撃
+    LAUNCH_WAIT = 27          # 出てから飛び出すまでの、ゲームの処理の回数（MAME で 366 個中 297 個が 27）
+    LURE_LEAD = 6             # 端へ着くのに要るフレーム数に、これだけ余裕を足して向かい始める
+    LAND_WITHIN = 140         # 飛び出してからこれだけのフレームは、その攻撃の落ちる列から離れる
+    AWAY_DX = 28 * DOT        # 落ちる列からこれ以上離れていれば、離れる動きはしない
+    ATT_LOG = bool(__import__("os").environ.get("TSS_ATT_LOG"))
+
+    def observe(self, s: State):
+        """毎フレーム（手順の実行中も）呼ぶ。送られた攻撃（kind 10〜12）の出現と飛び出しを記録する。
+        att_track[枠] = {"appear": 出たフレーム, "launch": 飛び出したフレーム, "land_x": 狙われた X（飛び出した瞬間の自機の X）}"""
+        live = set()
+        # 時刻はゲームの処理の回数（$10BB0A）で数える（処理落ちや演出で MAME のフレームと進み方がずれるため）
+        if s.ram is not None:
+            lc = (s.ram[0xBB0A] << 8) | s.ram[0xBB0B]
+            if self.logic_prev is not None:
+                self.logic_t += (lc - self.logic_prev) & 0xFFFF
+            self.logic_prev = lc
+        else:
+            self.logic_t += 1
+        now = self.logic_t
+        for o in s.objects:
+            if o.kind not in self.AIM_KINDS:
+                continue
+            live.add(o.slot)
+            a = self.att_track.get(o.slot)
+            moving = bool(o.dx or o.dy)
+            if a is None:
+                a = self.att_track[o.slot] = {"appear": None if moving else now, "launch": None, "land_x": None}
+                if moving:
+                    a["launch"] = -1                      # 飛び出した後で初めて見えた（狙いの X は分からない）
+            if moving and a["launch"] is None:
+                a["launch"] = now
+                a["land_x"] = self.prev_x if self.prev_x is not None else s.x   # 飛び出したフレームの直前の自機の X
+                if self.goal is not None and self.goal[2] == "lure":
+                    self.stats["launch_lured"] = self.stats.get("launch_lured", 0) + 1
+                self.stats["launch"] = self.stats.get("launch", 0) + 1
+                if a["appear"] is not None:
+                    w = self.stats.setdefault("wait", {})
+                    w[now - a["appear"]] = w.get(now - a["appear"], 0) + 1
+                self.stats["launch_edge"] = self.stats.get("launch_edge", 0) + (
+                    min(a["land_x"] - FIELD_X[0], FIELD_X[1] - a["land_x"]) < 16 * DOT)
+            # 降りてきて自機の高さを横切ったときの、自機との横の距離（誘導の効果の集計。手順の実行中も含む）
+            if a["launch"] is not None and o.dy < 0 and not a.get("crossed") and o.y <= s.y:
+                a["crossed"] = True
+                d = abs(o.x - s.x)
+                self.stats["cross"] = self.stats.get("cross", 0) + 1
+                self.stats["cross_near16"] = self.stats.get("cross_near16", 0) + (d < 16 * DOT)
+                self.stats["cross_near32"] = self.stats.get("cross_near32", 0) + (d < 32 * DOT)
+        for o in s.objects:
+            a = self.att_track.get(o.slot)
+            if a is not None and o.kind in self.AIM_KINDS and a["launch"] is not None:
+                d = max(abs(o.x - s.x), abs(o.y - s.y))
+                a["mind"] = min(a.get("mind", 1 << 30), d)
+        for k in [k for k in self.att_track if k not in live]:
+            a = self.att_track.pop(k)
+            if a.get("aim") and "mind" in a:
+                # 手順の途中で「手順の位置に近づく」と予測した攻撃: 実際にいちばん近づいた距離（ドット）
+                self.stats.setdefault("aim_" + a["aim"], []).append(a["mind"] // DOT)
+        self.prev_x = s.x
+        # 死神: 今の位置にとどまったら届くか、届くなら何フレーム後か（毎フレーム。手順の実行中も）
+        fz = s.ram[0xBB40] if s.ram is not None else 0
+        if fz == 1 and self.freeze_start is None:
+            self.freeze_start = self.logic_t
+        elif fz != 1:
+            self.freeze_start = None
+        self.freeze_left = max(0, FREEZE_LEN - (self.logic_t - self.freeze_start)) if self.freeze_start is not None else 0
+        self.death_info = death_arrival(s, self.DEATH_LOOK, freeze=self.freeze_left) if s.deaths else []
+        if self.DEATH_LOG and self.death_info:
+            for d, r in zip(s.deaths, self.death_info):
+                key = (d.slot, r["hit_t"] is None)
+                prev = self.death_logged.get(d.slot)
+                # 届くかどうかが変わったとき・30 フレームごとに表示
+                if prev is None or prev[0] != key or s.frame - prev[1] >= 30:
+                    self.death_logged[d.slot] = (key, s.frame)
+                    print(f"[death] f{s.frame} slot{d.slot} at {d.x:04x},{d.y:04x} me {s.x:04x},{s.y:04x}: "
+                          + (f"reaches me in {r['hit_t']} frames" if r["hit_t"] is not None else
+                             f"does not reach me (closest {max(0, r['min_gap']) // DOT} dots at +{r['min_t']}"
+                             + (f", leaves the field at +{r['exit_t']}" if r["exit_t"] else "") + ")"),
+                          file=sys.stderr)
+
+    def lure_goal(self, s: State):
+        """(x, y, "lure" / "away", None) か None
+
+        送られた攻撃のうち放物線で飛ぶもの（kind 10・11、kind 12 の一部）は、出てから 27 回（ゲームの処理の回数）止まって待ち、
+        飛び出したフレームの自機の X（＋攻撃ごとの乱数のずれ。多くは ±12 ドット）へ向かって飛ぶ。
+        飛び出した後に自機が動いても、狙いは変わらない（シミュレーターで確かめた）。そこで:
+          1. 次の飛び出しに間に合うように、近い方の端の少し内側へ行く（それまでは、ほかのことをしてよい）
+          2. 飛び出した攻撃が落ちてくる列（狙われた X）から、いちばん離れた位置へ動く"""
+        mid = (FIELD_X[0] + FIELD_X[1]) // 2
+        speed = max(self.speed, DOT)
+        side = self.lure_side if self.lure_side is not None else (-1 if s.x < mid else 1)
+        lx = FIELD_X[0] + self.LURE_IN if side < 0 else FIELD_X[1] - self.LURE_IN
+        pend = [a["appear"] + self.LAUNCH_WAIT - self.logic_t for a in self.att_track.values()
+                if a["launch"] is None and a["appear"] is not None]
+        pend = [t for t in pend if t >= -2]
+        need = abs(s.x - lx) // speed + self.LURE_LEAD
+        if pend and min(pend) <= need:
+            self.lure_side = side
+            y = max(FIELD_Y[0], min(s.y, FIELD_Y[0] + self.LURE_LOW))
+            return (lx, y, "lure", None)
+        if not pend:
+            self.lure_side = None
+        # 飛び出した攻撃の落ちる列から離れる
+        cols = [a["land_x"] for a in self.att_track.values() if a["land_x"] is not None
+                and self.logic_t - a["launch"] <= self.LAND_WITHIN]
+        if cols:
+            best = max(range(FIELD_X[0] + self.LURE_IN, FIELD_X[1] - self.LURE_IN + 1, 2 * DOT),
+                       key=lambda x: (min(abs(x - c) for c in cols), -abs(x - s.x)))
+            if min(abs(s.x - c) for c in cols) < self.AWAY_DX or abs(best - s.x) > 4 * DOT:
+                return (best, s.y, "away", None)
+        return None
+
+    def __init__(self):
+        self.att_track = {}
+        self.death_info = []      # 死神ごとの到達の予測（death_arrival の戻り値。s.deaths と同じ順）
+        self.death_logged = {}
+        self.freeze_start = None
+        self.freeze_left = 0
+        self.prev_x = None
+        self.logic_prev = None
+        self.logic_t = 0
+        self.lure_side = None
+        self.goal = None          # (x, y, "wait" / "decoy", キー): 次の編隊の待機位置（tss_perfect_play.PerfectPlayer.prep_goal）
+        self.fire_timer = 0
+        self.plan = STAY          # 今押し続けている方向
+        self.plan_age = 0
+        self.speed = 2 * DOT      # 自機の 1 フレームの移動量（RAM があれば P ROM の表から。なければ動いた量から覚える）
+        self.shot_vy = None       # ショットの 1 フレームの上向きの速さ（P ROM の表）
+        self.prev = None          # 前のフレームの (x, y, 押した方向)
+        self.round_t = 0          # ラウンドの始めから何フレーム目か
+        self.plan_seq = []        # これから押す方向の並び（途中で向きを変える動きのとき）
+        self.stats = {"zako_frames": 0, "zako_still": 0, "zako_fire": 0, "hurt": 0}   # 手順を実行していないときの集計
+        self.last_life = None
+        self.hist = []
+        self.seen_attacks = set()
+        self.emergencies = 0      # 途中で向きを変える動きまで調べた回数
+        self.prev_threat_ids = set()
+        self.prev_sig = None      # 前のフレームの自機と物体の位置（フィールドが止まっているかの判定）
+        self.frozen = 0           # フィールドが止まっているフレーム数
+        self.freeze_planned = False   # 止まっている間に動きを選んだか
+        self.prev_lc = None
+        self.prev_vel = {}
+        self.plan_goal = None     # 動きを選んだときの目標の位置
+        self.last_gap = 0         # 選んだ動きの、箱のすき間（H フレームの間の最小）
+        self.last_real = 0        # 選んだ動きで、本当に体力が減るフレーム（H + 1 なら減らない）
+        self.replans = 0          # 動きを選び直した回数（先読みをした回数）
+        self.last_frame = None
+        if GAME_SIM is not None:
+            GAME_SIM.record_boxes = True
+
+    # --- 射撃: 押して離す形（押しっぱなしは溜め撃ち） -------------------------------
+    def fire_at(self, t: int) -> int:
+        """t フレーム後（t = 1 が次のフレーム）に押す A"""
+        return FIRE if (self.fire_timer + t - 1) % 6 < 3 else 0
+
+    # --- 危険がないときに行きたい方向 ---------------------------------------------
+    def preferred(self, s: State) -> int:
+        # 次の編隊の待機位置（またはおとりの位置）へ先に動く（PerfectPlayer.prep_goal が入れる）
+        if self.goal is not None:
+            gx, gy = self.goal[0], self.goal[1]
+            d = 0
+            if gx > s.x + self.GOAL_DEAD:
+                d |= RIGHT
+            elif gx < s.x - self.GOAL_DEAD:
+                d |= LEFT
+            if gy > s.y + self.GOAL_DEAD:
+                d |= UP
+            elif gy < s.y - self.GOAL_DEAD:
+                d |= DOWN
+            return d if d else STAY
+        cands = [o for o in s.objects if o.kind in (1, 2) and o.y > s.y and o.hp > 0]
+        if cands:
+            t = min(cands, key=lambda o: abs(o.x - s.x))
+            if t.x > s.x + 2 * DOT:
+                return RIGHT
+            if t.x < s.x - 2 * DOT:
+                return LEFT
+        return STAY
+
+    # --- 1 つの候補を評価: (最初に当たるフレーム, 最小のすき間) ------------------------
+    def _cand_args(self, s: State, plan, fire=True):
+        """plan: 方向（全フレーム同じ）か、フレームごとの方向の並び（長さ H）。
+        fire: ふだんの撃ち方（押して離す）を足す（False: plan の入力そのまま。手順の続きの先読み用）"""
+        seq = plan if isinstance(plan, (list, tuple)) else [plan] * self.H
+        inputs = [seq[t - 1] | (self.fire_at(t) if fire else 0) for t in range(1, self.H + 1)]
+        return (s.ram, s.regs, inputs, DODGE_KINDS, self.MARGIN, self.SAFE_GAP, self.ME_BOX, self.OBJ_BOX,
+                self.round_t + self.H)
+
+    def evaluate_sim(self, s: State, plan):
+        return score_candidate(GAME_SIM, *self._cand_args(s, plan))
+
+    def evaluate_plans(self, s: State, plans, fire=True):
+        """plans の各候補（方向、またはフレームごとの方向の並び）を評価する。score_candidate と同じ形の結果の並び"""
+        if EVAL_POOL is not None:
+            args = [self._cand_args(s, p, fire) for p in plans]
+            if EVAL_SHM is not None and s.ram is not None and len(s.ram) == RAM_SIZE:
+                global EVAL_SHM_SEQ
+                EVAL_SHM_SEQ += 1
+                EVAL_SHM.buf[:RAM_SIZE] = s.ram
+                args = [(EVAL_SHM_SEQ,) + tuple(a[1:]) for a in args]
+            return EVAL_POOL.map(_worker_score, args)
+        return [score_candidate(GAME_SIM, *self._cand_args(s, p, fire)) for p in plans]
+
+    def evaluate_all(self, s: State):
+        """MOVES の全候補（同じ方向を押し続ける）を評価する（MOVES と同じ順。score_candidate を参照）"""
+        if GAME_SIM is None or s.ram is None:
+            return [self.evaluate_simple(s, m) for m in MOVES]
+        return self.evaluate_plans(s, MOVES)
+
+    def evaluate_simple(self, s: State, move: int):
+        dx = (self.speed if move & RIGHT else 0) - (self.speed if move & LEFT else 0)
+        dy = (self.speed if move & UP else 0) - (self.speed if move & DOWN else 0)
+
+        def me(t):
+            x = min(max(s.x + dx * t, FIELD_X[0]), FIELD_X[1])
+            y = min(max(s.y + dy * t, FIELD_Y[0]), FIELD_Y[1])
+            return x, y
+        tracks = []      # [(box, [(x, y) t=1..H])]
+        deaths = [o for o in s.objects if o.kind == 5]
+        for o, pred in zip(deaths, predict_deaths(s, self.H, me_path=me) if deaths else []):
+            tracks.append((o.box or self.OBJ_BOX, [(x, y) for x, y, _ in pred]))
+        for o in s.objects:
+            if o.kind in DODGE_KINDS and o.kind != 5:
+                tracks.append((o.box or self.OBJ_BOX, [(o.x + o.dx * t, o.y + o.dy * t) for t in range(1, self.H + 1)]))
+        first_hit, min_gap = self.H + 1, self.SAFE_GAP
+        # ボムコイン: 今の移動量で進み、フィールドの端で跳ね返るものとする（面の入れ替わりは分からないので考えない）
+        coin_dist = 0
+        c = s.coin
+        if c and c.is_bomb_coin and c.state == 1 and s.bombs < 8:
+            cx, cy, cdx, cdy = c.x, c.y, c.dx, c.dy
+            coin_dist = None
+            for t in range(1, self.H + 1):
+                cx += cdx; cy += cdy
+                if not (COIN_X[0] <= cx <= COIN_X[1]):
+                    cx = min(max(cx, COIN_X[0]), COIN_X[1]); cdx = -cdx
+                if not (COIN_Y[0] <= cy <= COIN_Y[1]):
+                    cy = min(max(cy, COIN_Y[0]), COIN_Y[1]); cdy = -cdy
+                mx, my = me(t)
+                d = max(abs(cx - mx), abs(cy - my))
+                coin_dist = d if coin_dist is None else min(coin_dist, d)
+        for box, pts in tracks:
+            for t, (ox, oy) in enumerate(pts, 1):
+                mx, my = me(t)
+                g = _gap(mx, my, self.ME_BOX, ox, oy, box)
+                min_gap = min(min_gap, g)
+                if g <= self.MARGIN and first_hit > t:
+                    first_hit = t
+        return first_hit, min_gap, False, False, coin_dist, 0.0, first_hit, edge_room(*me(self.H))
+
+    def decide(self, s: State) -> int:
+        # 自機の速さ・ショットの速さ: キャラクター（$10D007）と編隊接触後か（$105978）で、P ROM の表から決める
+        if s.ram is not None:
+            self.speed, self.shot_vy = SPD.p2_speeds(s.ram)
+        # RAM が届いていなければ、自機の移動量を覚える（--rom がないときの予測用）
+        elif self.prev and self.prev[2] & (LEFT | RIGHT):
+            d = abs(s.x - self.prev[0])
+            if 0 < d < 8 * DOT:
+                self.speed = max(self.speed, d)
+
+        # フィールドが止まっている（ゲーム全体が止まる間・処理落ち）: 自機も物体も前のフレームと同じ位置なら、入力は効かない。
+        # 止まっている間に一度選んだ動き（plan_seq。止まっている残りと、動き出した後を、フレームごとに並べたもの）を、
+        # 先読みせずに順に使う。残りが FREEZE_KEEP フレームより少なくなったら選び直す（2026-12-04 のテストプレイ:
+        # ゲームが約 40 フレーム止まった間、どの方向でも止まった後に当たると予測されて、毎フレーム途中で向きを変える動きまで
+        # 調べ（1 フレーム 150〜190 ms）、返事が遅れ、動き出した直後のボムが 3 フレーム遅れて被弾した）
+        sig = (s.x, s.y, tuple(sorted((o.slot, o.kind, o.x, o.y) for o in s.objects)))
+        # 前に考えたときから、ゲームの処理（$10BB0A）が何回進んだか（先読みの 1 フレームはゲームの処理 1 回。
+        # 処理落ちのフレームでは 0、返事が遅れて考えなかったフレームがあれば 2 以上）。選んだ動きの並びはこの数だけ進める
+        lc = int.from_bytes(s.ram[0xBB0A:0xBB0C], "big") if s.ram is not None else None
+        ticks = 1
+        if lc is not None and self.prev_lc is not None:
+            ticks = (lc - self.prev_lc) & 0xFFFF
+            if ticks > self.RESUME_GAP + 2:
+                ticks = 1                                  # ラウンドが変わったなど
+        self.prev_lc = lc
+        if (self.FREEZE_KEEP and sig == self.prev_sig and self.prev is not None and self.last_frame is not None
+                and 0 < s.frame - self.last_frame <= self.RESUME_GAP):
+            self.frozen += 1
+            if self.freeze_planned and len(self.plan_seq) >= self.FREEZE_KEEP + ticks:
+                self.last_frame = s.frame
+                self.round_t += 1
+                for _ in range(ticks):
+                    self.plan = self.plan_seq.pop(0)
+                    self.plan_age += 1
+                bits = self.plan | (self.prev[2] & FIRE)
+                self.prev = (s.x, s.y, bits)
+                return bits
+        else:
+            self.frozen = 0
+            self.freeze_planned = False
+        self.prev_sig = sig
+
+        # ラウンドの始めから何フレーム目か（学習済みの評価に渡す。フレームが飛んだら新しいラウンドとみなす）
+        if self.last_frame is None or s.frame != self.last_frame + 1:
+            self.round_t = 0
+        else:
+            self.round_t += 1
+        if self.last_frame is None or not (0 < s.frame - self.last_frame <= self.RESUME_GAP):
+            # 手順を実行していた間（など）は decide が呼ばれない。戻った最初のフレームで、手順の前に選んだ動きの残りを
+            # 使わず、すぐ選び直す（以前は、戻ってから最大 2 フレーム、古い動きのまま止まっていて被弾した）
+            self.plan_seq = []
+            self.plan_age = 0
+            self.plan = STAY
+            self.last_first_hit = 0
+        self.last_frame = s.frame
+        if self.goal is None or self.goal[2] in ("chase", "lure", "away"):
+            self.goal = None
+            if self.LURE:
+                self.goal = self.lure_goal(s)         # 送られた攻撃を端へ誘導する位置 / 誘導した端から離れる位置
+            if self.goal is None and self.CHASE:
+                self.goal = self.chase_goal(s)        # 残った編隊ザコを追いかけて撃つ位置
+        threats = any(o.kind in DODGE_KINDS for o in s.objects)
+        # 新しく出た危ない物体（ザコ以外）・目標の変化: すぐ選び直す（REPLAN_SAFE）
+        others = [o for o in s.objects if o.kind in DODGE_KINDS and o.kind not in (1, 2)]
+        cur_ids = {(o.slot, o.kind) for o in others}
+        fresh = bool(cur_ids - self.prev_threat_ids)
+        self.prev_threat_ids = cur_ids
+        # 飛び出した（移動量が急に変わった）物体もすぐ選び直す（待っていた送られた攻撃が飛び出すときなど）
+        vel = {(o.slot, o.kind): (o.dx, o.dy) for o in others}
+        for k_, (dx_, dy_) in vel.items():
+            pv = self.prev_vel.get(k_)
+            if pv is not None and abs(dx_ - pv[0]) + abs(dy_ - pv[1]) > self.LAUNCH_DV:
+                fresh = True
+                break
+        self.prev_vel = vel
+        near_other = any(max(abs(o.x - s.x), abs(o.y - s.y)) < self.REPLAN_NEAR for o in others)
+        goal_key = None if self.goal is None else (self.goal[0], self.goal[1], self.goal[2])
+        pg = self.plan_goal
+        goal_changed = ((goal_key is None) != (pg is None)
+                        or (goal_key is not None and (goal_key[2] != pg[2]
+                                                      or max(abs(goal_key[0] - pg[0]), abs(goal_key[1] - pg[1])) > self.GOAL_REPLAN)))
+        interval = self.REPLAN
+        if self.REPLAN_SAFE and self.last_first_hit > self.H and self.last_real > self.H and not near_other:
+            if self.last_gap >= self.SAFE_GAP:
+                interval = self.REPLAN_SAFE
+            elif self.last_gap >= self.REPLAN_MID_GAP:
+                interval = self.REPLAN_MID
+        # ボムコインを取りに行くか（ボムが 8 個未満で、ボムコインが出ているとき）
+        chase = bool(s.coin and s.coin.is_bomb_coin and s.coin.state in (1, 2) and s.bombs < 8)
+        want = self.preferred(s)
+        bits = 0
+        if not threats and not chase and VALUE_NET is None:
+            self.plan, self.plan_age = want, 0
+            self.plan_seq = []
+        elif (self.plan_age <= 0 or self.plan_age >= interval or self.last_first_hit <= self.H or chase
+              or (self.REPLAN_SAFE and (fresh or goal_changed))):
+            if goal_changed or self.plan_goal is None:
+                self.plan_goal = goal_key
+            self.replans += 1
+            use_sim = GAME_SIM is not None and s.ram is not None
+
+            def key(plan, ev):
+                first_hit, gap, bomb_gain, wasted, coin_dist, value, real_hit, room = ev
+                first = plan[0] if isinstance(plan, (list, tuple)) else plan
+                # 1) 本当に体力が減るのが遅いほど良い（減らないのが一番）
+                # 2) 箱が近づく（余裕を持たせた判定で当たる）のが遅いほど良い
+                # 3) すき間が COIN_GAP 以上あれば同じとみなす（その範囲ならコインを優先する）
+                # 4) ボムが増える 5) コインを点数の面で取ってしまわない 6) ボムコインに近づく
+                # 7) 端まで ROOM 以上の余裕がある（端や隅に追い込まれない）
+                # 8) 学習済みの評価（--value） 9) すき間が大きいほど良い 10) 行きたい方向 11) 今の方向（ふらつき防止）
+                if self.goal is not None:
+                    # 次の編隊の待機位置へ向かう間は、すき間が GOAL_GAP 以上あれば、行きたい方向をすき間の大きさより優先する
+                    # 待機位置が端に近いときは、端までの余裕の条件をその位置の余裕までゆるめる
+                    # 目標へ向かう方向は、目標で止まるので、24 フレーム押し続けた先（壁際）の余裕ではなく、目標の余裕で比べる
+                    room_cap = max(0, min(self.ROOM, edge_room(self.goal[0], self.goal[1])))
+                    r_ = room_cap if first == want else min(room, room_cap)
+                    return (real_hit, first_hit, min(gap, self.GOAL_SAFE), bomb_gain, not wasted, -coin_dist,
+                            r_, round(value / self.VALUE_STEP), min(gap, self.GOAL_GAP),
+                            first == want, gap, first == self.plan)
+                return (real_hit, first_hit, min(gap, self.COIN_GAP), bomb_gain, not wasted, -coin_dist,
+                        min(room, self.ROOM), round(value / self.VALUE_STEP), gap, first == want, first == self.plan)
+
+            plans = list(MOVES)
+            if use_sim and self.plan_seq and len(set(self.plan_seq)) > 1:
+                # 途中で向きを変える動きの続き（選び直しても、まだ良ければそのまま続ける）
+                plans.append(self.plan_seq + [self.plan_seq[-1]] * (self.H - len(self.plan_seq)))
+            evs = self.evaluate_all(s) if len(plans) == len(MOVES) else (
+                self.evaluate_plans(s, plans) if use_sim else self.evaluate_all(s))
+            scored = [(key(m, ev), m, ev) for m, ev in zip(plans, evs)]
+            scored.sort(key=lambda x: x[0], reverse=True)
+            # どの方向を押し続けても H フレーム以内に体力が減るなら、途中で向きを変える動きも調べる:
+            # よい方から EMERGENCY_FIRST 個の方向を EMERGENCY_SWITCH フレーム押し、そのあと別の方向を押し続ける
+            if use_sim and self.EMERGENCY_FIRST > 0 and scored[0][2][6] <= self.H:
+                firsts = []
+                for _, m, _ in scored:            # 途中で向きを変える動きの続きなら、その最初の方向を使う
+                    m0 = m[0] if isinstance(m, (list, tuple)) else m
+                    if m0 not in firsts:
+                        firsts.append(m0)
+                    if len(firsts) >= self.EMERGENCY_FIRST:
+                        break
+                k = self.EMERGENCY_SWITCH
+                plans = [[a] * k + [b] * (self.H - k) for a in firsts for b in MOVES if b != a]
+                scored += [(key(p, ev), p, ev) for p, ev in zip(plans, self.evaluate_plans(s, plans))]
+                scored.sort(key=lambda x: x[0], reverse=True)
+                self.emergencies += 1
+            _, plan, ev = scored[0]
+            if self.ATT_LOG and self.goal is not None and self.goal[2] == "lure":
+                wk = next((k for k, m, _ in scored if m == want), None)
+                print(f"[lure] f{s.frame} me {s.x:04x},{s.y:04x} goal {self.goal[0]:04x},{self.goal[1]:04x} want {want} chose "
+                      f"{plan if not isinstance(plan, list) else plan[:2]} best {scored[0][0][:9]} want_key {wk[:9] if wk else None}",
+                      file=sys.stderr)
+            self.plan_seq = list(plan) if isinstance(plan, (list, tuple)) else [plan] * self.H
+            self.last_first_hit = ev[0]
+            self.last_gap, self.last_real = ev[1], ev[6]
+            self.plan_age = 0
+            if self.frozen:
+                self.freeze_planned = True
+            # ボム: どの候補でも DANGER_BOMB フレーム以内に本当に体力が減るときだけ使う（ボムは避けられない被弾のために残す）。
+            # --rom がないときは箱の判定（余裕を持たせた判定）で決める
+            danger = ev[6] if (use_sim and self.BOMB_REAL) else ev[0]
+            if danger <= self.DANGER_BOMB and s.bombs > 0 and not s.bomb_lock and not s.bombing:
+                bits |= BOMB
+        # 選んだ動きの並びを、ゲームの処理が進んだ回数だけ進める（このフレームに選び直したなら、その最初から）
+        n_pop = 1 if self.plan_age == 0 else ticks
+        for _ in range(n_pop):
+            if self.plan_seq:
+                self.plan = self.plan_seq.pop(0)
+            self.plan_age += 1
+        fire = self.fire_at(1) if self.has_target(s) else 0
+        if (self.goal is not None and self.goal[2] == "wait"
+                and max(abs(s.x - self.goal[0]), abs(s.y - self.goal[1])) <= self.GOAL_HOLD_FIRE
+                and not any(o.kind in (1, 2, 3) for o in s.objects)):
+            fire = 0
+        bits |= self.plan | fire
+        if s.ram is not None:
+            life = s.ram[0xD014]
+            if self.last_life is not None and life < self.last_life[0] and s.frame <= self.last_life[1] + 2:
+                self.stats["hurt"] += 1               # 手順を実行していない間に体力が減った
+                if self.HURT_LOG:
+                    print(f"[hurt] frame {s.frame} life {self.last_life[0]}->{life}", file=sys.stderr)
+                    for h in self.hist[-30:]:
+                        print("[hurt]   " + h, file=sys.stderr)
+                    sys.stderr.flush()
+            self.last_life = (life, s.frame)
+        if self.HURT_LOG:
+            near = sorted(s.objects, key=lambda o: max(abs(o.x - s.x), abs(o.y - s.y)))[:4]
+            g = self.goal
+            self.hist.append(f"f{s.frame} me {s.x:04x},{s.y:04x} bits {bits:02x} first_hit {self.last_first_hit} "
+                             f"goal {'-' if g is None else f'{g[2]}@{g[0]:04x},{g[1]:04x}'} | " +
+                             " ".join(f"k{o.kind}@{o.x:04x},{o.y:04x}({o.dx:+d},{o.dy:+d})hp{o.hp}" for o in near))
+            del self.hist[:-40]
+        # 送られた攻撃: 初めて見たときに、自機の高さを横切る X が、端から 30 ドット以内か（誘導の効果の集計）
+        for o in s.objects:
+            if o.kind in self.ATTACK_KINDS and o.slot not in self.seen_attacks and o.dy < 0:
+                self.seen_attacks.add(o.slot)
+                cx = o.x + o.dx * (o.y - s.y) // max(1, -o.dy)
+                st_ = self.stats
+                st_["att_seen"] = st_.get("att_seen", 0) + 1
+                st_["att_edge"] = st_.get("att_edge", 0) + (min(cx - FIELD_X[0], FIELD_X[1] - cx) < 30 * DOT)
+                if self.goal is not None and self.goal[2] == "lure":
+                    st_["att_lure"] = st_.get("att_lure", 0) + 1
+        if self.ATT_LOG:
+            for o in s.objects:
+                if o.kind in self.ATTACK_KINDS:
+                    g = self.goal[2] if self.goal else "-"
+                    print(f"[att] f{s.frame} slot{o.slot} k{o.kind} {o.x:04x},{o.y:04x} d{o.dx:+d},{o.dy:+d} me {s.x:04x},{s.y:04x} {g}",
+                          file=sys.stderr)
+        live = {o.slot for o in s.objects if o.kind in self.ATTACK_KINDS}
+        self.seen_attacks &= live
+        if any(o.kind in self.ATTACK_KINDS and max(abs(o.x - s.x), abs(o.y - s.y)) < 16 * DOT for o in s.objects):
+            self.stats["att_close"] = self.stats.get("att_close", 0) + 1
+        if self.goal is not None and self.goal[2] in ("lure", "away"):
+            self.stats[self.goal[2]] = self.stats.get(self.goal[2], 0) + 1
+        if any(o.kind in (1, 2, 3) for o in s.objects):
+            self.stats["zako_frames"] += 1
+            self.stats["zako_still"] += (self.plan == STAY)
+            self.stats["zako_fire"] += bool(fire)
+        self.fire_timer += 1
+        self.prev = (s.x, s.y, bits)
+        return bits
+
+    last_first_hit = H + 1
+
+
+class SimpleAgent:
+    """前の版の例（8 フレーム先の位置で危険な物体から離れる）。Agent = SimpleAgent にすると使える"""
+    def __init__(self):
+        self.fire_timer = 0
+
+    def decide(self, s: State) -> int:
+        bits = 0
+
+        # 例1: 8 フレーム先の位置で、24 ドット以内の危険な物体から離れる
+        r = 24 * DOT
+        ax = ay = 0
+        harmful_slots = {o.slot for o in s.objects if o.harmful}
+        danger: List[Tuple[int, int]] = []
+
+        # (a) --rom 指定時: ゲームのロジックを丸ごと 8 フレーム進めた位置（何も押さないと仮定）。
+        #     ザコの編隊・攻撃・ボスの弾・死神がすべてゲーム本来の処理で動き、これから出る弾や編隊も入る。
+        field_pred = predict_field(s, 8)
+        if field_pred:
+            for slot, kind, fx, fy, hp in field_pred[-1]:
+                if slot in harmful_slots or kind in (1, 2, 5, 9, 10, 11, 12, 20, 22, 23):
+                    danger.append((fx, fy))
+        else:
+            # (b) 先読みが使えないとき: 死神は predict_deaths() で動きを再現、ほかは今の移動量のまま進める
+            death_pred = predict_deaths(s, 8) if s.deaths else []
+            death_iter = iter(death_pred)
+            for o in s.objects:
+                if o.kind == 5:
+                    pred = next(death_iter, [])   # s.deaths と同じ順番で並んでいる
+                    if o.harmful and pred:        # 8 フレーム以内に外へ出て消える場合は除く
+                        danger.append((pred[-1][0], pred[-1][1]))
+                elif o.harmful:
+                    danger.append((o.x + o.dx * 8, o.y + o.dy * 8))
+
+        for fx, fy in danger:
+            ddx, ddy = s.x - fx, s.y - fy
+            if abs(ddx) < r and abs(ddy) < r:
+                ax += 1 if ddx >= 0 else -1
+                ay += 1 if ddy >= 0 else -1
+        if ax or ay:
+            if ax > 0: bits |= RIGHT
+            if ax < 0: bits |= LEFT
+            if ay > 0: bits |= UP
+            if ay < 0: bits |= DOWN
+        else:
+            # 例2: 自分より上にいる一番近いザコの真下へ
+            cands = [o for o in s.objects if o.kind in (1, 2) and o.y > s.y and o.hp > 0]
+            if cands:
+                t = min(cands, key=lambda o: abs(o.x - s.x))
+                if t.x > s.x + 2 * DOT:
+                    bits |= RIGHT
+                elif t.x < s.x - 2 * DOT:
+                    bits |= LEFT
+
+        # 例3: 押して離す形でショット（押しっぱなしは溜め撃ち）
+        self.fire_timer += 1
+        if self.fire_timer % 6 < 3:
+            bits |= FIRE
+        return bits
+
+
+# ---------------------------------------------------------------------------
+# 通信
+# ---------------------------------------------------------------------------
+SEQ_PREDICT = True
+SEQ_LAST = {0: None, 1: None}
+
+
+def seq_update(seq, ram: bytes, frame: int):
+    """出た編隊を記録し、次の編隊と向きの候補を表示する（tss_formation_seq.py）。"""
+    from tss_formation_seq import fmt_pred, BUBBLE_KINDS, SIDE_BASE, O_FEVER_T
+    n0 = len(seq.spawns[0]) + len(seq.spawns[1])
+    new = seq.update(ram, frame)
+    if len(seq.spawns[0]) + len(seq.spawns[1]) < n0:
+        SEQ_LAST[0] = SEQ_LAST[1] = None
+        print("[seq] round start: formation history cleared", file=sys.stderr, flush=True)
+    for side, sp in new:
+        p = SEQ_LAST[side]
+        key = 32 + (sp.script - 32) % BUBBLE_KINDS if sp.bubble else sp.script
+        res = ""
+        if p is not None:
+            pr = dict(p["cands"]).get(key, 0.0)
+            res = "  (predicted: " + ("sure hit" if pr >= 0.999 else ("in candidates %.0f%%" % (100 * pr) if pr > 0 else "MISS")) + ")"
+        b = SIDE_BASE[side]
+        fever = (ram[b + O_FEVER_T] | ram[b + O_FEVER_T + 1]) != 0
+        nxt = seq.predict(side, fever)
+        SEQ_LAST[side] = nxt
+        fut = seq.forecast(side, 6)
+        print(f"[seq] {side + 1}P #{len(seq.spawns[side])}: {sp}{res}\n"
+              f"[seq]    next {side + 1}P: {fmt_pred(nxt)}" + (f"  later: {fut[1:]}" if fut else ""),
+              file=sys.stderr, flush=True)
+
+
+def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[str] = None,
+          record_rotate: int = 36000):
+    """MAME からの接続を待ち、毎フレームの状態に入力を返す。
+
+    record_dir: 指定すると、届いた状態をすべて記録する（tss_record.py の形式。接続ごと・
+                record_rotate フレームごとに新しいファイル）。
+    返事は「A <bits> <frame>」。考えるのが遅れて次の状態がもう届いているときは、その状態では考えずに
+    前の入力をすぐ返して追いつく（遅れた返事を MAME が 1 フレームずつ使って遅れが残るのを防ぐ）。
+    """
+    import select
+    agent = Agent()
+    perfect = PERFECT
+    if perfect is not None and hasattr(perfect, "evaluator"):
+        # かわしてから手順に戻る（--dodge）: 手順の続きと、かわす動きの先読みに使う
+        perfect.evaluator = ((lambda st_, plans_: agent.evaluate_plans(st_, plans_, fire=False))
+                             if GAME_SIM is not None else None)
+        perfect.plan_sim = GAME_SIM
+        perfect.agent = agent
+        perfect.death_arrival = death_arrival
+    seq = None
+    if SEQ_PREDICT:
+        from tss_formation_seq import SeqTracker
+        seq = SeqTracker()
+        if perfect is not None:
+            perfect.seq = seq             # 次の編隊の予測（手順の側から使えるように）
+    log = open(log_path, "w") if log_path else None
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind((host, port))
+    srv.listen(1)
+    print(f"[agent] listening on {host}:{port}", file=sys.stderr)
+    while True:
+        conn, addr = srv.accept()
+        conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        print(f"[agent] MAME connected from {addr}", file=sys.stderr)
+        f = conn.makefile("rwb", buffering=0)
+        buf: List[str] = []
+        ram = None
+        regs = None
+        mode, p1_cpu = "agent", False
+        rec = None
+        bits = 0
+        skipped = decided = errors = bad = 0
+        last_lc = None
+        still = last_bits = 0
+        nodecide = False
+
+        def open_rec():
+            from tss_record import RecordWriter, new_path
+            path = new_path(record_dir)
+            print(f"[agent] recording to {path}", file=sys.stderr)
+            return RecordWriter(path, {"mode": mode, "p1_cpu": p1_cpu, "start": time.strftime("%Y-%m-%d %H:%M:%S"),
+                                       "agent": type(agent).__name__})
+        try:
+            while True:
+                raw = f.readline()
+                if not raw:
+                    break
+                line = raw.decode("ascii", "replace").strip()
+                if not line:
+                    continue
+                if line.startswith("M "):
+                    p = line.split()
+                    mode = p[1]
+                    p1_cpu = len(p) > 2 and p[2] == "1"
+                    lua_demo = len(p) > 3 and p[3] == "1"
+                    print(f"[agent] mode={mode} p1_cpu={p1_cpu} perfect_demo(lua)={lua_demo}", file=sys.stderr)
+                    if perfect is not None and perfect.demo and not lua_demo:
+                        print("[agent] WARNING: --perfect-demo / --perfect-menu / --practice-1p なのに Lua の CONFIG.perfect_demo が false です。"
+                              "編隊を出す書き込みが行われません", file=sys.stderr)
+                    if rec:
+                        rec.close(); rec = None
+                elif line == "X":
+                    nodecide = True           # 2P を AI が操作していない: 考えずに記録だけする（Lua は返事を待たない）
+                elif line.startswith("S"):
+                    buf = [line]
+                    ram = None
+                    regs = None
+                elif line.startswith("R "):
+                    try:
+                        n = int(line.split()[1])
+                    except ValueError:
+                        bad += 1
+                        continue
+                    ram = f.read(n)
+                    while len(ram) < n:
+                        more = f.read(n - len(ram))
+                        if not more:
+                            break
+                        ram += more
+                elif line.startswith("C "):
+                    try:
+                        regs = tuple(int(v) for v in line.split()[1:19])
+                    except ValueError:
+                        regs = None
+                elif line == "E":
+                    if not buf:
+                        continue
+                    # 届いたデータが途中で欠けていた（MAME 側で取りこぼした）ときは、その状態を捨てて次の「S」から読み直す
+                    try:
+                        st = parse_state(buf)
+                    except Exception:
+                        bad += 1
+                        if bad == 1 or bad % 100 == 0:
+                            print(f"[agent] WARNING: broken state message (#{bad}), skipped", file=sys.stderr, flush=True)
+                        buf = []
+                        continue
+                    if ram is not None and len(ram) != 0x10000:
+                        ram = None
+                    st.ram = ram
+                    st.regs = regs if ram is not None and regs is not None and len(regs) == 18 else None
+                    if seq is not None and ram is not None:
+                        try:
+                            seq_update(seq, ram, st.frame)
+                        except Exception:
+                            pass
+                    try:
+                        agent.observe(st)             # 送られた攻撃の出現・飛び出し（手順の実行中も毎フレーム）
+                    except Exception:
+                        pass
+                    if mode == "record":
+                        bits = 0
+                    elif nodecide:
+                        # 先読みはしない。練習（1P 側へ編隊を出す）など、2P を操作しない処理だけ動かす
+                        try:
+                            if perfect is not None and type(perfect).__name__ == "Practice1P":
+                                perfect.step(st)
+                        except Exception:
+                            pass
+                        bits = 0
+                    elif STUN_MASH and ram is not None and ram[0x5940] == STUN_STATE:
+                        # 気絶中: ふだんの先読みはせず、下で連打だけする（気絶中は動けずボムも出せない）。
+                        # 手順の側は、編隊の始まりなどを見落とさないように毎フレーム呼ぶ（返す入力は使わない）
+                        try:
+                            if perfect is not None:
+                                perfect.step(st)
+                        except Exception:
+                            pass
+                    elif select.select([conn], [], [], 0)[0]:
+                        skipped += 1          # 次の状態がもう届いている: 考えずに前の入力で追いつく
+                    else:
+                        # 考える処理で例外が出ても、止まらずに続ける（記録が途切れないように）。例外は 1 回目と 100 回ごとに表示する
+                        try:
+                            pb = perfect.step(st) if perfect is not None else None
+                            # ゲームが止まっている（練習メニューを開いている間など。$10BB0A のゲームの処理の回数が増えない）ときは、
+                            # 先読みをせずにすぐ返す（止まった局面の先読みは遅く、返事が遅れて MAME 側の送り待ちがあふれるのを防ぐ）
+                            lc = ram[0xBB0A:0xBB0C] if ram is not None else None
+                            still = still + 1 if (lc is not None and lc == last_lc) else 0
+                            last_lc = lc
+                            if pb is not None:
+                                bits = pb
+                            elif still >= 3:              # 処理落ち（1〜2 フレーム）ではなく、止まっている（メニューを開いているなど）
+                                bits = 0                  # 何も押さない（練習メニューは 2P のボタンでも動くので、押したままにしない）
+                            else:
+                                agent.goal = perfect.prep_goal(st) if hasattr(perfect, "prep_goal") else None
+                                bits = agent.decide(st)
+                            last_bits = bits
+                        except Exception:
+                            errors += 1
+                            if errors == 1 or errors % 100 == 0:
+                                import traceback
+                                print(f"[agent] ERROR at frame {st.frame} (#{errors}, continuing):\n{traceback.format_exc()}",
+                                      file=sys.stderr, flush=True)
+                            bits = 0
+                        decided += 1
+                    if (STUN_MASH and mode != "record" and not nodecide and ram is not None
+                            and ram[0x5940] == STUN_STATE):
+                        # 気絶中は連打だけ（遅れて考えなかったフレームも、押す・離すが交互になるように）
+                        bits = STUN_PATTERN[0] if last_bits != STUN_PATTERN[0] else STUN_PATTERN[1]
+                        last_bits = bits
+                    if perfect is not None:
+                        for addr, data in perfect.pop_writes():
+                            for i, v in enumerate(data):
+                                f.write(b"W %d %d\n" % (addr + i, v))
+                    if not nodecide:
+                        f.write(b"A %d %d\n" % (bits, st.frame))
+                    nodecide = False
+                    if record_dir:
+                        if rec is None:
+                            rec = open_rec()
+                        rec.write(st.frame, bits, st.regs, st.ram)
+                        if rec.frames >= record_rotate:
+                            rec.close(); rec = open_rec()
+                    if log and st.frame % 60 == 0:
+                        log.write(f"f={st.frame} x={st.x:04x} y={st.y:04x} gauge={st.gauge:04x}/{st.gauge_max:04x} "
+                                  f"charging={int(st.charging)} bombs={st.bombs} bombing={int(st.bombing)} "
+                                  f"boss={'-' if not st.boss else f'{st.boss.x:04x},{st.boss.y:04x},hp{st.boss.hp}'} deaths={len(st.deaths)} objs={len(st.objects)} bits={bits} "
+                                  f"decided={decided} skipped={skipped}\n")
+                        log.flush()
+                    buf = []
+                else:
+                    buf.append(line)
+        except (ConnectionResetError, BrokenPipeError):
+            pass
+        except Exception:
+            import traceback
+            print(f"[agent] ERROR (connection loop):\n{traceback.format_exc()}", file=sys.stderr, flush=True)
+        if rec:
+            rec.close()
+        print(f"[agent] normal play: {agent.stats}", file=sys.stderr)
+        if perfect is not None and hasattr(perfect, "aim_stats"):
+            print(f"[agent] aim shift: {perfect.aim_stats}", file=sys.stderr)
+            print(f"[agent] boss check before plans: checked {getattr(perfect, 'boss_checks', 0)}, "
+                  f"did not start {getattr(perfect, 'boss_skips', 0)}", file=sys.stderr)
+            print(f"[agent] reaper check before plans: checked {perfect.death_checks}, did not start {perfect.death_skips}",
+                  file=sys.stderr)
+        print(f"[agent] MAME disconnected (decided {decided}, skipped {skipped}, errors {errors}, broken {bad})", file=sys.stderr)
+        conn.close()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=5555)
+    ap.add_argument("--log", default=None)
+    ap.add_argument("--rom", default=None, help="twinspri.zip（先読みに使う）")
+    ap.add_argument("--bios", default=None, help="neogeo.zip（任意。乱数と sin の表を読む）")
+    ap.add_argument("--sim", choices=("auto", "fast", "unicorn"), default="auto",
+                    help="先読みのシミュレーター。fast = C の拡張モジュール（python3 setup_fastsim.py build_ext --inplace で作る）、"
+                         "unicorn = tss_sim.py、auto = fast がビルドされていればそれ（既定）")
+    ap.add_argument("--no-lure-after-trigger", action="store_true",
+                    help="起爆の後に、送られてくる攻撃の狙いを画面の端へそらす位置（左下、だめなら右上）へ動くのをやめる。"
+                         "既定では、先読みで、撃たずにその位置へ動いてもパーフェクトのままで被弾もしないと分かれば動く")
+    ap.add_argument("--lure-fixed", action="store_true",
+                    help="起爆の後に端へ動く位置を、次の編隊の待つ位置との兼ね合いで選ばず、いつも左下 → 右上の順に確かめる")
+    ap.add_argument("--no-continue-margin", action="store_true",
+                    help="手順の途中で危ない物体が近いとき、先読みで体力が減らなければ手順を続ける（以前の動き）。"
+                         "既定では、当たり判定の箱のすき間が 3 ドット以下になる（ぎりぎりかすめる）ときも続けない")
+    ap.add_argument("--continue-gap", type=float, default=1.0,
+                    help="手順の途中で危ない物体が近いとき、手順を続けるのに必要な当たり判定の箱のすき間（ドット。既定 1）。"
+                         "これ以下になるなら続けない（--no-continue-margin なら使わない）")
+    ap.add_argument("--workers", type=int, default=0,
+                    help="候補の先読みを並べて行うプロセスの数（0 = しない。CPU のコア数 - 1 くらいがよい。最大 9 で十分。"
+                         "1 は並べられず受け渡しの分だけ遅いので、0 と同じに扱う）")
+    ap.add_argument("--record", default=None, metavar="DIR", help="届いた状態をすべて DIR に記録する（tss_record.py）")
+    ap.add_argument("--value", default=None, metavar="FILE",
+                    help="学習済みの局面の評価（tss_learn.py train で作る .npz）。先読みの最後の局面の良さを測るのに使う（--rom が必要）")
+    ap.add_argument("--rotate", type=int, default=36000, help="記録のファイルを何フレームごとに分けるか（既定 36000 = 10 分）")
+    ap.add_argument("--perfect", default="auto", metavar="FILE",
+                    help="編隊のパーフェクトの手順（tss_perfect_lib.json）。既定 auto = このファイルと同じフォルダの "
+                         "perfect/tss_perfect_lib.json があれば使う。none で使わない")
+    ap.add_argument("--perfect-demo", action="store_true",
+                    help="デモ: 手順のある編隊を順番に 2P 側へ出して手順を実行する（Lua の CONFIG.perfect_demo = true も必要）")
+    ap.add_argument("--perfect-keys", default=None,
+                    help="デモで出す編隊（例 \"0/0,3/1,27/0\"）。省略すると手順のある全部を順番に")
+    ap.add_argument("--perfect-style", choices=("early", "standard"), default=None,
+                    help="編隊に手順が複数あるとき、early: 上級者向け（早く起爆する・やや危険）を先に、standard: 後回しに"
+                         "（省略時はライブラリの並び）")
+    ap.add_argument("--perfect-menu", action="store_true",
+                    help="練習 MOD の練習メニュー（C+D）で ZAKO を BLOK にし、編隊の番号・速さ・向きを選んで C を押すと、"
+                         "その編隊を 2P 側へ出して手順を実演する（Lua の CONFIG.perfect_demo = true も必要）")
+    ap.add_argument("--practice-1p", action="store_true",
+                    help="練習: --perfect-keys の編隊を 1P 側へ順に出す（人が 1P で練習する。--record で記録し、"
+                         "tss_human_ref.py で手順にする。Lua の CONFIG.perfect_demo = true も必要）")
+    ap.add_argument("--no-seq", action="store_true",
+                    help="出た編隊の記録から次の編隊を予測する処理（tss_formation_seq.py）を止める"
+                         "（デモ・練習メニュー・練習 1P では、編隊を書き込んで出すので自動で止める）")
+    ap.add_argument("--no-lure", action="store_true",
+                    help="送られた攻撃（放物線で飛ぶもの）が飛び出すときに端へ寄って、落ちる位置を端へそらす動きを止める")
+    ap.add_argument("--no-chase", action="store_true",
+                    help="手順を実行していないとき、残った編隊ザコを追いかけて撃つ動きを止める（前の版: 上にいるザコの真下へ寄るだけ）")
+    ap.add_argument("--prep", dest="prep", action="store_true", default=True,
+                    help="次の編隊の手順の待機位置（手順の始まりの自機の位置）へ先に動く（tss_formation_seq の予測を使う）。既定で有効。"
+                         "2026-12-02 の MAME の試験（相手は CPU、3 回ずつ）: 手順の始まりの待機位置からの距離が中央値 48 → 21 ドット、"
+                         "パーフェクトが 10 分あたり 72.6 → 77.7、被弾は 1.4 → 1.4（ずれる動き・星コインを取りに行く動きの安全の確かめを入れた後）")
+    ap.add_argument("--no-prep", dest="prep", action="store_false",
+                    help="次の編隊の待機位置へ先に動かない（以前の既定）")
+    ap.add_argument("--prep-hold-fire", action="store_true",
+                    help="待機位置に着いたら（自分のフィールドにザコがいなければ）撃つのをやめる")
+    ap.add_argument("--no-bubble12", action="store_true",
+                    help="編隊 12 で、赤の泡が残ったらパーフェクトをあきらめる確認をしない")
+    ap.add_argument("--no-death-check", action="store_true",
+                    help="パーフェクトの手順を始める前に、死神が手順の途中で届くかを確かめるのをやめる（届くなら手順を始めない）")
+    ap.add_argument("--death-log", action="store_true",
+                    help="死神ごとに、今の位置にとどまったら届くか・届くなら何フレーム後かの予測を表示する（[death] ...）")
+    ap.add_argument("--aim-dry", action="store_true", help=argparse.SUPPRESS)   # 試験用: 予測だけして、ずれない
+    ap.add_argument("--no-aim-dodge", action="store_true",
+                    help="手順の途中で飛び出す攻撃が手順の位置を狙うとき、飛び出す直前に横へずれて狙いをそらす動きを止める")
+    ap.add_argument("--no-dodge", action="store_true",
+                    help="かわしてから手順に戻る仕組みを止める。この仕組みは --rom があるときに既定で動く: 手順の途中で危ない物体が"
+                         "近づいたら、手順を続けて当たらないかを先読みし、当たるなら perfect/tss_dodge_profiles.json の表で"
+                         "許される向き・長さでかわしてから手順に戻る（perfect/README_dodge.md）")
+    ap.add_argument("--dodge", action="store_true",
+                    help="--rom がなくても、かわしてから戻る仕組みを使う（先読みなしの簡単な判定。MAME の試験では効果がなかった）")
+    ap.add_argument("--zako-guard", default="all", metavar="LIST",
+                    help="手順の途中で、編隊ザコとの接触を先読みで確かめる編隊（台本の番号のコンマ区切り、all ですべて、none で使わない）。"
+                         "既定 all（2026-12-02: 先読みと手順の時刻の不具合を直した後、MAME の試験で、ザコとの接触による被弾が 10 分あたり 8 回から 0 回になった）。"
+                         "以前の既定は 15,25,30")
+    ap.add_argument("--side-rule", default="16", metavar="LIST",
+                    help="出現時の自機の位置でザコの位置が変わる編隊（台本の番号）。次の編隊がこれだと予測したら、自機を2Pの"
+                         "正中線（X=$B400）に関して編隊の向きと逆側に置き、出現時に同じ側にいたらパーフェクトをあきらめる。"
+                         "none で使わない（既定 16）")
+    ap.add_argument("--guard-in-demo", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--danger-path", action="store_true",
+                    help="手順をやめる判定: 送られた攻撃は、今の移動量で 24 フレーム先まで進めて 14 ドット以内に来るときだけやめる"
+                         "（既定は --danger both）")
+    ap.add_argument("--danger", choices=("both", "dist", "path"), default="both",
+                    help="手順の途中で危ない物体に気づく判定。dist: 40 ドット以内に来たら（以前の既定）。"
+                         "both: それに加えて、送られた攻撃が今の移動量で 24 フレーム先までに 14 ドット以内に来るなら（既定。"
+                         "速く落ちてくる攻撃に早く気づく。気づいた後は先読みで、手順を続けて当たらないかを確かめる）")
+    ap.add_argument("--frame-budget", type=float, default=0.03, metavar="SEC",
+                    help="1 フレームで手順の先読み（救済）に使ってよい時間（秒。既定 0.03）。MAME の Lua は py_timeout（既定 0.05 秒）"
+                         "までしか返事を待たず、超えると前の入力のまま進むため。調べ切れない救済の候補は、次のフレームで続きから調べる。"
+                         "0 で制限なし（ゲームが返事を待つ試験用。PY_TIMEOUT を大きくしたとき）")
+    ap.add_argument("--bomb-frames", type=int, default=None, metavar="N",
+                    help="どの方向へ動いても N フレーム以内に被弾すると予測したらボムを使う（既定 5。以前は 3）")
+    ap.add_argument("--no-skip-display", action="store_true",
+                    help="先読み（tss_fastsim）で、画面の表示だけのための処理を飛ばすのをやめる（飛ばすと約 2 倍速い）")
+    ap.add_argument("--no-stop-on-hit", action="store_true",
+                    help="候補の先読みを、2P の体力が減ったフレームで打ち切るのをやめる（打ち切ると速い。tss_fastsim のときだけ）")
+    ap.add_argument("--no-boss-check", action="store_true",
+                    help="パーフェクトの手順を始める前に、ボスが手順の通り道に来るかを確かめるのをやめる（来るなら手順を始めない）")
+    ap.add_argument("--no-stun-mash", action="store_true",
+                    help="気絶中（自機の状態 6）に、上・左・A と下・右を 1 フレームごとに交互に押して早く回復する動きを止める")
+    ap.add_argument("--prep-gap", type=float, default=None, metavar="DOTS",
+                    help="待機位置へ向かう間、物体とのすき間がこのドット数以上あれば行きたい方向を優先する（既定 6）")
+    ap.add_argument("--decoy", action="store_true",
+                    help="--prep と一緒に使う: 相手の連鎖が続いている間は待機位置から横に離れた位置（おとり）にいて、"
+                         "送られた攻撃の狙いを待機位置からそらす。MAME の試験では効果は出なかった")
+    ap.add_argument("--perfect-any-speed", action="store_true",
+                    help="編隊の速さが手順を作ったときと違っても手順を使う（通常は同じ速さのときだけ）")
+    a = ap.parse_args()
+    import os
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    sys.path.insert(0, script_dir)          # tss_sim.py / tss_record.py は同じフォルダに置く
+    global STOP_ON_HIT, SKIP_DISPLAY
+    STOP_ON_HIT = not a.no_stop_on_hit
+    SKIP_DISPLAY = not a.no_skip_display
+    if a.rom:
+        global GAME_SIM, EVAL_POOL, VALUE_NET, EVAL_SHM
+        GAME_SIM = new_game_sim(a.rom, a.bios, a.sim)
+        print(f"[agent] lookahead: {type(GAME_SIM).__module__}.{type(GAME_SIM).__name__}"
+              + (f" (skip display: {'on' if GAME_SIM.skip_display else 'off'})" if hasattr(GAME_SIM, "skip_display") else ""),
+              file=sys.stderr)
+        m_, s_ = SPD.read_tables(GAME_SIM.u.mem_read)
+        if m_ != SPD.MOVE or s_ != SPD.SHOT:
+            # 別の版の ROM など: ROM の表を使う
+            print("[agent] WARNING: the speed tables in the ROM differ from tss_speeds.py; using the ROM's values", file=sys.stderr)
+            SPD.MOVE.clear(); SPD.MOVE.update(m_); SPD.SHOT.clear(); SPD.SHOT.update(s_)
+        value_path = os.path.abspath(a.value) if a.value else None
+        if value_path:
+            from tss_learn import ValueNet
+            VALUE_NET = ValueNet.load(value_path)
+            print(f"[agent] value net {value_path}", file=sys.stderr)
+        if a.workers == 1:
+            # 処理プロセスが 1 つでは並べて行えず、受け渡しの分だけ遅くなる（2026-12-03 の測定: 9 候補で 35 ms、
+            # 使わないとき 29.5 ms）。使わないときと同じにする
+            print("[agent] --workers 1 is slower than no workers (no parallelism, only overhead); using no workers",
+                  file=sys.stderr)
+        if a.workers > 1:
+            import multiprocessing as mp
+            from multiprocessing import shared_memory
+            EVAL_SHM = shared_memory.SharedMemory(create=True, size=RAM_SIZE)
+            EVAL_POOL = mp.Pool(min(a.workers, len(MOVES)), initializer=_worker_init,
+                                initargs=(script_dir, os.path.abspath(a.rom), os.path.abspath(a.bios) if a.bios else None,
+                                          value_path, a.sim, EVAL_SHM.name, not a.no_stop_on_hit,
+                                          not a.no_skip_display))
+            import atexit
+
+            def _free_shm():
+                try:
+                    EVAL_POOL.terminate()
+                except Exception:
+                    pass
+                try:
+                    EVAL_SHM.close(); EVAL_SHM.unlink()
+                except Exception:
+                    pass
+            atexit.register(_free_shm)
+        print(f"[agent] predictor ready (workers {a.workers})", file=sys.stderr)
+    global PERFECT
+    lib_path = a.perfect
+    if lib_path == "auto":
+        lib_path = os.path.join(script_dir, "perfect", "tss_perfect_lib.json")
+        if not os.path.exists(lib_path):
+            lib_path = None
+    if a.practice_1p:
+        from tss_perfect_play import Practice1P, load_library
+        lib = load_library(lib_path or os.path.join(script_dir, "perfect", "tss_perfect_lib.json"))
+        if not a.perfect_keys:
+            raise SystemExit("--practice-1p には --perfect-keys（例 21/0@15,13/0@20）が必要です")
+        PERFECT = Practice1P(lib, a.perfect_keys.split(","), log=lambda m: print(m, file=sys.stderr, flush=True))
+        print(f"[agent] practice: formations {a.perfect_keys} on the 1P side", file=sys.stderr)
+    elif lib_path and lib_path != "none":
+        from tss_perfect_play import PerfectPlayer, load_library
+        lib = load_library(lib_path, style=a.perfect_style)
+        keys = a.perfect_keys.split(",") if a.perfect_keys else None
+        PERFECT = PerfectPlayer(lib, demo=a.perfect_demo, any_speed=a.perfect_any_speed, keys=keys,
+                                log=lambda m: print(m, file=sys.stderr, flush=True), menu=a.perfect_menu)
+        Agent.GOAL_HOLD_FIRE = 6 * DOT if a.prep_hold_fire else -1
+        PERFECT.DANGER_MODE = "path" if a.danger_path else a.danger
+        PERFECT.FRAME_BUDGET = a.frame_budget if a.frame_budget > 0 else None
+        PERFECT.BOSS_CHECK = not a.no_boss_check
+        PERFECT.CONTINUE_MARGIN = not a.no_continue_margin
+        PERFECT.CONTINUE_GAP = int(a.continue_gap * 128)
+        PERFECT.LURE = not a.no_lure_after_trigger
+        PERFECT.LURE_NEXT = not a.lure_fixed
+        PERFECT.AIM_DODGE = not a.no_aim_dodge
+        PERFECT.AIM_DRY = a.aim_dry
+        PERFECT.DEATH_CHECK = not a.no_death_check
+        PERFECT.BUBBLE12 = not a.no_bubble12
+        PERFECT.GUARD_IN_DEMO = a.guard_in_demo
+        PERFECT.SIDE_RULE = set() if a.side_rule in ("none", "") else {int(x) for x in a.side_rule.split(",")}
+        PERFECT.ZAKO_GUARD = (set() if a.zako_guard in ("none", "") else set(range(40)) if a.zako_guard == "all"
+                              else {int(x) for x in a.zako_guard.split(",")})
+        if (a.rom and not a.no_dodge) or a.dodge:
+            from tss_dodge import DodgeTable, PROFILE_PATH
+            PERFECT.DODGE = True
+            PERFECT.dodge_table = DodgeTable(PROFILE_PATH)
+            n_prof = sum(1 for v in PERFECT.dodge_table.prof.values() if v.get("ok"))
+            print(f"[agent] dodge: tables for {n_prof} plans ({PROFILE_PATH})"
+                  + ("" if GAME_SIM is not None else "  (--rom がないので、先読みなしの簡単な判定)"), file=sys.stderr)
+        if a.prep_gap is not None:
+            Agent.GOAL_SAFE = int(a.prep_gap * DOT)
+            Agent.GOAL_GAP = Agent.GOAL_SAFE
+        PERFECT.PREP = a.prep
+        PERFECT.DECOY = a.decoy
+        print(f"[agent] perfect plans: {len(lib['plans'])} formations ({lib_path})"
+              + ("  DEMO" if a.perfect_demo else "") + ("  MENU" if a.perfect_menu else ""), file=sys.stderr)
+    elif a.perfect_demo:
+        print("[agent] --perfect-demo には手順のファイルが必要です", file=sys.stderr)
+    Agent.CHASE = not a.no_chase
+    if a.bomb_frames is not None:
+        Agent.DANGER_BOMB = a.bomb_frames
+    global STUN_MASH
+    STUN_MASH = not a.no_stun_mash
+    Agent.LURE = not a.no_lure
+    Agent.DEATH_LOG = a.death_log
+    global SEQ_PREDICT
+    SEQ_PREDICT = not (a.no_seq or a.perfect_demo or a.perfect_menu or a.practice_1p)
+    serve(a.host, a.port, a.log, a.record, a.rotate)
+
+
+if __name__ == "__main__":
+    main()

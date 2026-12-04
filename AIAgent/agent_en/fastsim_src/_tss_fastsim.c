@@ -1,0 +1,621 @@
+/*
+ * _tss_fastsim: the core of the C version of the Twinkle Star Sprites lookahead (tss_sim.GameSim).
+ *
+ * 68000 execution uses Musashi (MIT license, src/m68k*.c).
+ * Memory mapping, frame boundaries ($00492A), how inputs are given, and recorded values are the same as tss_sim.GameSim.
+ * The Python wrapper (tss_fastsim.py) makes it usable the same way as GameSim.
+ *
+ * Musashi has only one CPU, so when several Cores are created, each call switches to
+ * that Core's memory and CPU state.
+ */
+#define PY_SSIZE_T_CLEAN
+#include <Python.h>
+#include <string.h>
+#include <stdint.h>
+#include "m68k.h"
+
+#ifdef FS_PROFILE
+/* Measuring build (FS_PROFILE=1 in setup_fastsim.py): instructions per address during lookahead, and time inside C */
+#include <time.h>
+static uint32_t *g_hist = NULL;
+static double t_rec = 0, t_run = 0;
+static long long n_runs = 0, n_frames = 0;
+static double now_s(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec + ts.tv_nsec * 1e-9; }
+#endif
+
+#define MEM_SIZE   0x1000000u        /* 24-bit addresses */
+#define PAGE_SHIFT 12                /* "mapped or not" is kept per 4KB */
+#define NPAGES     (MEM_SIZE >> PAGE_SHIFT)
+
+#define FRAME_WAIT 0x00492Au         /* loop where the main flow waits for the next frame */
+#define WAIT_CALL  0x0048EAu         /* "wait for the next frame" routine (stops here in the _call_addr mode) */
+#define STOP_ADDR  0xF00000u         /* address used to detect the return from a call */
+#define P2_FIELD   0x103400u
+#define P2_PLAYER  0x105900u
+
+enum { MODE_IDLE = 0, MODE_RUN = 1, MODE_CALL = 2 };
+
+typedef struct {
+    PyObject_HEAD
+    uint8_t *mem;
+    uint8_t mapped[NPAGES];
+    uint8_t readonly[NPAGES];        /* ROM areas. As on real hardware, writes by the game are ignored */
+    unsigned char *ctx;              /* Musashi CPU state */
+    long faults, waits;
+    long long rom_writes;            /* number of ignored writes to ROM (e.g. when looking ahead from a broken state) */
+} Core;
+
+/* ---- state while running (used from Musashi callbacks) ---- */
+static uint8_t *g_mem = NULL;
+static const uint8_t *g_mapped = NULL;
+static const uint8_t *g_readonly = NULL;
+static long long *g_rom_writes = NULL;
+static int g_fault = 0;
+static int g_mode = MODE_IDLE;
+static int g_stop = 0;
+static long long g_cycles = 0;       /* clock cycles used by the last run / call */
+static unsigned int g_ctx_size = 0;
+static long *g_waits = NULL;
+
+/* An ILLEGAL instruction ($4AFC) is placed at the stop addresses and handled in fs_illg (to avoid a per-instruction hook).
+   In the RUN mode, fs_illg does the work of the original instruction instead */
+#define OP_ILLEGAL 0x4AFCu
+#define CYC_PER_INSN 12               /* rough factor converting the instruction limit to clock cycles (the actual average is about 10 cycles per instruction) */
+
+/* state of the RUN mode */
+static int r_t, r_first, r_frames, r_record_boxes;
+static PyObject *r_out, *r_ppos, *r_boxes;
+static uint8_t r_kinds[256];
+static int r_kinds_all;
+static int r_prev[3];
+static int r_pyerr;
+static int r_stop_life;               /* if 0 or more, stop after recording the frame where 2P's life ($10D014) drops below this */
+/* Input: a function is called every frame; an integer sequence is copied into an array first; an integer is the same value throughout */
+typedef struct { PyObject *fn; int kind; int konst; int n; int *seq; } Input;   /* kind: 0 none, 1 function, 2 sequence, 3 constant */
+static Input r_in[3];
+
+static inline int mapped(unsigned int a) { return g_mapped[(a & 0xFFFFFF) >> PAGE_SHIFT]; }
+static inline void fault(void) { g_fault = 1; g_stop = 1; m68k_end_timeslice(); }
+/* Writes to ROM areas are discarded (as on real hardware). Returns 1 if discarded */
+static inline int rom_write(unsigned int a) {
+    if (!g_readonly[(a & 0xFFFFFF) >> PAGE_SHIFT]) return 0;
+    (*g_rom_writes)++;
+    return 1;
+}
+
+unsigned int m68k_read_memory_8(unsigned int a) {
+    a &= 0xFFFFFF;
+    if (!mapped(a)) { fault(); return 0; }
+    return g_mem[a];
+}
+unsigned int m68k_read_memory_16(unsigned int a) {
+    a &= 0xFFFFFF;
+    if (!mapped(a) || ((a & 0xFFF) == 0xFFF && !mapped(a + 1))) { fault(); return 0; }
+    return ((unsigned)g_mem[a] << 8) | g_mem[a + 1];
+}
+unsigned int m68k_read_memory_32(unsigned int a) {
+    a &= 0xFFFFFF;
+    if (!mapped(a) || ((a & 0xFFF) > 0xFFC && !mapped(a + 3))) { fault(); return 0; }
+    return ((unsigned)g_mem[a] << 24) | ((unsigned)g_mem[a + 1] << 16) | ((unsigned)g_mem[a + 2] << 8) | g_mem[a + 3];
+}
+void m68k_write_memory_8(unsigned int a, unsigned int v) {
+    a &= 0xFFFFFF;
+    if (!mapped(a)) { fault(); return; }
+    if (rom_write(a)) return;
+    g_mem[a] = (uint8_t)v;
+}
+void m68k_write_memory_16(unsigned int a, unsigned int v) {
+    a &= 0xFFFFFF;
+    if (!mapped(a) || ((a & 0xFFF) == 0xFFF && !mapped(a + 1))) { fault(); return; }
+    if (rom_write(a)) return;
+    g_mem[a] = (uint8_t)(v >> 8); g_mem[a + 1] = (uint8_t)v;
+}
+void m68k_write_memory_32(unsigned int a, unsigned int v) {
+    a &= 0xFFFFFF;
+    if (!mapped(a) || ((a & 0xFFF) > 0xFFC && !mapped(a + 3))) { fault(); return; }
+    if (rom_write(a)) return;
+    g_mem[a] = (uint8_t)(v >> 24); g_mem[a + 1] = (uint8_t)(v >> 16);
+    g_mem[a + 2] = (uint8_t)(v >> 8); g_mem[a + 3] = (uint8_t)v;
+}
+unsigned int m68k_read_disassembler_8(unsigned int a) { return g_mem[a & 0xFFFFFF]; }
+unsigned int m68k_read_disassembler_16(unsigned int a) { a &= 0xFFFFFF; return ((unsigned)g_mem[a] << 8) | g_mem[a + 1]; }
+unsigned int m68k_read_disassembler_32(unsigned int a) { a &= 0xFFFFFF; return ((unsigned)m68k_read_disassembler_16(a) << 16) | m68k_read_disassembler_16(a + 2); }
+
+/* ---- memory reads and writes (for recording on the Python side; 0 outside mapped areas) ---- */
+static inline unsigned rd8(const uint8_t *m, unsigned a) { return m[a & 0xFFFFFF]; }
+static inline unsigned rd16(const uint8_t *m, unsigned a) { return (rd8(m, a) << 8) | rd8(m, a + 1); }
+static inline unsigned rd32(const uint8_t *m, unsigned a) { return (rd16(m, a) << 16) | rd16(m, a + 2); }
+static inline void wr8(uint8_t *m, unsigned a, unsigned v) { m[a & 0xFFFFFF] = (uint8_t)v; }
+static inline void wr32(uint8_t *m, unsigned a, unsigned v) {
+    wr8(m, a, v >> 24); wr8(m, a + 1, v >> 16); wr8(m, a + 2, v >> 8); wr8(m, a + 3, v);
+}
+
+/* Hitbox of an object (same calculation as tss_sim.GameSim.hitbox). Py_None if none */
+static PyObject *hitbox_obj(const uint8_t *m, const uint8_t *mp, unsigned obj) {
+    unsigned fid = rd16(m, obj + 0x08);
+    unsigned p = rd32(m, 0x040000 + fid);
+    if (p < 8 || p >= 0x300000) Py_RETURN_NONE;
+    unsigned q = p - 8;
+    if (!mp[(q & 0xFFFFFF) >> PAGE_SHIFT] || !mp[((q + 7) & 0xFFFFFF) >> PAGE_SHIFT]) Py_RETURN_NONE;
+    int f8 = (int16_t)rd16(m, q), f6 = (int16_t)rd16(m, q + 2), f4 = (int16_t)rd16(m, q + 4), f2 = (int16_t)rd16(m, q + 6);
+    if (!f2 && !f4 && !f6 && !f8) Py_RETURN_NONE;
+    int y1 = -f2, y2 = -f6, x1, x2;
+    if (rd8(m, obj + 0x21) >= 0x80) { x1 = -f8; x2 = -f4; } else { x1 = f4; x2 = f8; }
+    return Py_BuildValue("(iiii)", y1 < y2 ? y1 : y2, y1 < y2 ? y2 : y1, x1 < x2 ? x1 : x2, x1 < x2 ? x2 : x1);
+}
+
+/* Objects on 2P's field [(slot, kind, x, y, hp), ...] */
+static PyObject *field_list(const uint8_t *m, const uint8_t *kinds, int all) {
+    PyObject *lst = PyList_New(0);
+    if (!lst) return NULL;
+    for (int i = 0; i < 30; i++) {
+        unsigned o = P2_FIELD + i * 0x100;
+        unsigned k = m[o + 0x7B];
+        if (m[o + 0x28] && (all || kinds[k])) {
+            PyObject *t = Py_BuildValue("(iiiii)", i, (int)k, (int)rd16(m, o + 2), (int)rd16(m, o), (int)m[o + 0x90]);
+            if (!t || PyList_Append(lst, t) < 0) { Py_XDECREF(t); Py_DECREF(lst); return NULL; }
+            Py_DECREF(t);
+        }
+    }
+    return lst;
+}
+
+static PyObject *coin_obj(const uint8_t *m) {
+    unsigned o = P2_FIELD + 31 * 0x100;
+    if (!m[o + 0x28]) Py_RETURN_NONE;
+    return Py_BuildValue("(iiiii)", (int)rd16(m, o + 2), (int)rd16(m, o), (int)m[o + 0x40], (int)m[o + 0x65], (int)m[o + 0x63]);
+}
+
+static int set_item_str(PyObject *d, const char *k, PyObject *v) {
+    if (!v) return -1;
+    int r = PyDict_SetItemString(d, k, v);
+    Py_DECREF(v);
+    return r;
+}
+
+/* Record of one frame (the recording part of tss_sim's _frame_hook) */
+static int record_frame(void) {
+    PyObject *objs = field_list(g_mem, r_kinds, r_kinds_all);
+    if (!objs) return -1;
+    if (PyList_Append(r_out, objs) < 0) { Py_DECREF(objs); return -1; }
+    PyObject *pp = Py_BuildValue("(ii)", (int)rd16(g_mem, P2_PLAYER + 2), (int)rd16(g_mem, P2_PLAYER));
+    if (!pp || PyList_Append(r_ppos, pp) < 0) { Py_XDECREF(pp); Py_DECREF(objs); return -1; }
+    Py_DECREF(pp);
+    if (r_record_boxes) {
+        PyObject *d = PyDict_New();
+        if (!d) { Py_DECREF(objs); return -1; }
+        Py_ssize_t n = PyList_GET_SIZE(objs);
+        for (Py_ssize_t i = 0; i < n; i++) {
+            PyObject *slot = PyTuple_GET_ITEM(PyList_GET_ITEM(objs, i), 0);
+            long s = PyLong_AsLong(slot);
+            PyObject *hb = hitbox_obj(g_mem, g_mapped, P2_FIELD + (unsigned)s * 0x100);
+            if (!hb || PyDict_SetItem(d, slot, hb) < 0) { Py_XDECREF(hb); Py_DECREF(d); Py_DECREF(objs); return -1; }
+            Py_DECREF(hb);
+        }
+        if (set_item_str(d, "me", hitbox_obj(g_mem, g_mapped, P2_PLAYER)) < 0 ||
+            set_item_str(d, "coin", coin_obj(g_mem)) < 0 ||
+            set_item_str(d, "bombs", PyLong_FromLong(g_mem[0x10D021])) < 0 ||
+            set_item_str(d, "life", PyLong_FromLong(g_mem[0x10D014])) < 0 ||
+            PyList_Append(r_boxes, d) < 0) { Py_DECREF(d); Py_DECREF(objs); return -1; }
+        Py_DECREF(d);
+    }
+    Py_DECREF(objs);
+    return 0;
+}
+
+/* Call the input function (0 for None; for an integer sequence, element t-1) */
+static int input_prepare(Input *in, PyObject *fn) {
+    in->fn = fn; in->kind = 0; in->konst = 0; in->n = 0; in->seq = NULL;
+    if (fn == NULL || fn == Py_None) return 0;
+    if (PyLong_Check(fn)) {
+        long x = PyLong_AsLong(fn);
+        if (x == -1 && PyErr_Occurred()) return -1;
+        in->kind = 3; in->konst = (int)(x & 0xFF);
+        return 0;
+    }
+    if (PyCallable_Check(fn)) { in->kind = 1; return 0; }
+    PyObject *fast = PySequence_Fast(fn, "input must be a function, a sequence or an int");
+    if (!fast) return -1;
+    Py_ssize_t n = PySequence_Fast_GET_SIZE(fast);
+    in->seq = PyMem_Malloc(sizeof(int) * (n > 0 ? n : 1));
+    if (!in->seq) { Py_DECREF(fast); PyErr_NoMemory(); return -1; }
+    for (Py_ssize_t i = 0; i < n; i++) {
+        long x = PyLong_AsLong(PySequence_Fast_GET_ITEM(fast, i));
+        if (x == -1 && PyErr_Occurred()) { Py_DECREF(fast); PyMem_Free(in->seq); in->seq = NULL; return -1; }
+        in->seq[i] = (int)(x & 0xFF);
+    }
+    Py_DECREF(fast);
+    in->kind = 2; in->n = (int)n;
+    return 0;
+}
+
+static void input_release(Input *in) { PyMem_Free(in->seq); in->seq = NULL; in->kind = 0; }
+
+/* Input (t = 1..) */
+static int input_at(Input *in, int t, int *out) {
+    switch (in->kind) {
+    case 0: *out = 0; return 0;
+    case 3: *out = in->konst; return 0;
+    case 2:
+        if (t - 1 < 0 || t - 1 >= in->n) { PyErr_SetString(PyExc_IndexError, "input sequence too short"); return -1; }
+        *out = in->seq[t - 1]; return 0;
+    default: {
+        PyObject *v = PyObject_CallFunction(in->fn, "i", t);
+        if (!v) return -1;
+        long x = PyLong_AsLong(v);
+        Py_DECREF(v);
+        if (x == -1 && PyErr_Occurred()) return -1;
+        *out = (int)(x & 0xFF);
+        return 0;
+    }
+    }
+}
+
+/* What the vertical blank interrupt does (tss_sim's _next_frame) */
+static int next_frame(int t) {
+    wr32(g_mem, 0x108204, rd32(g_mem, 0x108204) + 1);
+    static const unsigned base[3] = {0, 0x10FD94, 0x10FD9A};
+    for (int side = 1; side <= 2; side++) {
+        int cur;
+        if (input_at(&r_in[side], t, &cur) < 0) return -1;
+        wr8(g_mem, base[side] + 1, r_prev[side]);
+        wr8(g_mem, base[side] + 2, cur);
+        wr8(g_mem, base[side] + 3, cur & ~r_prev[side] & 0xFF);
+        r_prev[side] = cur;
+    }
+    return 0;
+}
+
+/* Stop in the state before executing the instruction at pc (the same way unicorn's emu_stop stops) */
+static void stop_at(unsigned pc) {
+    m68k_set_reg(M68K_REG_PC, pc);
+    g_stop = 1;
+    m68k_end_timeslice();
+}
+
+/* Handling of the ILLEGAL instruction ($4AFC). Returning 1 continues without an exception (PC points past the instruction) */
+int fs_illg(int opcode) {
+    unsigned pc = (m68k_get_reg(NULL, M68K_REG_PC) - 2) & 0xFFFFFF;
+    if (g_mode == MODE_CALL) {
+        if (pc == STOP_ADDR) { stop_at(pc); return 1; }
+        if (pc == WAIT_CALL) { (*g_waits)++; stop_at(pc); return 1; }
+        if (pc == FRAME_WAIT) { fault(); stop_at(pc); return 1; }    /* never reached without passing WAIT_CALL */
+        return 0;
+    }
+    if (g_mode == MODE_RUN) {
+        if (pc == FRAME_WAIT) {
+            /* Original instructions: $492A cmp.w $206(a6),d0 / $492E beq.b $492A. Advancing the frame counter ($108204) always exits the loop,
+               so do the frame work and go on to $4930 (the next addq.b rewrites all condition codes, so skipping cmp gives the same result) */
+            if (r_t > 0 || !r_first) {
+#ifdef FS_PROFILE
+                double t0 = now_s(); int rr = record_frame(); t_rec += now_s() - t0; n_frames++;
+#else
+                int rr = record_frame();
+#endif
+                if (rr < 0) { r_pyerr = 1; stop_at(pc); return 1; }
+                if (PyList_GET_SIZE(r_out) >= r_frames) { stop_at(pc); return 1; }
+                if (r_stop_life >= 0 && g_mem[0x10D014] < r_stop_life) { stop_at(pc); return 1; }
+            }
+            r_first = 0;
+            r_t++;
+            if (next_frame(r_t) < 0) { r_pyerr = 1; stop_at(pc); return 1; }
+            m68k_set_reg(M68K_REG_PC, FRAME_WAIT + 6);
+            return 1;
+        }
+        if (pc == WAIT_CALL) {          /* original instruction: moveq #0,d0 (condition codes are not used before the next move.w d0,-(a7)) */
+            m68k_set_reg(M68K_REG_D0, 0);
+            return 1;
+        }
+        if (pc == STOP_ADDR) return 1;  /* originally a NOP */
+    }
+    return 0;
+}
+
+#ifdef FS_PROFILE
+void fs_instr_hook(unsigned int pc) {
+    if (g_mode == MODE_RUN && g_hist) g_hist[(pc & 0xFFFFFF) >> 1]++;
+}
+#endif
+
+/* Place ILLEGAL instructions at the stop addresses (checked on every run / call, after the ROM has been written) */
+static void patch_stops(uint8_t *m) {
+    static const unsigned at[3] = {FRAME_WAIT, WAIT_CALL, STOP_ADDR};
+    for (int i = 0; i < 3; i++) {
+        if (m[at[i]] != (OP_ILLEGAL >> 8) || m[at[i] + 1] != (OP_ILLEGAL & 0xFF)) {
+            m[at[i]] = OP_ILLEGAL >> 8; m[at[i] + 1] = OP_ILLEGAL & 0xFF;
+        }
+    }
+}
+
+/* ---- Core ---- */
+static Core *g_cur = NULL;
+
+static void activate(Core *self) {
+    if (g_cur == self) return;
+    if (g_cur) m68k_get_context(g_cur->ctx);
+    g_mem = self->mem; g_mapped = self->mapped; g_readonly = self->readonly; g_rom_writes = &self->rom_writes;
+    m68k_set_context(self->ctx);
+    g_cur = self;
+}
+
+static int Core_init(Core *self, PyObject *args, PyObject *kw) {
+    static int inited = 0;
+    if (!inited) {
+        m68k_init();
+        m68k_set_cpu_type(M68K_CPU_TYPE_68000);
+        g_ctx_size = m68k_context_size();
+        inited = 1;
+    }
+    self->mem = PyMem_Calloc(MEM_SIZE, 1);
+    self->ctx = PyMem_Calloc(g_ctx_size, 1);
+    if (!self->mem || !self->ctx) { PyErr_NoMemory(); return -1; }
+    memset(self->mapped, 0, sizeof(self->mapped));
+    memset(self->readonly, 0, sizeof(self->readonly));
+    self->rom_writes = 0;
+    if (g_cur) m68k_get_context(g_cur->ctx);
+    m68k_get_context(self->ctx);        /* initial state (overwritten right after by set_regs) */
+    if (g_cur) m68k_set_context(g_cur->ctx);
+    return 0;
+}
+
+static void Core_dealloc(Core *self) {
+    if (g_cur == self) { g_cur = NULL; g_mem = NULL; g_mapped = NULL; g_readonly = NULL; g_rom_writes = NULL; }
+    PyMem_Free(self->mem); PyMem_Free(self->ctx);
+    Py_TYPE(self)->tp_free((PyObject *)self);
+}
+
+static PyObject *Core_map(Core *self, PyObject *args) {
+    unsigned int addr, size;
+    if (!PyArg_ParseTuple(args, "II", &addr, &size)) return NULL;
+    for (unsigned a = addr; a < addr + size && a < MEM_SIZE; a += (1u << PAGE_SHIFT)) self->mapped[a >> PAGE_SHIFT] = 1;
+    Py_RETURN_NONE;
+}
+
+/* map_readonly(addr, size): make an area where writes by the game are ignored (mem_write can still write) */
+static PyObject *Core_map_readonly(Core *self, PyObject *args) {
+    unsigned int addr, size;
+    if (!PyArg_ParseTuple(args, "II", &addr, &size)) return NULL;
+    for (unsigned a = addr; a < addr + size && a < MEM_SIZE; a += (1u << PAGE_SHIFT)) self->readonly[a >> PAGE_SHIFT] = 1;
+    Py_RETURN_NONE;
+}
+
+static PyObject *Core_mem_write(Core *self, PyObject *args) {
+    unsigned int addr; Py_buffer b;
+    if (!PyArg_ParseTuple(args, "Iy*", &addr, &b)) return NULL;
+    if (addr + (unsigned)b.len > MEM_SIZE) { PyBuffer_Release(&b); PyErr_SetString(PyExc_ValueError, "out of range"); return NULL; }
+    memcpy(self->mem + addr, b.buf, b.len);
+    PyBuffer_Release(&b);
+    Py_RETURN_NONE;
+}
+
+static PyObject *Core_mem_read(Core *self, PyObject *args) {
+    unsigned int addr, n;
+    if (!PyArg_ParseTuple(args, "II", &addr, &n)) return NULL;
+    if (addr + n > MEM_SIZE) { PyErr_SetString(PyExc_ValueError, "out of range"); return NULL; }
+    return PyByteArray_FromStringAndSize((const char *)self->mem + addr, n);
+}
+
+static const m68k_register_t REGS18[18] = {
+    M68K_REG_D0, M68K_REG_D1, M68K_REG_D2, M68K_REG_D3, M68K_REG_D4, M68K_REG_D5, M68K_REG_D6, M68K_REG_D7,
+    M68K_REG_A0, M68K_REG_A1, M68K_REG_A2, M68K_REG_A3, M68K_REG_A4, M68K_REG_A5, M68K_REG_A6,
+    M68K_REG_A7, M68K_REG_SR, M68K_REG_PC};
+
+/* get_regs() -> (d0..d7, a0..a6, sp, sr, pc) */
+static PyObject *Core_get_regs(Core *self, PyObject *noargs) {
+    activate(self);
+    PyObject *t = PyTuple_New(18);
+    for (int i = 0; i < 18; i++) PyTuple_SET_ITEM(t, i, PyLong_FromUnsignedLong(m68k_get_reg(NULL, REGS18[i])));
+    return t;
+}
+
+/* set_reg(index, value). index is the order of get_regs (0..17) */
+static PyObject *Core_set_reg(Core *self, PyObject *args) {
+    int i; unsigned long v;
+    if (!PyArg_ParseTuple(args, "ik", &i, &v)) return NULL;
+    if (i < 0 || i >= 18) { PyErr_SetString(PyExc_IndexError, "reg"); return NULL; }
+    activate(self);
+    m68k_set_reg(REGS18[i], (unsigned)v);
+    m68k_get_context(self->ctx);
+    Py_RETURN_NONE;
+}
+
+/* Run until stopped (or until the clock cycles corresponding to max_insn instructions are used up) */
+static int exec_until_stop(long long max_insn) {
+    g_stop = 0; g_fault = 0; g_cycles = 0;
+    long long left = max_insn * CYC_PER_INSN;
+    while (left > 0) {
+        int chunk = left > (1 << 28) ? (1 << 28) : (int)left;
+        int used = m68k_execute(chunk);
+        g_cycles += used; left -= used;
+        if (g_stop) break;
+        if (used <= 0) break;              /* stopped, e.g. by a STOP instruction */
+    }
+    return g_fault;
+}
+
+static int parse_kinds(PyObject *kinds) {
+    memset(r_kinds, 0, sizeof(r_kinds));
+    r_kinds_all = (kinds == NULL || kinds == Py_None);
+    if (r_kinds_all) return 0;
+    PyObject *it = PyObject_GetIter(kinds);
+    if (!it) return -1;
+    PyObject *x;
+    while ((x = PyIter_Next(it))) {
+        long k = PyLong_AsLong(x);
+        Py_DECREF(x);
+        if (k >= 0 && k < 256) r_kinds[k] = 1;
+    }
+    Py_DECREF(it);
+    return PyErr_Occurred() ? -1 : 0;
+}
+
+/*
+ * run(regs18, frames, kinds, p2_input, p1_input, prev1, prev2, max_insn, record_boxes[, stop_life])
+ *   -> (out, ppos, boxes or None, fault)
+ *   Put the RAM in with mem_write first. Same as tss_sim.GameSim.predict_run.
+ *   p2_input / p1_input: function (t -> input), integer sequence (in order t = 1..), integer (the same value throughout), None (0).
+ *   stop_life: if 0 or more, stop after recording the frame where 2P's life ($10D014) drops below this value
+ *              (out goes up to that frame; the computation after the hit is skipped).
+ */
+static PyObject *Core_run(Core *self, PyObject *args) {
+    PyObject *regs, *kinds, *p2, *p1;
+    int frames, prev1, prev2, rec, stop_life = -1;
+    long long max_insn;
+    if (!PyArg_ParseTuple(args, "OiOOOiiLp|i", &regs, &frames, &kinds, &p2, &p1, &prev1, &prev2, &max_insn, &rec, &stop_life)) return NULL;
+    PyObject *fast = PySequence_Fast(regs, "regs must be a sequence");
+    if (!fast) return NULL;
+    if (PySequence_Fast_GET_SIZE(fast) != 18) { Py_DECREF(fast); PyErr_SetString(PyExc_ValueError, "regs must have 18 values"); return NULL; }
+    unsigned v[18];
+    for (int i = 0; i < 18; i++) {
+        v[i] = (unsigned)(PyLong_AsUnsignedLongLongMask(PySequence_Fast_GET_ITEM(fast, i)) & 0xFFFFFFFFu);
+    }
+    Py_DECREF(fast);
+    if (PyErr_Occurred()) return NULL;
+    if (parse_kinds(kinds) < 0) return NULL;
+    if (input_prepare(&r_in[1], p1) < 0) return NULL;
+    if (input_prepare(&r_in[2], p2) < 0) { input_release(&r_in[1]); return NULL; }
+
+    activate(self);
+    patch_stops(self->mem);
+    m68k_set_reg(M68K_REG_SR, v[16] | 0x2000);
+    m68k_set_reg(M68K_REG_A7, v[15]);
+    for (int i = 0; i < 15; i++) m68k_set_reg(REGS18[i], v[i]);
+    m68k_set_reg(M68K_REG_PC, v[17]);
+
+    r_out = PyList_New(0); r_ppos = PyList_New(0); r_boxes = rec ? PyList_New(0) : NULL;
+    r_t = 0; r_first = (v[17] == FRAME_WAIT || v[17] == FRAME_WAIT + 4); r_frames = frames;
+    r_record_boxes = rec; r_prev[1] = prev1 & 0xFF; r_prev[2] = prev2 & 0xFF; r_pyerr = 0; r_stop_life = stop_life;
+    g_mode = MODE_RUN; g_waits = &self->waits;
+#ifdef FS_PROFILE
+    double t0 = now_s();
+#endif
+    int f = exec_until_stop(max_insn);
+#ifdef FS_PROFILE
+    t_run += now_s() - t0; n_runs++;
+#endif
+    g_mode = MODE_IDLE;
+    input_release(&r_in[1]); input_release(&r_in[2]);
+    m68k_get_context(self->ctx);
+    if (f) self->faults++;
+    if (r_pyerr) {
+        Py_DECREF(r_out); Py_DECREF(r_ppos); Py_XDECREF(r_boxes);
+        if (!PyErr_Occurred()) PyErr_SetString(PyExc_RuntimeError, "callback failed");
+        return NULL;
+    }
+    PyObject *res = Py_BuildValue("(NNNi)", r_out, r_ppos, r_boxes ? r_boxes : (Py_INCREF(Py_None), Py_None), f);
+    r_out = r_ppos = r_boxes = NULL;
+    return res;
+}
+
+/* call(addr, a5, max_insn) -> fault. Call the routine at address addr (tss_sim's _call_addr) */
+static PyObject *Core_call(Core *self, PyObject *args) {
+    unsigned int addr, a5; long long max_insn;
+    if (!PyArg_ParseTuple(args, "IIL", &addr, &a5, &max_insn)) return NULL;
+    activate(self);
+    patch_stops(self->mem);
+    unsigned sp = STOP_ADDR + 0xFF00;
+    wr32(self->mem, sp, STOP_ADDR);
+    m68k_set_reg(M68K_REG_SR, 0x2700);
+    m68k_set_reg(M68K_REG_A7, sp);
+    m68k_set_reg(M68K_REG_A6, 0x108000);
+    m68k_set_reg(M68K_REG_A5, a5);
+    m68k_set_reg(M68K_REG_PC, addr);
+    g_mode = MODE_CALL; g_waits = &self->waits;
+    int f = exec_until_stop(max_insn);
+    g_mode = MODE_IDLE;
+    m68k_get_context(self->ctx);
+    if (f) self->faults++;
+    return PyLong_FromLong(f);
+}
+
+static PyObject *Core_hitbox(Core *self, PyObject *args) {
+    unsigned int obj;
+    if (!PyArg_ParseTuple(args, "I", &obj)) return NULL;
+    return hitbox_obj(self->mem, self->mapped, obj);
+}
+
+static PyObject *Core_field_objects(Core *self, PyObject *args) {
+    PyObject *kinds = Py_None;
+    if (!PyArg_ParseTuple(args, "|O", &kinds)) return NULL;
+    if (parse_kinds(kinds) < 0) return NULL;
+    return field_list(self->mem, r_kinds, r_kinds_all);
+}
+
+static PyObject *Core_coin(Core *self, PyObject *noargs) { return coin_obj(self->mem); }
+
+static PyObject *Core_get_insn(Core *self, void *c) { return PyLong_FromLongLong(g_cycles / CYC_PER_INSN); }
+static PyObject *Core_get_rom_writes(Core *self, void *c) { return PyLong_FromLongLong(self->rom_writes); }
+static PyObject *Core_get_faults(Core *self, void *c) { return PyLong_FromLong(c ? self->waits : self->faults); }
+static int Core_set_faults(Core *self, PyObject *v, void *c) {
+    long x = PyLong_AsLong(v);
+    if (x == -1 && PyErr_Occurred()) return -1;
+    if (c) self->waits = x; else self->faults = x;
+    return 0;
+}
+
+static PyMethodDef Core_methods[] = {
+    {"map", (PyCFunction)Core_map, METH_VARARGS, "map(addr, size)"},
+    {"map_readonly", (PyCFunction)Core_map_readonly, METH_VARARGS, "map_readonly(addr, size)"},
+    {"mem_write", (PyCFunction)Core_mem_write, METH_VARARGS, "mem_write(addr, data)"},
+    {"mem_read", (PyCFunction)Core_mem_read, METH_VARARGS, "mem_read(addr, n) -> bytearray"},
+    {"get_regs", (PyCFunction)Core_get_regs, METH_NOARGS, "(d0..d7, a0..a6, sp, sr, pc)"},
+    {"set_reg", (PyCFunction)Core_set_reg, METH_VARARGS, "set_reg(index, value)"},
+    {"run", (PyCFunction)Core_run, METH_VARARGS, "body of predict_run"},
+    {"call", (PyCFunction)Core_call, METH_VARARGS, "call(addr, a5, max_insn) -> fault"},
+    {"hitbox", (PyCFunction)Core_hitbox, METH_VARARGS, "hitbox(obj)"},
+    {"field_objects", (PyCFunction)Core_field_objects, METH_VARARGS, "field_objects(kinds=None)"},
+    {"coin", (PyCFunction)Core_coin, METH_NOARGS, "coin()"},
+    {NULL}
+};
+
+static PyGetSetDef Core_getset[] = {
+    {"faults", (getter)Core_get_faults, (setter)Core_set_faults, "faults", NULL},
+    {"waits", (getter)Core_get_faults, (setter)Core_set_faults, "waits", (void *)1},
+    {"last_insn", (getter)Core_get_insn, NULL, "rough number of instructions of the last call (clock cycles / 12)", NULL},
+    {"rom_writes", (getter)Core_get_rom_writes, NULL, "ignored writes to the ROM area", NULL},
+    {NULL}
+};
+
+static PyTypeObject CoreType = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "_tss_fastsim.Core",
+    .tp_basicsize = sizeof(Core),
+    .tp_flags = Py_TPFLAGS_DEFAULT,
+    .tp_new = PyType_GenericNew,
+    .tp_init = (initproc)Core_init,
+    .tp_dealloc = (destructor)Core_dealloc,
+    .tp_methods = Core_methods,
+    .tp_getset = Core_getset,
+};
+
+#ifdef FS_PROFILE
+static PyObject *prof_enable(PyObject *m, PyObject *a) {
+    if (!g_hist) g_hist = calloc(MEM_SIZE / 2, 4);
+    if (!g_hist) return PyErr_NoMemory();
+    memset(g_hist, 0, MEM_SIZE / 2 * 4);
+    t_rec = t_run = 0; n_runs = n_frames = 0;
+    Py_RETURN_NONE;
+}
+static PyObject *prof_stats(PyObject *m, PyObject *a) {
+    return Py_BuildValue("{s:d,s:d,s:L,s:L}", "t_run", t_run, "t_rec", t_rec, "n_runs", n_runs, "n_frames", n_frames);
+}
+static PyObject *prof_hist(PyObject *m, PyObject *a) {
+    if (!g_hist) Py_RETURN_NONE;
+    return PyBytes_FromStringAndSize((const char *)g_hist, MEM_SIZE / 2 * 4);
+}
+static PyMethodDef mod_methods[] = {
+    {"prof_enable", prof_enable, METH_NOARGS, ""}, {"prof_stats", prof_stats, METH_NOARGS, ""},
+    {"prof_hist", prof_hist, METH_NOARGS, ""}, {NULL, NULL, 0, NULL}};
+#else
+static PyMethodDef mod_methods[] = {{NULL, NULL, 0, NULL}};
+#endif
+static struct PyModuleDef moddef = {PyModuleDef_HEAD_INIT, "_tss_fastsim", "TSS fast lookahead core (Musashi)", -1, mod_methods};
+
+PyMODINIT_FUNC PyInit__tss_fastsim(void) {
+    if (PyType_Ready(&CoreType) < 0) return NULL;
+    PyObject *m = PyModule_Create(&moddef);
+    if (!m) return NULL;
+    Py_INCREF(&CoreType);
+    if (PyModule_AddObject(m, "Core", (PyObject *)&CoreType) < 0) { Py_DECREF(&CoreType); Py_DECREF(m); return NULL; }
+    return m;
+}
