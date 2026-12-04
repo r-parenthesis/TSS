@@ -1332,3 +1332,43 @@ The display processing, which made up about 60% of lookahead instructions, is no
 The candidate evaluation results were exactly the same as the previous version for both sets of states. Replaying the 2 records (4 at once), frames over 50 ms
 went from 650 and 396 with the version before this chapter's changes to 41 and 38, and frames over 100 ms from 59 and 53 to
 11 and 1. The number of plans started (99 and 34) was the same.
+
+## Plan input timing, and states in the middle of the logic (2026-12-04)
+
+### Plan inputs were one frame late (`plan_bits`, `--plan-lead`)
+
+The input the agent returns in a state (after plan frame t) takes effect in the game from the next logic run (frame t + 1).
+When plans were made and checked in the simulator, "the controller's frame-u input takes effect on frame u", so until now plans
+ran one frame late at run time (two frames after slowdown, etc.). Faster characters miss more.
+
+- In state t, the agent now returns the controller's frame t + 1 input (`PerfectPlayer.PLAN_LEAD = 1`; plan execution and all
+  lookaheads: dodges, rescue, boss and aim checks). `--plan-lead 0` restores the previous behaviour.
+- The state where the demo writes the formation is plan frame 0. It used to return 0, dropping the frame-1 input; it now returns
+  the frame-1 input (the same as the "first group not out yet" state in a normal match).
+
+MAME demo (no interference; 2-6 tries per key):
+
+| | before | this version |
+|---|---|---|
+| character 5, all 938 keys (`--plan-lead` only) | 5213/5682 (91.7%), 83 keys below 80% | 5574/5812 (95.9%), 42 keys below 80% |
+| character 3, 161 keys | 890/977 (91.1%) | 1011/1018 (99.3%) |
+
+Of the 12 character-5 keys that got worse, 6 are because the shot-target records (`shot_targets`) were made with character 3's
+start state; character 5's shots have a different speed and hit different zako (not handled yet).
+
+The character-5 start state (`perfect/char_bases/base_c5`, character 10's state with the number rewritten) gave the same simulator
+results as a state from a real character-5 record for 248 of 250 plans.
+
+### Do not think on states in the middle of the game's logic (`MID_LOGIC_SKIP`, `--no-mid-logic-skip`)
+
+This caused the hit at frame 37147 of the test play (record 20261204_213313, 2P is character 3). During slowdown, while the logic
+ran once every 2 frames, every other state arrived in the middle of the logic (the PC outside the next-frame wait loop
+`$00492A`-`$00492F`). Lookahead from the state at frame 37143 (PC `$0037E4`) did not advance (objects stayed still), so the agent
+judged that no direction gets hit, left the only escape route (down-left) and hit a bubble zako. The K.O. at frame 37177 came from
+the reaper during the following uncontrollable period (bombs do not work then); after the first hit it could not be avoided.
+
+- On states in the middle of the logic, the agent does not think and keeps the previous input. The reply to such a state is
+  overwritten by the reply to the state at the end of the same logic run.
+- In this record about 30% of the in-game states were in the middle of the logic, and lookahead got stuck on about 6% of them.
+- Replaying this record, the agent keeps choosing down-left at frame 37144 as well. Running the agent in the simulator from there
+  (1P idle), it was not hit for 100 frames.
