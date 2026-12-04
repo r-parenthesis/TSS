@@ -1592,6 +1592,8 @@ def main():
     ap.add_argument("--perfect-style", choices=("early", "standard"), default=None,
                     help="編隊に手順が複数あるとき、early: 上級者向け（早く起爆する・やや危険）を先に、standard: 後回しに"
                          "（省略時はライブラリの並び）")
+    ap.add_argument("--perfect-even", action="store_true",
+                    help="デモ: 編隊を体力がそろう編隊（$x512 = 1。泡ザコが出ず、組の全員の体力がそろう）として出す")
     ap.add_argument("--perfect-menu", action="store_true",
                     help="練習 MOD の練習メニュー（C+D）で ZAKO を BLOK にし、編隊の番号・速さ・向きを選んで C を押すと、"
                          "その編隊を 2P 側へ出して手順を実演する（Lua の CONFIG.perfect_demo = true も必要）")
@@ -1740,6 +1742,7 @@ def main():
                                 log=lambda m: print(m, file=sys.stderr, flush=True), menu=a.perfect_menu)
         Agent.GOAL_HOLD_FIRE = 6 * DOT if a.prep_hold_fire else -1
         PERFECT.DANGER_MODE = "path" if a.danger_path else a.danger
+        PERFECT.DEMO_EVEN = a.perfect_even
         PERFECT.FRAME_BUDGET = a.frame_budget if a.frame_budget > 0 else None
         PERFECT.BOSS_CHECK = not a.no_boss_check
         PerfectPlayer.PLAN_LEAD = a.plan_lead

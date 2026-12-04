@@ -1592,6 +1592,8 @@ def main():
     ap.add_argument("--perfect-style", choices=("early", "standard"), default=None,
                     help="when a formation has several plans, early: try advanced ones (detonate early, a little risky) first, standard: later "
                          "(default: library order)")
+    ap.add_argument("--perfect-even", action="store_true",
+                    help="demo: put formations out as same-HP formations ($x512 = 1: no bubble zako, all zako of a group get the same HP)")
     ap.add_argument("--perfect-menu", action="store_true",
                     help="in the practice MOD's practice menu (C+D), set ZAKO to BLOK, choose formation number, speed and direction and press C "
                          "to spawn that formation on the 2P side and demonstrate the plan (also needs Lua's CONFIG.perfect_demo = true)")
@@ -1741,6 +1743,7 @@ def main():
                                 log=lambda m: print(m, file=sys.stderr, flush=True), menu=a.perfect_menu)
         Agent.GOAL_HOLD_FIRE = 6 * DOT if a.prep_hold_fire else -1
         PERFECT.DANGER_MODE = "path" if a.danger_path else a.danger
+        PERFECT.DEMO_EVEN = a.perfect_even
         PERFECT.FRAME_BUDGET = a.frame_budget if a.frame_budget > 0 else None
         PERFECT.BOSS_CHECK = not a.no_boss_check
         PerfectPlayer.PLAN_LEAD = a.plan_lead

@@ -453,13 +453,15 @@ class PerfectPlayer:
             w(0x10DD00 + g * 0x20, b"\0")
         for i in range(4):
             w(0x105B00 + i * 0x100 + 0x28, b"\0")
-        ptr = self.ptrs[sc]
-        wait = self.lib["script_waits"][sc]
-        w(0x10D502, struct.pack(">H", (wait * 8) & 0xFFFF))
-        w(0x10D504, struct.pack(">I", ptr + 2))
-        w(0x10D500, b"\0\0")
+        # Same start as a real match (tss_perfect.NATURAL_START): a script whose first wait is 0 is written as "the state
+        # before loading", and the game puts out the first group
+        pos, wait8, counter, f512 = P.script_start(self.lib["script_waits"][sc], self.ptrs[sc], speed, even=self.DEMO_EVEN)
+        w(0x10D502, struct.pack(">H", wait8))
+        w(0x10D504, struct.pack(">I", pos))
+        w(0x10D500, struct.pack(">H", counter))
         for a in (0x50D, 0x50E, 0x50F, 0x510, 0x512, 0x240, 0x220):
             w(0x10D000 + a, b"\0")
+        w(0x10D512, bytes([f512]))
         w(0x10D509, bytes([sc]))
         w(0x10D50A, b"\0")
         w(0x10D50C, bytes([d]))
@@ -506,7 +508,7 @@ class PerfectPlayer:
                 if pr < self.LURE_NEXT_MIN_P:
                     break
                 for sp in (speed, speed - 1, speed + 1, speed - 2, speed + 2):
-                    key, entry = self.lookup(sc, d, sp)
+                    key, entry = self.lookup(sc, d, sp, self.next_even(ram, sc, len(sp2) > self.started_n))
                     if entry is not None:
                         gx, gy = entry.get("px", 0xB400), entry.get("py", 0x5800)
                         if self.parse_key(key, self.lib["speed"])[0] in self.SIDE_RULE:
@@ -606,9 +608,10 @@ class PerfectPlayer:
         self.lure_wait, self.lure_wait_plan = None, None
         self.dodging, self.n_dodges, self.safe_until, self.dodge_log = None, 0, -1, None
         self.aim_checked, self.pre_dodge = set(), None
-        # formation 12: split by missed bubbles (tss_bubble12.Bubble12)
+        # formation 12: split by missed bubbles (tss_bubble12.Bubble12). Not used for same-HP formations, which have no bubbles
         self.bubble12 = None
-        if self.BUBBLE12 and self.parse_key(key, self.lib["speed"])[0] == 12 and entry.get("bubble_pops"):
+        self.cur_even = self.EVEN_PLANS and bool(ram[S2 + 0x512])
+        if self.BUBBLE12 and not self.cur_even and self.parse_key(key, self.lib["speed"])[0] == 12 and entry.get("bubble_pops"):
             from tss_bubble12 import Bubble12
             # earlier plans (same key, usable by this character) to switch to when a bubble remains with a plan that does not move to the edge (edge_safe)
             fb = next((e for e in self.lib["plans"].get(key, []) if not e.get("edge_safe") and not e.get("star_at")
@@ -921,13 +924,16 @@ class PerfectPlayer:
         # Normal: detect formation starts. When the game chooses the next formation it sets state 2 ($02AE98), and on the next frame loads the script and
         # sets state 0 ($02AF42). Scripts with initial wait 0 (70% of all) also spawn the first group within the loading frame, so
         # the state where the script position is "start + 2" is never seen. So "the frame state 2 ended" is the start, and
-        #   first group not yet out ($x50D = 0): that state is plan frame 0 (same as the state where the demo writes the formation)
-        #   first group already out           : that state is plan frame 1
+        #   script whose first wait is not 0: that state is plan frame 0
+        #   script whose first wait is 0      : that state is plan frame 1 (the state-2 state is plan frame 0)
+        # The demo and simulator writes (tss_perfect.script_start) are made identical to plan frame 0 counted this way.
+        # This used to be decided by whether the first group is out ($x50D), but for the special bubble formations 32-39,
+        # whose first group is empty, $x50D stays 0 in the loaded state, so decide by the script's first wait (2026-12-04)
         started = (in_round and prev_st == 2 and self.prev_st != 2 and sc < len(self.ptrs))
         self.prev_ptr = ptr
         if not started:
             return None
-        first_now = ram[S2 + 0x50D] == 0
+        first_now = self.lib["script_waits"][sc] != 0 if P.NATURAL_START else ram[S2 + 0x50D] == 0
         if self.seq is not None:
             self.started_n = len(self.seq.spawns[1])     # formations chosen so far have already started
         if not self.side_ok(sc, d, s.x):
@@ -935,7 +941,8 @@ class PerfectPlayer:
                      f"(X {s.x:#06x}) — the yellow zako follow the player, so give up the perfect")
             self.prep_last = None
             return None
-        key, entry = self.lookup(sc, d, ram[SPEED])
+        even = self.next_even(ram, sc, True)
+        key, entry = self.lookup(sc, d, ram[SPEED], even)
         if entry is None:
             if key is None:
                 if ram[SPEED] != self.lib["speed"]:
@@ -959,6 +966,8 @@ class PerfectPlayer:
                 self.boss_skips += 1
                 self.prep_last = None
                 return None
+        if even:
+            self.log(f"[perfect] formation {key}: same-HP formation ($x512 = 1): plans checked as one (chars_even)")
         gx, gy = entry.get("px", 0xB400), entry.get("py", 0x5800)
         dist = max(abs(s.x - gx), abs(s.y - gy)) // DOT
         self.prep_stats.append(dist)
@@ -984,30 +993,41 @@ class PerfectPlayer:
         slowed = bool(ram[0x5978]) if ram is not None else False
         return SPD.move_speed(self.agent_char, slowed, self.BASE_CHAR_SPEED)
 
-    # characters checked per character with tss_char_check.py (perfect/char_bases holds simulator starting states)
-    CHECKED_CHARS = {1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12}
+    # characters checked per character with tss_char_check.py (perfect/char_bases holds simulator starting states).
+    # Character 3 uses the result checked from the starting state the plans were made with (perfect/base_state; "3" in "chars").
+    # 3 was added on 2026-12-04: with the same formation start as a real match (tss_perfect.NATURAL_START), the first plan fails
+    # for some keys of character 3 too (15 keys; the successful plans were moved to the front). Continuing a failing plan can
+    # get the player hit by the remaining zako (MAME demo with same-HP formations: 13/1@15 and 13/1@17 hit at the same time
+    # every time, 12/1@11 in 4 of 8 tries)
+    CHECKED_CHARS = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}
     CHAR_MIN_OK = 2             # use only plans that succeeded at least this many of the 3 starts
+
+    # same-HP formations ($x512 = 1: the first 8 formations of a round when some conditions hold at its start. No bubble zako
+    # come out and all the zako of a group get the same HP. P ROM $02ACC6, $02AE9E, docs/zako_and_blasts.md) pick plans by the
+    # result checked as such a formation ("chars_even"). False: use the same plans as a normal formation ("chars")
+    EVEN_PLANS = True
+    DEMO_EVEN = False          # demo: put formations out as same-HP formations (tss_p2_agent.py --perfect-even)
 
     # characters with the same performance: character 0 uses plans checked with character 10
     #   (same speed table. In the simulator, running 40 keys with only the character number set to 0 was identical every frame)
     CHAR_ALIAS = {0: 10}
 
-    def char_ok(self, entry):
+    def char_ok(self, entry, even=False):
         """Whether a plan is usable by 2P's character.
         Checked characters (CHECKED_CHARS): only plans checked and successful from that character's starting state ("chars").
-        Character 3 (the character plans were made with) and characters not yet checked (0, 5, 9): not used if the player is slower than
-        the character the plan was made with (char_speed)"""
+        Characters not checked (none now; character 0 uses the results of 10): not used if the player is slower than the character
+        the plan was made with (char_speed)"""
         c = self.CHAR_ALIAS.get(self.agent_char, self.agent_char)
         if entry.get("for_chars") and c not in entry["for_chars"]:
             return False                      # a plan added for other characters
         if c in self.CHECKED_CHARS:
-            n = entry.get("chars", {}).get(str(c))
+            n = entry.get("chars_even" if even else "chars", {}).get(str(c))
             return n is not None and n >= self.CHAR_MIN_OK
         need = entry.get("char_speed", self.BASE_CHAR_SPEED)
         have = self.CHAR_SPEED.get(c)
         return have is None or have >= need
 
-    def lookup(self, sc, d, speed):
+    def lookup(self, sc, d, speed, even=False):
         """(key, plan usable in actual matches) from script, direction and speed. (None, None) if there is no plan,
         (key, None) if there are plans but none usable. Special bubble formations 36-39 use the same scripts as 32-35, so their plans are used too"""
         for sc_ in ([sc, sc - 4] if 36 <= sc <= 39 else [sc]):
@@ -1017,9 +1037,17 @@ class PerfectPlayer:
                 key = f"{sc_}/{d}"
                 plans = self.lib["plans"].get(key)
             if plans:
-                entry = next((e for e in plans if not e.get("star_at") and not e.get("hurt_at") and self.char_ok(e)), None)
+                entry = next((e for e in plans if not e.get("star_at") and not e.get("hurt_at") and self.char_ok(e, even)), None)
                 return key, entry
         return None, None
+
+    def next_even(self, ram, sc, selected):
+        """whether the next formation is a same-HP formation. selected: the game has already picked it ($x512 is its value).
+        Otherwise it is set if the remaining count $x511 is not 0 (P ROM $02AE9E). The special bubble formations 32-39 do not go
+        through the code that sets it ($02AE4C -> $02AE5A)"""
+        if not self.EVEN_PLANS or ram is None or sc >= 32:
+            return False
+        return bool(ram[S2 + 0x512]) if selected else ram[S2 + 0x511] > 0
 
     @staticmethod
     def next_speed(ram):
@@ -1089,7 +1117,7 @@ class PerfectPlayer:
                 break
             # the expected speed may change at the moment of choosing. If there is no plan for that speed, use the waiting position of a plan at a nearby speed
             for sp in (speed, speed - 1, speed + 1, speed - 2, speed + 2, speed - 3, speed + 3):
-                key, entry = self.lookup(sc, pred["dir"], sp)
+                key, entry = self.lookup(sc, pred["dir"], sp, self.next_even(ram, sc, len(sp2) > self.started_n))
                 if entry is not None:
                     best = (key, entry, pr)
                     break
@@ -2185,13 +2213,15 @@ class Practice1P:
             w(0x100000 + P1F + i * 0x100 + 0x28, b"\0")
         for g in range(4):
             w(0x10CD00 + g * 0x20, b"\0")
-        ptr = self.ptrs[sc]
-        wait = self.lib["script_waits"][sc]
-        w(0x10C502, struct.pack(">H", (wait * 8) & 0xFFFF))
-        w(0x10C504, struct.pack(">I", ptr + 2))
-        w(0x10C500, b"\0\0")
+        # Same start as a real match (tss_perfect.NATURAL_START): a script whose first wait is 0 is written as "the state
+        # before loading", and the game puts out the first group
+        pos, wait8, counter, f512 = P.script_start(self.lib["script_waits"][sc], self.ptrs[sc], speed)
+        w(0x10C502, struct.pack(">H", wait8))
+        w(0x10C504, struct.pack(">I", pos))
+        w(0x10C500, struct.pack(">H", counter))
         for a in (0x50D, 0x50E, 0x50F, 0x510, 0x512, 0x240, 0x220):
             w(0x10C000 + a, b"\0")
+        w(0x10C512, bytes([f512]))
         w(0x10C509, bytes([sc]))
         w(0x10C50A, b"\0")
         w(0x10C50C, bytes([d]))

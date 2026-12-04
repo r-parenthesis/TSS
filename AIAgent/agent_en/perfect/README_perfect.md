@@ -1372,3 +1372,164 @@ the reaper during the following uncontrollable period (bombs do not work then); 
 - In this record about 30% of the in-game states were in the middle of the logic, and lookahead got stuck on about 6% of them.
 - Replaying this record, the agent keeps choosing down-left at frame 37144 as well. Running the agent in the simulator from there
   (1P idle), it was not hit for 100 frames.
+
+## Starting formations the same way as a real match (`tss_perfect.NATURAL_START`, 2026-12-04)
+
+In the 2026-12-04 test play (record 20261204_213313), the agent (character 3) failed formation 5/0 both times
+(3 of 8 by explosion). The plan succeeds in the demo. The demo and a real match started formations differently in two ways.
+
+### Difference 1: the groups after the first come out one frame later
+
+- The demo and the simulator put out a formation by writing it into RAM (`Env.start_script`, `PerfectPlayer._inject`).
+- In a real match the game sets the script state `$10D50A` to 2 when it picks the next formation, and loads the script on
+  the next frame (`$02AF42`). It runs up to the first group within the load frame, so the script counter `$10D500` runs one
+  step (the speed value) behind the written start. The first group moves the same, but **the groups after it come out one
+  frame later**.
+- In 8 match records, 49 2P formations that started with an empty field were run from the state just before and compared
+  (states with the same game logic count `$10BB0A`, up to 40 counts later). The script counter matched the record in 47 cases
+  with a start loaded by the game itself, and in none with the written start. Of the 2 that did not match, one start had
+  9 slowdowns in those 40 counts; the cause of the other (script 13) has not been checked.
+
+### Difference 2: the first 8 formations of a round can be "same-HP formations" (`$10D512`)
+
+- `$10D512` is a flag set only for the first 8 formations when some conditions hold at the start of a round (remaining count
+  `$10D511`; P ROM `$02ACC6`, `$02AE9E`). While it is set, no bubble zako come out and all the zako of a group get the same HP
+  (`docs/zako_and_blasts.md`).
+- It was set in 166 (15%) of 1077 formations in the match records. **The 5/0 that failed in the test play was such a formation
+  (the first formation of the round).**
+- The library plans are for normal formations (`$10D512` = 0). For the checks and the choice in same-HP formations see "Plans for same-HP formations" below.
+
+### What was changed
+
+- `tss_perfect.script_start`: the written state is made identical to that state of a real match.
+  - Scripts whose first wait is 0: the same as the state before loading (script position at the first group, counter =
+    -speed). The game puts out the first group on the next frame. The same for the special bubble formations 32-39, whose
+    first group is empty (the game also puts out an object in slot 30 in the load frame).
+  - Scripts whose first wait is not 0: the same as the loaded state (the same as the old write).
+  - In both cases `$10D512` = 0 (a normal formation).
+  - In the simulator, for all 240 combinations of script (0-39) x both directions x speeds 9, 14, 20, the 2P objects and
+    formation values matched a start loaded by the game itself for 300 frames.
+- Used both by the simulator's `Env.start_script` (all tools that make or check plans, paths, shot targets and dodge
+  tables) and by the MAME demo write (`PerfectPlayer._inject`, `Practice1P._inject`). `NATURAL_START = False` gives the old write.
+- In a normal match, the plan frame is now decided by the script's first wait (0: the loaded state is plan frame 1;
+  otherwise plan frame 0). It used to be decided by whether the first group is out (`$10D50D`), which was one frame off for
+  scripts 32-39, whose first group is empty.
+- Remaining difference: for scripts whose first wait is 0, the simulator and the demo use the plan's input for frame 0->1,
+  but the agent in a real match notices the formation in the plan-frame-1 state, so that frame keeps the waiting input.
+  Checking all plans of character 3 both ways, 38 of 3682 plans gave a different result. Character 3's "chars" is the
+  number of successes in both (the smaller).
+
+### Result of re-checking the library
+
+All keys and all plans (3682, excluding star-coin and hit plans) were re-checked with the new start, from the starting
+states of 12 characters (the waiting position and +-4 dots horizontally; success = perfect without a hit in at least 2 of 3).
+The list is in `agent_jp/perfect/natural_start_check.md` (Japanese).
+
+- "chars" was set again for every usable plan. Character 3's result is also stored as "3" (from `perfect/base_state`).
+- **Character 3 was added to `CHECKED_CHARS`.** Plans added from human records of character 1 and others are also used if
+  they succeed for character 3 (they used to be excluded by the player speed `char_speed`).
+- In 147 keys, the plans that succeed for character 3 were moved to the front (the order within each group is unchanged),
+  because the dodge table (`tss_dodge.py`) is made for the first usable plan of a key.
+- For the 19 keys where no plan succeeded for some character (0/1@11, 3/0@12, 4/1@16, 5/0, 8/0@11, 8/x@13, 19/x@8,
+  20/x@18, 22/x@13, 22/x@16, 24/x@8, 26/0@20, 32/1), a copy of a plan of the same key delayed by 1-3 frames was added
+  (`source: "shift"`, `shift`). The groups after the first come out one frame later, so delaying makes them match.
+  In 22/1@16 the added plan succeeds for character 3, so it was put first.
+- Shot targets (`shot_targets`), paths (`tss_plan_paths.json`) and dodge tables (`tss_dodge_profiles.json`) were rebuilt
+  with the new start. No key in the dodge tables has a plan that fails by itself.
+
+Keys (of 938) where the plan the agent picks succeeds with the same start as a real match:
+
+| Character | Old picking, old library | This version |
+|---|---|---|
+| 3 | 921 | 938 |
+| 1 | 920 | 938 |
+| 2 | 927 | 938 |
+| 4 | 926 | 938 |
+| 5 | 917 | 938 |
+| 6 | 926 | 938 |
+| 7 | 923 | 938 |
+| 8 | 925 | 938 |
+| 9 | 923 | 938 |
+| 10 (also 0) | 922 | 938 |
+| 11 | 918 | 938 |
+| 12 | 921 | 938 |
+
+(Character 3's "old" count includes the frame 0->1 with the waiting input. No key had no plan, before or now.)
+
+### MAME demo (new write)
+
+20 keys were tried with the plan the agent picks in a real match (7-11 tries per key, 158 tries in all). **All were perfect**
+(tries in which the round ended are not counted).
+
+| Character | Keys |
+|---|---|
+| 3 | 22/1@16 (added plan), 12/0, 12/1@11, 13/1@15, 13/1@17, 21/0, 21/1@15, 29/0@12, 15/0, 5/0@8 |
+| 11 | 20/0@18, 5/0, 8/0@11, 24/1@8 (added plan) |
+| 9 | 8/0@13, 4/1@16 (added plan), 19/0@8, 22/0@16 |
+
+### Plans for same-HP formations (`$10D512` = 1) (2026-12-04)
+
+**Agent behavior** (`PerfectPlayer.EVEN_PLANS`)
+- When a formation starts with `$10D512` = 1, the agent picks a usable plan by each plan's `"chars_even"` (the result
+  checked as a same-HP formation, same form as `"chars"`). If there is none, it gives up the perfect. The log shows
+  `same-HP formation ($x512 = 1)`.
+- Moving ahead to the waiting position of the next formation picks the same way. Whether the next formation is a same-HP
+  formation is decided by `$10D512` if the game has already selected it, otherwise by the remaining count `$10D511` being
+  non-zero (never set for the bubble special formations 32–39).
+- The check for missed bubbles in formation 12 (`tss_bubble12`) is not used, since there are no bubbles.
+- With `EVEN_PLANS = False`, the normal-formation plans are used as before.
+- Demo: `tss_p2_agent.py --perfect-demo --perfect-even` puts out formations as same-HP formations
+  (`tss_perfect.script_start(..., even=True)`, `Env.start_script(..., even=True)`).
+
+**How it was checked**: all plans were checked as same-HP formations from the start states of the 12 characters (otherwise as
+above). The shot check at run time (`_filter_fire`) is included as in the agent. Since it skips shots at a zako whose HP is
+already lower or whose bubble is gone, success grows a lot (character 3: 2313 plans without the check → 2941 with it, of 3701).
+
+**Added plans**: for the (key, character) pairs with no successful plan (625 pairs), time-shifted plans of the same key,
+plans of near speeds and mirrored plans of the other direction were tried, and 86 plans were added to 77 keys
+(`source: "even"`, `even_from`; appended at the end of the key, so the choice in normal formations does not change).
+The shot targets (`shot_targets`) of the original plan are used, with times adjusted. A search in the simulator
+(14 waiting positions) found no plan for the remaining keys.
+
+Keys (of 938) where the plan the agent picks succeeds in a same-HP formation (simulator):
+
+| Character | Before (normal plans) | This version | No plan (gives up the perfect) |
+|---|---|---|---|
+| 3 | 835 | 932 | 6 |
+| 1 | 833 | 928 | 10 |
+| 2 | 828 | 924 | 14 |
+| 4 | 828 | 924 | 14 |
+| 5 | 835 | 923 | 15 |
+| 6 | 844 | 927 | 11 |
+| 7 | 833 | 931 | 7 |
+| 8 | 823 | 922 | 16 |
+| 9 | 827 | 927 | 11 |
+| 10 (and 0) | 846 | 927 | 11 |
+| 11 | 820 | 916 | 22 |
+| 12 | 831 | 922 | 16 |
+
+- The keys with no plan are formation 12 (speeds 8, 10 and 16 for all characters, other speeds for some characters) and
+  some of formation 21 (21/1 and others for characters 4, 5, 6, 9, 10 and 11).
+- In a same-HP formation 12 there are no bubbles and all zako of a group have HP 1. In the human records, same-HP
+  formation 12 was perfected 0 of 6 times (formation 21: 2 times, at speeds 18 and 20).
+
+**MAME demo** (`--perfect-even`, the plan the agent picks)
+
+| Character | Key: perfects / counted |
+|---|---|
+| 3 | 5/0 (the formation that failed in the test play) 7/7, 12/0 6/6, 12/1@11 6/7, 21/0 7/7, 21/1@15 7/7, 20/0@16 11/11, 22/0@13 11/11, 18/0@18 10/10, 13/1@15 10/10, 15/0 9/9, 29/0@12 14/14, 5/0@8 13/13, 6/0 13/13. 12/0@8 has no plan (not put out) |
+| 11 | 1/0@8 10/10, 13/1@12 9/9, 16/0 10/10, 8/1@20 10/10, **7/0 0/11** |
+
+- 7/0 (a plan added for character 11) shoots at frames 5–21 and blasts at frames 39–45, so it is sensitive to the timing
+  at the start. Run with the 2P character 3, it was perfect 9 of 14 times; in the failures the HP of the 4th zako at
+  frame 17 was 1 lower than in the simulator.
+- The demo's character 11 only rewrites the 2P character number (`$10D007`), so it may differ from a real character 11
+  (the other keys and the normal-formation demos of character 11 succeed).
+- In one run of 12/1@11 no blast happened without being hit (cause not checked).
+
+### When adding new plans
+
+- Plans made with `tss_perfect.py`, `tss_plan_tool.py` and others are made with the new start (a normal formation).
+- New plans have no `"chars_even"`, so they are not used in same-HP formations.
+- Character 3 also does not use a plan without "3" in "chars". `tss_char_check.py run --chars 3` checks from
+  `perfect/char_bases/base_c3.tssrec` (this time "3" was taken from `perfect/base_state.tssrec`).
