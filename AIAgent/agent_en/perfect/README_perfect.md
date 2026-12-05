@@ -1663,7 +1663,8 @@ Number of (key, K) with no usable plan in an orb formation (of the 3328 cases wh
 | After also adding the second human record | 24 | 29 | 29 | 28 | 32 | 30 | 32 | 27 | 28 | 29 | 37 | 37 |
 | Rechecked with the 1P side cleared, plus records 155922–174551 | 14 | 18 | 17 | 14 | 17 | 12 | 19 | 14 | 17 | 17 | 53 | 24 |
 | Plus the character 11 human records 192627 and 193647 | 14 | 17 | 16 | 12 | 14 | 11 | 17 | 13 | 14 | 14 | 37 | 17 |
-| Plus the character 11 human records 195446-201519 (this version) | 13 | 16 | 16 | 11 | 12 | 10 | 17 | 13 | 12 | 12 | 24 | 15 |
+| Plus the character 11 human records 195446-201519 | 13 | 16 | 16 | 11 | 12 | 10 | 17 | 13 | 12 | 12 | 24 | 15 |
+| Plus the character 3 human records 211911 and 212937 (this version) | 11 | 14 | 15 | 9 | 10 | 8 | 16 | 11 | 11 | 10 | 24 | 15 |
 
 61 cases remain (31 with K = 0, 16 with K = 3, 9 with K = 1, 5 with K = 2; formation 29: 19, 21: 8, 4: 6, 5: 5, ...); they are listed at
 the end of `orb_fail_list.md` (Japanese only). Character 11 went up because many of its plans succeeded only thanks to the blast of the
@@ -1687,3 +1688,9 @@ Star coins were also checked in the earlier character 11 records (191847-193647)
 gone (no effect on the plans). 37 plans were checked for all characters and 13 were added: 13 cases filled for character 11, and 21/1@20
 HOSHI 1 filled for 9 characters. 32 cases remain (21 with K = 0, 7 with K = 3, 3 with K = 1, 1 with K = 2); 1224 plans for 1032 cases.
 Character 11's remaining 24 cases are formation 29 HOSHI 1 (17), 30/1@10 (4), and HOSHI 4 of 16/1, 18/1@8 and 31/0@14.
+
+**Character 3 human records (2026-12-05, `20261205_211911`, `20261205_212937`; 1P side, NOFEVER, mostly formation 29 HOSHI 1)**: 125
+formations on the 1P side with 4 perfects (one each of 29/0@16, @18, @19 and @20 HOSHI 1; no perfects of incomplete formations and no
+star coin pickups). Replayed from character 3's start state with the 1P side cleared, @20 and @18 became plans (@19 and @16 failed both
+the replay and the search). 29/0@20 HOSHI 1 is filled for 10 characters (1, 3-10) and 29/0@18 HOSHI 1 for 8 (1-6, 8, 10); both fail
+for characters 11 and 12. 32 cases still remain (each still lacks a plan for some character); 1226 plans for 1034 cases.
