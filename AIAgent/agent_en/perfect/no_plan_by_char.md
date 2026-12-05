@@ -12,6 +12,7 @@ The remaining keys of characters 5 and 9 were filled with plans made from record
 | 11-29 | 0 | - | 1 | 4 | 9 | - | 5 | 3 | 3 | - | 9 | 35 | 13 |
 | 12-01 | 0 | 0 | 0 | 0 | 0 | 8 | 0 | 0 | 0 | 15 | 0 | 0 | 0 |
 | 12-05 (rechecked with the 1P side cleared) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 0 |
+| 12-05 (after adding the character 11 human record) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 
 ## Character 3 (0 keys)
 
@@ -57,9 +58,9 @@ none
 
 none
 
-## Character 11 (3 keys)
+## Character 11 (0 keys)
 
-24/1@8, 28/1@8, 29/1@16 (with the 1P side cleared in the start state, no plan reaches 2 of 3)
+none (the remaining 24/1@8, 28/1@8 and 29/1@16 were filled with plans made from a record of a human playing character 11, 20261205_191847 (1P side); each is 3/3 for all 12 characters)
 
 ## Character 12 (0 keys)
 

@@ -1630,7 +1630,27 @@ formation. Formations 32–39 have no marks.
   attack's blast failed in MAME (this is why 16/0@8 HOSHI 4 ended 10/11). With the 1P field cleared, all candidates (about 6000), the
   normal plans with an orb and the normal plans (no orb) were checked again, and `orb_plans`, `orb_fail` and `chars` were rebuilt.
   For normal plans (no orb) almost only characters 11 and 12 were affected; of the 23 keys that lost their plan, 20 were filled with
-  another plan of the same key or a plan of a nearby speed (24/1@8, 28/1@8 and 29/1@16 remain for character 11; `no_plan_by_char.md`).
+  another plan of the same key or a plan of a nearby speed (24/1@8, 28/1@8 and 29/1@16 remained for character 11; filled in the next item).
+- **Character 11 human record (2026-12-05, `20261205_191847`, 1P side)**: perfects of 24/1@8 (4), 28/1@8 (2) and 29/1@16 (4) (no incomplete
+  formations) were traced from character 11's start state with the 1P side cleared: 10 plans. For each key, one plan that is 3/3 for all 12
+  characters was appended to the end of the normal plans (the plans other characters choose do not change). With an orb, character 11
+  fails only 24/1@8 HOSHI 1, so another plan from the record (3/3 with HOSHI 1) was added as an orb plan for character 11, and
+  29/1@16 HOSHI 1 (every character fails) was put in `orb_fail`.
+- **12/0@8 for character 12**: the plan that filled it in the recheck (2/3 for character 12) was a plan for character 10 (`for_chars: [10]`),
+  so the agent did not use it for character 12 (the fill did not look at `for_chars`). 12 was added to `for_chars`. This is the only such
+  mismatch in the whole library.
+- **Check for a bug that happens only with character 11 (2026-12-05)**: character 11 has more (key, K) with no plan in orb formations (54) than
+  the other characters (12-24), so this was investigated. No bug was found; the cause is character 11's performance.
+  - Simulator fidelity: stepping one frame from each frame's RAM and registers of the human record (1P = character 11) and comparing with
+    the next recorded frame, 130 of 4105 frames (3.2%) differ. A comparison record (1P = character 2) gives 517 of 17263 (3.0%), and the
+    differing places (object `+$33`, `+$14`-`+$17` and so on; timing of the RAM capture) are the same.
+  - Start state: only `char_bases/base_c11.tssrec` had the 2P ship's `+$B5` (charge level went up) = 1 and `+$D0` = 2, but setting them to 0
+    gave the same result for all 54 failing cases (the charge code clears `+$B5` every frame; `+$D0` is used only by the CPU logic).
+  - The per-character tables (ship and shot speeds) match the ROM. No character 11 results are missing from the evaluations.
+  - In 80 cases where character 11 fails and character 3 succeeds, replacing character 11's values in the simulator's ROM tables with
+    character 3's raised the successes from 0 to 32 (shot speed only), 20 (ship speed only) and 48 (both). Character 11 has the fastest
+    shot (`$400`; character 3 `$2C0`) and a fast ship (`$160`; character 3 `$0D0`), so the hit timing of plans made with character 3 shifts.
+    Filling these needs plans made with character 11 (for example from human records).
 - MAME practice menu (character 3): 0/0 (HOSHI 3, a plan from the human record) and 4/1@14 (HOSHI 3, a plan made from speed 15) both
   got a perfect. 16/0@8 (HOSHI 4, plan with the added shot): character 3 2/2, character 0 1/1 (4/4 in the NOFEVER 1 / 0 check).
 
@@ -1646,3 +1666,5 @@ Number of (key, K) with no usable plan in an orb formation (of the 3328 cases wh
 61 cases remain (31 with K = 0, 16 with K = 3, 9 with K = 1, 5 with K = 2; formation 29: 19, 21: 8, 4: 6, 5: 5, ...); they are listed at
 the end of `orb_fail_list.md` (Japanese only). Character 11 went up because many of its plans succeeded only thanks to the blast of the
 start state's attack (the added cases are mostly character 11 alone). 1190 plans for 1016 cases.
+After adding the character 11 human record: character 11 is 54 (one more, because 29/1@16 HOSHI 1 is now counted), the others are
+unchanged; 1191 plans for 1017 cases.
