@@ -79,6 +79,16 @@ class Env:
         """n フレーム進めた (ram, regs)。p2_input(t) は t = 1..n の 2P の入力"""
         p1 = p1_input or (lambda t: 0)
         self.sim.predict_run(ram, regs, n, p2_input=p2_input or (lambda t: 0), p1_input=p1)
+        if QUIET_P1:
+            # 2P のフィールドに送られた攻撃（kind 10〜12）を消す。始めの状態（char_bases）によっては、1P の台本・1P の状態から
+            # 攻撃が送られ、編隊のザコへのショットを受け止めて手順の成否を変えていた（キャラクター 6・11・12。2026-12-06）。
+            # 攻撃は出てから 27 回（ゲームの処理の回数）止まって待つので、n（ふつう 15 以下）フレームごとに消せば手順に触れない。
+            # （FastSim は入力の関数の中からの書き込みを受け付けないので、ここで消す）
+            ram = self.sim.u.mem_read(0x100000, 0x10000)
+            for i in range(30):
+                o = P2F + i * 0x100
+                if ram[o + 0x28] and ram[o + 0x7B] in ATTACK_KINDS:
+                    self.sim.u.mem_write(0x100000 + o + 0x28, b"\0")
         return bytes(self.sim.u.mem_read(0x100000, 0x10000)), regs_of(self.sim.u)
 
     def start_script(self, ram: bytes, script: int, direction: int, px: Optional[int] = None,
@@ -115,6 +125,10 @@ class Env:
             r[0x5902:0x5904] = struct.pack(">H", px)
         if py is not None:
             r[0x5900:0x5902] = struct.pack(">H", py)
+        # QUIET_P1: 1P のフィールドを空にする（1P の物体が 2P に影響しないように）。送られた攻撃は step で消す
+        if QUIET_P1:
+            for i in range(30):
+                r[i * 0x100 + 0x28] = 0
         return bytes(r)
 
     @staticmethod
@@ -554,6 +568,8 @@ def y_bits(py, gy, tol=0x200):
     return 1 if gy > py + tol else (2 if gy < py - tol else 0)
 
 
+QUIET_P1 = True   # Env.start_script で 1P のフィールドを空にし、Env.step で 2P に送られた攻撃を消す（False: 以前の動き）
+ATTACK_KINDS = (10, 11, 12)   # 送られた攻撃の物体の種類
 PLAN_APPROACH = None   # PlanController の approach の既定値（None: 次の行動の位置へすぐ向かう。今までの手順はこれで作った）
 AVOID = False     # True: HoldMover・PlanController（avoid を指定しないとき）が、編隊ザコを避けながら動く
 
@@ -800,8 +816,10 @@ class PlanController:
     LOOK = 8              # 何フレーム先まで見るか
     FIELD = (0x9800, 0xD000, 0x5000, 0x9D00)
 
-    def __init__(self, sim, actions, hold=None, star_at=None, frame0=0, tol=0x100, avoid=None, approach=None):
+    def __init__(self, sim, actions, hold=None, star_at=None, frame0=0, tol=0x100, avoid=None, approach=None, ytol=None):
         self.sim, self.actions, self.hold, self.star_at, self.tol = sim, sorted(actions, key=lambda a: a[0]), hold, star_at, tol
+        # ytol: 上下の止まり幅（自機の Y と目標の差がこれ以内なら上下に動かない。None: y_bits の既定 $200 = 2 ドット）
+        self.ytol = 0x200 if ytol is None else ytol
         self.frame = frame0
         # approach: 次に撃つまで approach フレームより先なら、撃つ位置へ向かわず待つ位置（hold）にいる（None: すぐ向かう）
         self.approach = PLAN_APPROACH if approach is None else approach
@@ -827,7 +845,7 @@ class PlanController:
         want = 0
         if gx is not None:
             want |= 8 if gx > px + self.tol // 2 else (4 if gx < px - self.tol // 2 else 0)
-        want |= y_bits(py, gy)
+        want |= y_bits(py, gy, self.ytol)
         if not self.avoid:
             return want
         zs = self._zako_motion(t)

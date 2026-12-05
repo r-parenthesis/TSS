@@ -286,7 +286,7 @@ def make_controller(entry, sim, demo=False, robust=False):
     if typ == "act":
         cls = RobustPlanController if robust else P.PlanController
         return cls(sim, [tuple(a) for a in entry["actions"]], _hold(entry["hold"]), star_at,
-                   avoid=entry.get("avoid", False), approach=entry.get("approach"))
+                   avoid=entry.get("avoid", False), approach=entry.get("approach"), ytol=entry.get("ytol"))
     if typ == "timed":
         return P.TimedController(sim, entry["shots"], [tuple(w) for w in entry.get("steer", [])], _hold(entry["hold"]),
                                  star_at, avoid=entry.get("avoid", True))
@@ -376,6 +376,7 @@ class PerfectPlayer:
     ZAKO_MODE = 0xBA40         # 0 AUTO (normal) / 1 ZAKO (ZAKO TEST MODE; zako groups only, formation processing stops) / 2 BLOK
     BK_SCRIPT, BK_SPEED, BK_LR, BK_ORB = 0xBA16, 0xBA17, 0xBA18, 0xBA19
     BK_HPSAME = 0xBA1D         # HP-SAME of the modified trainer ROM (1: put out as a same-HP formation; unused in the original ROM)
+    BK_NOFEVER = 0xBA1E        # NOFEVER of the modified trainer ROM (1: fever ends at once after an orb is destroyed; only logged)
 
     def __init__(self, lib, demo=False, any_speed=False, keys=None, log=print, menu=False):
         self.lib, self.demo, self.any_speed, self.log = lib, demo, any_speed, log
@@ -453,8 +454,15 @@ class PerfectPlayer:
             w(0x103400 + i * 0x100 + 0x28, b"\0")
         for g in range(4):
             w(0x10DD00 + g * 0x20, b"\0")
+        w(0x10D00C, b"\0")                       # number of groups (+1 at P ROM $02B224, −1 in the zako removal $029BD4). The zako are erased directly, so reset it (if it stays, the side never returns to waiting, $x50A = 4)
         for i in range(4):
             w(0x105B00 + i * 0x100 + 0x28, b"\0")
+        # End the 2P chain (Hit count $10D8F1, boss-attack count $10D8F3, blast list $10D940- and its copy $10D900-,
+        # per-object hit marks $10D980-). The practice menu can start the next formation while the previous chain is still going;
+        # if the chain is left after the blasts are removed, new blasts continue it and the plan's result changes (2026-12-05: 29/0@17)
+        w(0x10D8F1, b"\0")
+        w(0x10D8F3, b"\0")
+        w(0x10D900, bytes(0xF4))
         # Same start as a real match (tss_perfect.NATURAL_START): a script whose first wait is 0 is written as "the state
         # before loading", and the game puts out the first group
         pos, wait8, counter, f512 = P.script_start(self.lib["script_waits"][sc], self.ptrs[sc], speed,
@@ -923,11 +931,7 @@ class PerfectPlayer:
             # This state with the writes is plan frame 0 (same as the "first group not out yet" state in a normal match). The input
             # returned here takes effect on frame 1, when the formation appears. Returning 0 drops the frame-1 input and leaves the
             # player one frame behind (2026-12-04)
-            self.pre_ctl = None
-            if self.PLAN_LEAD > 0:
-                self.pre_ctl = make_controller(entry, self.shim, demo=self.demo, robust=True)
-                return plan_bits(self.pre_ctl, 0)[0]
-            return 0
+            return self._pre_start(entry)
 
         # Normal: detect formation starts. When the game chooses the next formation it sets state 2 ($02AE98), and on the next frame loads the script and
         # sets state 0 ($02AF42). Scripts with initial wait 0 (70% of all) also spawn the first group within the loading frame, so
@@ -1343,6 +1347,12 @@ class PerfectPlayer:
         self.prep_last = goal
         return goal
 
+    def latch_menu_c(self, ram):
+        """Called also on frames that are not decided (mid-logic / catching up). True on a practice-menu C frame (the caller then calls step on
+        that frame). C is visible for one frame only, so it must not be missed during slowdown. Deferring it to the next frame lets the game
+        start the formation first, and the re-written formation can then never end ($x50A stays 1)"""
+        return bool(self.menu and ram is not None and ram[self.ZAKO_MODE] == 2 and (ram[0xFD97] | ram[0xFD9D]) & 0x40)
+
     def _menu_step(self, s, ram, in_round):
         """Practice menu (ZAKO = BLOK): when C is pressed, spawn the chosen formation on the 2P side and demonstrate the plan"""
         self.menu_restore = False
@@ -1366,8 +1376,9 @@ class PerfectPlayer:
                 return None
             self._inject(key, entry, even=False, orb=k)
             self.pending_start = (key, entry, s.frame)
-            self.log(f"[perfect] menu: BLOK {sc} SPEED {sp} L-R {d} HOSHI {orb} -> {key} (orb K = {k})")
-            return 0
+            b0 = self._pre_start(entry)
+            self.log(f"[perfect] menu: BLOK {sc} SPEED {sp} L-R {d} HOSHI {orb} NOFEVER {ram[self.BK_NOFEVER]} -> {key} (orb K = {k})")
+            return b0
         plans = self.lib["plans"].get(key)
         if not plans:
             self.log(f"[perfect] menu: no plan for {key} (BLOK {sc} SPEED {sp} L-R {d})")
@@ -1383,8 +1394,30 @@ class PerfectPlayer:
         # the game also puts the same formation on the 2P side (when waiting), but respawn it here to get the same start as when the plan was made
         self._inject(key, entry, even=even)
         self.pending_start = (key, entry, s.frame)
+        b0 = self._pre_start(entry)
         self.log(f"[perfect] menu: BLOK {sc} SPEED {sp} L-R {d} HP-SAME {int(even)} -> {key}")
-        return 0
+        return b0
+
+    def _pre_start(self, entry):
+        """The input to return on the injected state (plan frame 0); it takes effect on the first frame of the formation.
+        Returning 0 drops the frame-1 input (2026-12-05: the practice menu dropped it, so plans such as
+        29/0@17 that are perfect in the simulator failed on MAME)"""
+        self.pre_ctl = None
+        if self.PLAN_LEAD <= 0:
+            return 0
+        self.pre_ctl = make_controller(entry, self.shim, demo=self.demo, robust=True)
+        # Decide the input on the state after the writes (ship position etc.); the received RAM is from before the writes
+        ram0 = self.shim.ram
+        r = bytearray(ram0)
+        for addr, data in self.shim.writes:
+            a = addr - 0x100000
+            if 0 <= a and a + len(data) <= len(r):
+                r[a:a + len(data)] = data
+        self.shim.ram = bytes(r)
+        try:
+            return plan_bits(self.pre_ctl, 0)[0]
+        finally:
+            self.shim.ram = ram0
 
     def _clean(self, ram):
         """Demo: remove reapers and sent attacks from 2P's field (the same formation-only situation as when the plan was made)"""
@@ -2267,6 +2300,7 @@ class Practice1P:
             w(0x100000 + P1F + i * 0x100 + 0x28, b"\0")
         for g in range(4):
             w(0x10CD00 + g * 0x20, b"\0")
+        w(0x10C00C, b"\0")                       # number of groups (+1 at P ROM $02B224, −1 in the zako removal $029BD4). The zako are erased directly, so reset it (if it stays, the side never returns to waiting, $x50A = 4)
         # Same start as a real match (tss_perfect.NATURAL_START): a script whose first wait is 0 is written as "the state
         # before loading", and the game puts out the first group
         pos, wait8, counter, f512 = P.script_start(self.lib["script_waits"][sc], self.ptrs[sc], speed)

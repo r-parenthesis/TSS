@@ -286,7 +286,7 @@ def make_controller(entry, sim, demo=False, robust=False):
     if typ == "act":
         cls = RobustPlanController if robust else P.PlanController
         return cls(sim, [tuple(a) for a in entry["actions"]], _hold(entry["hold"]), star_at,
-                   avoid=entry.get("avoid", False), approach=entry.get("approach"))
+                   avoid=entry.get("avoid", False), approach=entry.get("approach"), ytol=entry.get("ytol"))
     if typ == "timed":
         return P.TimedController(sim, entry["shots"], [tuple(w) for w in entry.get("steer", [])], _hold(entry["hold"]),
                                  star_at, avoid=entry.get("avoid", True))
@@ -376,6 +376,7 @@ class PerfectPlayer:
     ZAKO_MODE = 0xBA40         # 0 AUTO（ふだん）/ 1 ZAKO（ZAKO TEST MODE。ザコの組だけ。編隊の処理は止まる）/ 2 BLOK
     BK_SCRIPT, BK_SPEED, BK_LR, BK_ORB = 0xBA16, 0xBA17, 0xBA18, 0xBA19
     BK_HPSAME = 0xBA1D         # 改造したトレーナー ROM の HP-SAME（1 で体力がそろう編隊として出す。元の ROM では使われない）
+    BK_NOFEVER = 0xBA1E        # 改造したトレーナー ROM の NOFEVER（1 でオーブを倒してもフィーバーがすぐ終わる。ログに出すだけ）
 
     def __init__(self, lib, demo=False, any_speed=False, keys=None, log=print, menu=False):
         self.lib, self.demo, self.any_speed, self.log = lib, demo, any_speed, log
@@ -453,8 +454,15 @@ class PerfectPlayer:
             w(0x103400 + i * 0x100 + 0x28, b"\0")
         for g in range(4):
             w(0x10DD00 + g * 0x20, b"\0")
+        w(0x10D00C, b"\0")                       # 組の数（P ROM $02B224 で +1、ザコを消す処理 $029BD4 で −1）。ザコを直接消すので 0 に戻す（残ると、編隊が終わっても待ち（$x50A = 4）にならない）
         for i in range(4):
             w(0x105B00 + i * 0x100 + 0x28, b"\0")
+        # 2P の連爆を終わらせる（Hit数 $10D8F1、ボスアタックの回数 $10D8F3、爆風のリスト $10D940〜 とその写し $10D900〜、
+        # 物体ごとの当たった印 $10D980〜）。練習メニューでは前の編隊の連爆が続いたまま次の編隊を出すことがあり、
+        # 爆風を消しても連爆が残ると、新しい爆風が前の連爆の続きになって、手順を作ったときと結果が変わる（2026-12-05: 29/0@17）
+        w(0x10D8F1, b"\0")
+        w(0x10D8F3, b"\0")
+        w(0x10D900, bytes(0xF4))
         # 実機と同じ開始（tss_perfect.NATURAL_START）: 最初の待ちが 0 の台本は「読み込む前の局面」として書き込み、
         # 1 組目はゲームに出させる
         pos, wait8, counter, f512 = P.script_start(self.lib["script_waits"][sc], self.ptrs[sc], speed,
@@ -922,11 +930,7 @@ class PerfectPlayer:
             self.pending_start = (key, entry, s.frame)
             # 書き込んだこの局面が手順の 0 フレーム目（通常の対戦の「1 組目がまだ出ていない」局面と同じ）。ここで返す入力は、
             # 編隊が出る 1 フレーム目に効く。0 を返すと 1 フレーム目の入力が抜け、自機が 1 フレーム分遅れる（2026-12-04）
-            self.pre_ctl = None
-            if self.PLAN_LEAD > 0:
-                self.pre_ctl = make_controller(entry, self.shim, demo=self.demo, robust=True)
-                return plan_bits(self.pre_ctl, 0)[0]
-            return 0
+            return self._pre_start(entry)
 
         # 通常: 編隊の始まりを見つける。ゲームは次の編隊を選ぶと状態 2 にし（$02AE98）、次のフレームで台本を読み込んで
         # 状態 0 にする（$02AF42）。最初の待ちが 0 の台本（全体の 7 割）は、読み込んだフレームのうちに 1 組目も出すので、
@@ -1339,6 +1343,12 @@ class PerfectPlayer:
         self.prep_last = goal
         return goal
 
+    def latch_menu_c(self, ram):
+        """考えないフレーム（処理の途中・追いつき）でも呼ぶ。練習メニューの C が押されたフレームなら True（呼んだ側はそのフレームで step を呼ぶ。
+        C は 1 フレームしか見えないので、処理落ちのときに見落とさないように。次のフレームに回すと、ゲームがもう編隊を始めていて、
+        出し直した編隊が終わらなくなる（$x50A が 1 のまま）ことがある）"""
+        return bool(self.menu and ram is not None and ram[self.ZAKO_MODE] == 2 and (ram[0xFD97] | ram[0xFD9D]) & 0x40)
+
     def _menu_step(self, s, ram, in_round):
         """練習メニュー（ZAKO = BLOK）: C が押されたら、選ばれた編隊を 2P 側へ出して手順を実演する"""
         self.menu_restore = False
@@ -1362,8 +1372,9 @@ class PerfectPlayer:
                 return None
             self._inject(key, entry, even=False, orb=k)
             self.pending_start = (key, entry, s.frame)
-            self.log(f"[perfect] menu: BLOK {sc} SPEED {sp} L-R {d} HOSHI {orb} -> {key} (orb K = {k})")
-            return 0
+            b0 = self._pre_start(entry)
+            self.log(f"[perfect] menu: BLOK {sc} SPEED {sp} L-R {d} HOSHI {orb} NOFEVER {ram[self.BK_NOFEVER]} -> {key} (orb K = {k})")
+            return b0
         plans = self.lib["plans"].get(key)
         if not plans:
             self.log(f"[perfect] menu: no plan for {key} (BLOK {sc} SPEED {sp} L-R {d})")
@@ -1379,8 +1390,30 @@ class PerfectPlayer:
         # ゲームも 2P 側に同じ編隊を入れるが（待っているとき）、手順を作ったときと同じ始まりにするため、こちらで出し直す
         self._inject(key, entry, even=even)
         self.pending_start = (key, entry, s.frame)
+        b0 = self._pre_start(entry)
         self.log(f"[perfect] menu: BLOK {sc} SPEED {sp} L-R {d} HP-SAME {int(even)} -> {key}")
-        return 0
+        return b0
+
+    def _pre_start(self, entry):
+        """書き込んだ局面（手順の 0 フレーム目）で返す入力。この入力は編隊が出る 1 フレーム目に効く。
+        0 を返すと 1 フレーム目の入力が抜ける（2026-12-05: 練習メニューでこれが抜けていて、
+        29/0@17 などがシミュレーターではパーフェクトなのに実機で失敗した）"""
+        self.pre_ctl = None
+        if self.PLAN_LEAD <= 0:
+            return 0
+        self.pre_ctl = make_controller(entry, self.shim, demo=self.demo, robust=True)
+        # 書き込んだ後の局面（自機の位置など）で入力を決める。届いた RAM は書き込む前のもので、自機は前の位置にいる
+        ram0 = self.shim.ram
+        r = bytearray(ram0)
+        for addr, data in self.shim.writes:
+            a = addr - 0x100000
+            if 0 <= a and a + len(data) <= len(r):
+                r[a:a + len(data)] = data
+        self.shim.ram = bytes(r)
+        try:
+            return plan_bits(self.pre_ctl, 0)[0]
+        finally:
+            self.shim.ram = ram0
 
     def _clean(self, ram):
         """デモ: 2P のフィールドから死神・送られた攻撃を消す（手順を作ったときと同じ、編隊だけの状況にする）"""
@@ -2263,6 +2296,7 @@ class Practice1P:
             w(0x100000 + P1F + i * 0x100 + 0x28, b"\0")
         for g in range(4):
             w(0x10CD00 + g * 0x20, b"\0")
+        w(0x10C00C, b"\0")                       # 組の数（P ROM $02B224 で +1、ザコを消す処理 $029BD4 で −1）。ザコを直接消すので 0 に戻す（残ると、編隊が終わっても待ち（$x50A = 4）にならない）
         # 実機と同じ開始（tss_perfect.NATURAL_START）: 最初の待ちが 0 の台本は「読み込む前の局面」として書き込み、
         # 1 組目はゲームに出させる
         pos, wait8, counter, f512 = P.script_start(self.lib["script_waits"][sc], self.ptrs[sc], speed)

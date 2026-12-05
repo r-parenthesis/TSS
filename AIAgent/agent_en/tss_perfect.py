@@ -82,6 +82,16 @@ class Env:
         """(ram, regs) after advancing n frames. p2_input(t) is 2P's input for t = 1..n"""
         p1 = p1_input or (lambda t: 0)
         self.sim.predict_run(ram, regs, n, p2_input=p2_input or (lambda t: 0), p1_input=p1)
+        if QUIET_P1:
+            # Remove attacks (kind 10-12) sent to 2P's field. Depending on the start state (char_bases), 1P's script or state sent
+            # attacks, which absorbed shots meant for the formation and changed whether plans succeeded (characters 6, 11, 12;
+            # 2026-12-06). An attack waits for 27 game updates after it appears, so removing it every n (usually 15 or less)
+            # frames keeps it away from the plan. (FastSim ignores writes from inside the input function, so it is done here)
+            ram = self.sim.u.mem_read(0x100000, 0x10000)
+            for i in range(30):
+                o = P2F + i * 0x100
+                if ram[o + 0x28] and ram[o + 0x7B] in ATTACK_KINDS:
+                    self.sim.u.mem_write(0x100000 + o + 0x28, b"\0")
         return bytes(self.sim.u.mem_read(0x100000, 0x10000)), regs_of(self.sim.u)
 
     def start_script(self, ram: bytes, script: int, direction: int, px: Optional[int] = None,
@@ -118,6 +128,10 @@ class Env:
             r[0x5902:0x5904] = struct.pack(">H", px)
         if py is not None:
             r[0x5900:0x5902] = struct.pack(">H", py)
+        # QUIET_P1: empty 1P's field (so that 1P's objects do not affect 2P). Sent attacks are removed in step
+        if QUIET_P1:
+            for i in range(30):
+                r[i * 0x100 + 0x28] = 0
         return bytes(r)
 
     @staticmethod
@@ -557,6 +571,8 @@ def y_bits(py, gy, tol=0x200):
     return 1 if gy > py + tol else (2 if gy < py - tol else 0)
 
 
+QUIET_P1 = True   # Env.start_script empties 1P's field and Env.step removes attacks sent to 2P (False: the old behavior)
+ATTACK_KINDS = (10, 11, 12)   # object kinds of sent attacks
 PLAN_APPROACH = None   # default approach of PlanController (None: go to the next action's position at once. Existing plans were made with this)
 AVOID = False     # True: HoldMover and PlanController (when avoid is not given) move while avoiding formation zako
 
@@ -803,8 +819,10 @@ class PlanController:
     LOOK = 8              # how many frames ahead to look
     FIELD = (0x9800, 0xD000, 0x5000, 0x9D00)
 
-    def __init__(self, sim, actions, hold=None, star_at=None, frame0=0, tol=0x100, avoid=None, approach=None):
+    def __init__(self, sim, actions, hold=None, star_at=None, frame0=0, tol=0x100, avoid=None, approach=None, ytol=None):
         self.sim, self.actions, self.hold, self.star_at, self.tol = sim, sorted(actions, key=lambda a: a[0]), hold, star_at, tol
+        # ytol: vertical dead zone (no up/down input while the player's Y is this close to the goal. None: y_bits's default $200 = 2 dots)
+        self.ytol = 0x200 if ytol is None else ytol
         self.frame = frame0
         # approach: if the next shot is more than approach frames away, stay at the waiting position (hold) instead of going to the firing position (None: go at once)
         self.approach = PLAN_APPROACH if approach is None else approach
@@ -830,7 +848,7 @@ class PlanController:
         want = 0
         if gx is not None:
             want |= 8 if gx > px + self.tol // 2 else (4 if gx < px - self.tol // 2 else 0)
-        want |= y_bits(py, gy)
+        want |= y_bits(py, gy, self.ytol)
         if not self.avoid:
             return want
         zs = self._zako_motion(t)

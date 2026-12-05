@@ -218,6 +218,16 @@ ZAKO item of the practice MOD menu (C+D):
   Changed places: the C handling (P ROM `$02B92E`, `$02B966`), cursor range 0–3 → 0–4 (`$02B81E`, `$02B82C`), left/right handling (from
   `$02B87C` and `$02B8D8` to code placed in the unused display code at `$02BA78`–`$02BB13`), initialization (`$014E6E`, `$015C80`).
   In MAME, 21/0 put out with HP-SAME set to 1 through the menu input had HP 1 for all zako; with 0, HP 1, 3 and 4.
+- Further modified trainer ROM (2026-12-05, only `224-p1.p1` changed): a 6th item **NOFEVER** (`$10BA1E`) was added to the BLOK screen,
+  below HP-SAME, chosen the same way (D + up/down; right sets 1, left sets 0; 0 at start). With 1, destroying an orb sets the fever timer
+  (`$x252`) to 1 (originally 479–1739 F by Hit count; P ROM `$029B1E`). The fever start (the screen-stop effect, after which the orb's remains
+  turn into a blast) still runs as in the original, and the fever ends when the effect ends. The formation speed +3 and bubble zako becoming
+  normal zako (both decided when a formation is put out) no longer carry over to the next formation, so orb formations with bubble zako can be
+  tried one after another. Apart from the attacks sent during fever (to the other side), the 2P formation behaves the same.
+  Changed places: cursor range 0–4 → 0–5 (`$02B81E`, `$02B82C`), left/right and display handling (from `$02B87C`, `$02B8D8`, `$02BAA0` to code
+  placed at `$02BB14`–`$02BB9B`; this uses up that free space), the orb timer (`$029B1E`), initialization (`$014E6E`, `$015C80`).
+  MAME (2P character 3, 16/0@8 HOSHI 4): with NOFEVER 1 the timer peaked at 1 and the fever flag was set only for the 49 frames of the effect;
+  with NOFEVER 0, 1439 and 1738 F as before. All tries perfect (4/4).
 
 With --perfect-menu, when C is pressed on the screen with ZAKO set to BLOK, the agent reads the number, speed and direction, and using the library plan
 "number/direction@speed", respawns that formation on the 2P side (with the same start as when the plan was made, such as player position) and demonstrates it.
@@ -250,6 +260,34 @@ If there is no plan, "no plan"; formations with an orb have no plans and are ski
 - The safety check was changed to "stay at the detonation position" (`tss_human_ref.py safety` and replay; tracing the human's movement as is
   would not reflect the human's evasive movement after a miss).
 - Formations spawned with BLOK in the practice menu (starting from waiting = state 4) can now also be found by scan.
+
+### Why replays failed, and the fixes (2026-12-06)
+
+Of the human records of 2026-12-05 to 06, 30 perfects failed to replay. Comparing the record and the simulator per game update (player,
+shot and zako positions) found three causes. Feeding the human's pad input (`$10FD96`) to 2P as is makes 24 succeed, with the zako
+moving exactly as in the record, so the other 6 come from differences in the simulator's start state.
+
+1. **Vertical dead zone**: the plan controller (`PlanController`) does not move up or down while the player's Y is within 2 dots of the
+   goal (`y_bits`, `$200`; horizontally 0.5 dot). Tracing the human, the player ended up 1-2 dots lower, shots arrived a frame later, and
+   the detonating shot could hit another zako (29/1@16: the human hits the 6th to detonate, the replay hits the 1st and the chain misses).
+   -> `PlanController` takes a vertical dead zone `ytol` (default `$200` as before), passed from the plan's `"ytol"` by `make_controller`.
+   `tss_human_ref.entry_from_ref` now puts a waiting position every frame (was every 4) and `"ytol": 0x80` (0.5 dot).
+2. **Missed re-fires**: scan counted a shot when a shot slot went from empty to in use. Firing again in the same slot on the frame
+   after the previous shot hit and vanished leaves the slot never empty, so the shot was missed (common with rapid fire; in some records
+   more than half the shots). In 29/1@16 two pre-hits on the 9th and 4th zako were missing. -> A shot is also counted when the shot in
+   the same slot moves back down.
+3. **Attacks sent from the start state**: in the start states (`char_bases`) of characters 6, 11 and 12, 1P's script or state sends
+   attacks (kind 10-12) to 2P (character 11 at frame 69, 12 at 175, 6 at 193), which absorbed shots meant for the formation. No attack
+   came in the real records (5 of the 6 failures are character 11's records). -> `tss_perfect.QUIET_P1` (default True): `Env.start_script`
+   empties 1P's field, and every `Env.step` removes attacks sent to 2P (an attack waits for 27 updates after it appears, so it never
+   touches the plan; FastSim ignores writes from inside the input function, so they are removed after the step). Putting 1P's script in
+   the waiting state (`$10C50A` = 4) also stopped 2P's formation for character 6, so it is not used. Real matches (`tss_p2_agent.py`) do
+   not use `start_script` and are unchanged. The last one is 18/0@15 in the record where the character was switched in the trainer ROM
+   menu: at the start the script position was off and a zako had 1 less health (not fixed).
+
+Replaying the 30 again: current method 0, dead zone and every-frame waiting positions 17, plus re-fires 22 (24 by some method).
+After the fixes, of 34 perfects in (key, K) cases without plans in the 45 records of 2026-12-05 to 06 (excluding incomplete formations and
+star coins), 33 replay successfully (1 fails).
 
 ## When 2P control is OFF
 
@@ -1611,15 +1649,195 @@ formation. Formations 32–39 have no marks.
   (4) A second character 3 human record (`rec/20261205_145056.tssrec`; formations 1, 3 and 4 with an orb; 149 orb
   perfects on the 1P side traced, 114 succeeded, 122 plans, 2026-12-05). Candidates were checked for the 12 characters and
   picked by how many of the characters whose normal plan fails they cover: 1288 plans for 1040 cases.
+  (5) Ten more character 3 human records (`rec/20261205_155922`, `161000`, `162514`, `163702`, `165015`, `165534`, `171005`,
+  `172027`, `173530`, `174551`; formations 16, 18, 21, 24, 28 and 29 with an orb) traced: 116 plans (perfects of an incomplete
+  formation, i.e. fewer zako than the most seen for the same script, are not used as models: three 28/1@20 in 172027). (6) For 16/0@8
+  (HOSHI 4), the normal plan plus one shot at the 11th (or 12th) zako (the 11th-zako one is 3/3 for all 12 characters).
+- **Start-state fix (2026-12-05)**: the simulator's start states (`base_state.tssrec`, `char_bases/`) had 2 zako left on the 1P side,
+  and an attack came to the 2P side around 118 F. It does not come in the practice menu, so plans whose chain was completed by that
+  attack's blast failed in MAME (this is why 16/0@8 HOSHI 4 ended 10/11). With the 1P field cleared, all candidates (about 6000), the
+  normal plans with an orb and the normal plans (no orb) were checked again, and `orb_plans`, `orb_fail` and `chars` were rebuilt.
+  For normal plans (no orb) almost only characters 11 and 12 were affected; of the 23 keys that lost their plan, 20 were filled with
+  another plan of the same key or a plan of a nearby speed (24/1@8, 28/1@8 and 29/1@16 remained for character 11; filled in the next item).
+- **Character 11 human record (2026-12-05, `20261205_191847`, 1P side)**: perfects of 24/1@8 (4), 28/1@8 (2) and 29/1@16 (4) (no incomplete
+  formations) were traced from character 11's start state with the 1P side cleared: 10 plans. For each key, one plan that is 3/3 for all 12
+  characters was appended to the end of the normal plans (the plans other characters choose do not change). With an orb, character 11
+  fails only 24/1@8 HOSHI 1, so another plan from the record (3/3 with HOSHI 1) was added as an orb plan for character 11, and
+  29/1@16 HOSHI 1 (every character fails) was put in `orb_fail`.
+- **12/0@8 for character 12**: the plan that filled it in the recheck (2/3 for character 12) was a plan for character 10 (`for_chars: [10]`),
+  so the agent did not use it for character 12 (the fill did not look at `for_chars`). 12 was added to `for_chars`. This is the only such
+  mismatch in the whole library.
+- **Check for a bug that happens only with character 11 (2026-12-05)**: character 11 has more (key, K) with no plan in orb formations (54) than
+  the other characters (12-24), so this was investigated. No bug was found; the cause is character 11's performance.
+  - Simulator fidelity: stepping one frame from each frame's RAM and registers of the human record (1P = character 11) and comparing with
+    the next recorded frame, 130 of 4105 frames (3.2%) differ. A comparison record (1P = character 2) gives 517 of 17263 (3.0%), and the
+    differing places (object `+$33`, `+$14`-`+$17` and so on; timing of the RAM capture) are the same.
+  - Start state: only `char_bases/base_c11.tssrec` had the 2P ship's `+$B5` (charge level went up) = 1 and `+$D0` = 2, but setting them to 0
+    gave the same result for all 54 failing cases (the charge code clears `+$B5` every frame; `+$D0` is used only by the CPU logic).
+  - The per-character tables (ship and shot speeds) match the ROM. No character 11 results are missing from the evaluations.
+  - In 80 cases where character 11 fails and character 3 succeeds, replacing character 11's values in the simulator's ROM tables with
+    character 3's raised the successes from 0 to 32 (shot speed only), 20 (ship speed only) and 48 (both). Character 11 has the fastest
+    shot (`$400`; character 3 `$2C0`) and a fast ship (`$160`; character 3 `$0D0`), so the hit timing of plans made with character 3 shifts.
+    Filling these needs plans made with character 11 (for example from human records).
 - MAME practice menu (character 3): 0/0 (HOSHI 3, a plan from the human record) and 4/1@14 (HOSHI 3, a plan made from speed 15) both
-  got a perfect.
+  got a perfect. 16/0@8 (HOSHI 4, plan with the added shot): character 3 2/2, character 0 1/1 (4/4 in the NOFEVER 1 / 0 check).
 
 Number of (key, K) with no usable plan in an orb formation (of the 3328 cases where an orb appears, simulator):
 
 | Character | 3 | 1 | 2 | 4 | 5 | 6 | 7 | 8 | 9 | 10 (and 0) | 11 | 12 |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| Normal plans only | 582 | 654 | 592 | 612 | 627 | 612 | 679 | 637 | 649 | 619 | 653 | 656 |
+| Normal plans only (values of the recheck with the 1P side cleared) | 582 | 654 | 592 | 617 | 644 | 612 | 679 | 637 | 666 | 633 | 653 | 658 |
 | After adding orb plans | 37 | 47 | 35 | 39 | 40 | 41 | 47 | 37 | 43 | 41 | 57 | 48 |
-| After also adding the second human record (this version) | 24 | 29 | 29 | 28 | 32 | 30 | 32 | 27 | 28 | 29 | 37 | 37 |
+| After also adding the second human record | 24 | 29 | 29 | 28 | 32 | 30 | 32 | 27 | 28 | 29 | 37 | 37 |
+| Rechecked with the 1P side cleared, plus records 155922–174551 | 14 | 18 | 17 | 14 | 17 | 12 | 19 | 14 | 17 | 17 | 53 | 24 |
+| Plus the character 11 human records 192627 and 193647 | 14 | 17 | 16 | 12 | 14 | 11 | 17 | 13 | 14 | 14 | 37 | 17 |
+| Plus the character 11 human records 195446-201519 | 13 | 16 | 16 | 11 | 12 | 10 | 17 | 13 | 12 | 12 | 24 | 15 |
+| Plus the character 3 human records 211911 and 212937 | 11 | 14 | 15 | 9 | 10 | 8 | 16 | 11 | 11 | 10 | 24 | 15 |
+| Plus the human records 214757 and 215819 with character switches | 9 | 14 | 13 | 9 | 10 | 8 | 14 | 10 | 11 | 10 | 23 | 14 |
+| Plus the human records 220349 and 222711 | 9 | 13 | 12 | 9 | 10 | 8 | 12 | 10 | 11 | 10 | 17 | 13 |
+| Plus the formation 29 HOSHI 1 search from other speeds | 7 | 12 | 10 | 7 | 8 | 7 | 11 | 9 | 10 | 9 | 15 | 11 |
+| Plus the human record 235530 | 7 | 10 | 9 | 7 | 7 | 7 | 9 | 9 | 8 | 9 | 13 | 10 |
+| Plus character 2's human record 002755 | 7 | 10 | 8 | 7 | 7 | 7 | 9 | 9 | 8 | 9 | 13 | 10 |
+| Plus character 1's human record 002943 | 7 | 8 | 8 | 6 | 7 | 6 | 8 | 8 | 7 | 8 | 13 | 10 |
+| After fixing replays and the start state, rechecking and replaying again | 5 | 7 | 7 | 5 | 6 | 7 | 5 | 8 | 5 | 7 | 11 | 6 |
+| Plus 29/0 HOSHI 1 plans mirrored to 29/1 | 3 | 4 | 5 | 2 | 3 | 3 | 2 | 2 | 2 | 3 | 4 | 2 |
+| Plus human record 023723 | 3 | 4 | 4 | 2 | 3 | 3 | 2 | 2 | 2 | 3 | 2 | 2 |
+| Plus human record 024438 | 3 | 3 | 2 | 2 | 3 | 2 | 1 | 2 | 1 | 2 | 1 | 1 |
+| Plus time-scaled 024438 plans for 29/1@19 and @20 | 1 | 1 | 1 | 1 | 1 | 1 | 0 | 1 | 0 | 1 | 0 | 0 |
+| Plus characters 3 and 0 human records 030741 and 031809 (this version) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 
-61 cases remain (31 with K = 0, 25 with K = 3; formation 29: 22, 5: 12, 18: 8, 21: 7, ...; none left for formations 1 and 3); they are listed at the end of `orb_fail_list.md`.
+61 cases remain (31 with K = 0, 16 with K = 3, 9 with K = 1, 5 with K = 2; formation 29: 19, 21: 8, 4: 6, 5: 5, ...); they are listed at
+the end of `orb_fail_list.md` (Japanese only). Character 11 went up because many of its plans succeeded only thanks to the blast of the
+start state's attack (the added cases are mostly character 11 alone). 1190 plans for 1016 cases.
+After adding the character 11 human record: character 11 is 54 (one more, because 29/1@16 HOSHI 1 is now counted), the others are
+unchanged; 1191 plans for 1017 cases.
+
+**Character 11 human records (2026-12-05, `20261205_192627` and `20261205_193647`; 1P side, NOFEVER)**: 183 formations, mostly orb
+formations with no plan for character 11, with 66 perfects (1P side; no perfects of incomplete formations). The orb-formation perfects were
+traced from character 11's start state with the 1P side cleared: 52 plans (27 (key, K)). They were checked for all characters, and for each
+(key, K) plans were picked greedily to fill the characters with no usable plan; 20 plans were appended to the end of the orb plans. The
+`chars` of an added plan has only the values of the characters it fills (the plans other characters choose do not change; the results for all
+characters are in `chars_all`). Filled: 17 for character 11, 7 for character 12 (including 12/1 HOSHI 1, 2 and 4), and 1-3 for each other
+character (13/0@8 and 13/1@8 HOSHI 2 had no plan for any character). 43 cases remain (24 with K = 0, 10 with K = 3, 5 with K = 1, 4 with
+K = 2); 1211 plans for 1025 cases. 12/1@17 HOSHI 3 (2 perfects) could not be made into a plan: both tracing and the search failed (filled by the next records).
+
+**Character 11 human records, part 2 (2026-12-05, `20261205_195446`, `20261205_200510`, `20261205_201519`; 1P side, NOFEVER)**: 288
+formations with 57 perfects. A perfect of an incomplete formation (one 21/1) and perfects where a star coin was taken while zako of the
+formation were still there (`$10C510` = 1; all bubbles come off; one each of 18/0@11 HOSHI 4 and 21/0@20 HOSHI 1) were not used as models.
+Star coins were also checked in the earlier character 11 records (191847-193647); all other pickups were after the formation's zako were
+gone (no effect on the plans). 37 plans were checked for all characters and 13 were added: 13 cases filled for character 11, and 21/1@20
+HOSHI 1 filled for 9 characters. 32 cases remain (21 with K = 0, 7 with K = 3, 3 with K = 1, 1 with K = 2); 1224 plans for 1032 cases.
+Character 11's remaining 24 cases are formation 29 HOSHI 1 (17), 30/1@10 (4), and HOSHI 4 of 16/1, 18/1@8 and 31/0@14.
+
+**Character 3 human records (2026-12-05, `20261205_211911`, `20261205_212937`; 1P side, NOFEVER, mostly formation 29 HOSHI 1)**: 125
+formations on the 1P side with 4 perfects (one each of 29/0@16, @18, @19 and @20 HOSHI 1; no perfects of incomplete formations and no
+star coin pickups). Replayed from character 3's start state with the 1P side cleared, @20 and @18 became plans (@19 and @16 failed both
+the replay and the search). 29/0@20 HOSHI 1 is filled for 10 characters (1, 3-10) and 29/0@18 HOSHI 1 for 8 (1-6, 8, 10); both fail
+for characters 11 and 12. 32 cases still remain (each still lacks a plan for some character); 1226 plans for 1034 cases.
+
+**Human records with character switches (2026-12-05, `20261205_214757`, `20261205_215819`; 1P side, NOFEVER; the character was
+changed midway in the trainer ROM menu)**: 126 formations on the 1P side with 22 perfects (no perfects of incomplete formations; the two
+star coins were both taken after the formation's zako were gone). Each formation was replayed from the start state (1P side cleared) of
+the character used at that time (`$10C007`), giving 17 plans (the 5 that failed to replay were not found by the search either). After
+checking all characters, 7 plans were added. Filled: 13/0@8 HOSHI 2 (characters 2, 3, 8), 13/1@8 HOSHI 2 (7), 16/1@8 HOSHI 4 (2),
+16/1 HOSHI 4 (7, 11, 12) and 18/0@15 HOSHI 4 (3); every case the records targeted is now filled. 13/0@7 HOSHI 2 (outside the recheck
+range) also got a usable plan for characters 1-11. 27 cases remain (21 with K = 0, 4 with K = 3, one each with K = 1 and 2); 1233 plans for
+1035 cases.
+
+**Human records (2026-12-05, `20261205_220349`, `20261205_222711`; 1P side, NOFEVER; characters 1, 2, 7, 11, 12)**: 87 formations on
+the 1P side with 37 perfects (no perfects of incomplete formations, no star coin pickups). All aimed at cases without plans; replayed from
+the start state of the character used, they gave 25 plans (the two 18/1@11 perfects of character 1 failed both the replay and the search).
+After checking all characters, 8 plans were added. Filled: 30/1@10 HOSHI 1-4 (character 11), 31/0@14 HOSHI 4 (11), 18/1@8 HOSHI 4
+(7, 11, 12), 18/1@11 HOSHI 4 (1 and 7; 1 is filled by the plan from character 7's record) and 21/1@19 HOSHI 1 (2); every targeted case is
+filled. 19 cases remain, all formation 29 HOSHI 1 (1241 plans for 1040 cases).
+
+**Formation 29 HOSHI 1 searched from plans at other speeds (2026-12-05)**: for each speed without a plan, the orb plans (K = 0) of the same
+formation and direction at other speeds (up to the 8 nearest) were used as guides. Each guide plan was run from character 3's start state to
+get the times of bubble pops, hits and the detonation and the ship positions, which were stretched by the ratio of the speeds. Tried:
+(a) the guide plan's input times stretched as they are, (b) `plan_shots` re-planning the shots with the stretched hits as goals (allowed
+time error ±4 and ±8), and (c) (b) plus one extra hit on one zako 6-90 frames before the detonation (the green third zako right after the
+red, index 2, and also indices 1, 3, 4, 5, 8, 9, 10). Formation 29 HOSHI 1 is detonated by killing the sixth zako (index 6); the chain
+then takes the orb and indices 1 and 7, then index 2 (which takes two blast hits).
+11 plans succeeded with character 3 (29/0@10, @11, @15, @19, @20, 29/1@12, @13); after checking all characters, 5 were added. Filled:
+29/0@19 (11 characters, all but 12), 29/0@11 (11, 12), 29/1@12 (2, 3) and 29/1@13 (4, 5, 12). The 29/0@10, @15 and @20 plans
+succeed with character 3 but fail for the characters still lacking a plan.
+The extra hit on the third zako (c) could almost never be scheduled by the re-planning (only twice, both failed); every successful plan
+is from (a) or (b). Extra hits on other indices did not succeed either. Nothing succeeded for 29/0@16-@18 or 29/1@15-@20.
+Still 19 cases (each still lacks a plan for some character); 1245 plans for 1041 cases.
+
+**Human record (2026-12-05, `20261205_235530`; 1P side, NOFEVER; formation 29/0 HOSHI 1, characters 1, 2, 7, 9, 11)**: 52 formations
+on the 1P side (82 including the 2P side) with 16 perfects (29/0@10, @11, @15, @16; no perfects of incomplete formations, no star coin pickups). Replayed
+from the start state of the character used, they gave 11 plans (character 2's 29/0@15 failed both the replay and the search). After
+checking all characters, 3 plans were added. Filled: 29/0@10 (characters 1, 11), 29/0@11 (1, 7, 9) and 29/0@16 (2, 5, 7, 9, 11, 12; no
+character had a plan there before. Character 1, whose record it is, succeeded only 1 of 3 times in the check and is not filled). Using the
+new 29/0@16 plan as a guide, 29/0@15-@20 were searched again, but only a 29/0@15 plan (which fails for character 2) was found.
+17 cases remain; 1248 plans for 1042 cases.
+
+**Character 2's human record (2026-12-06, `20261206_002755`; 1P side, NOFEVER; 29/0@15 HOSHI 1)**: 4 formations on the 1P side (6 including
+the 2P side) with 3 perfects (no perfects of incomplete formations, no star coin pickups). Replayed from character 2's start state, one
+became a plan (the other two failed both the replay and the search); it was checked on all characters and added. 29/0@15 HOSHI 1 is now
+filled for character 2 too (2 of 3 in the check), so every character has a plan for this key. 16 cases remain; 1249 plans for 1042 cases.
+
+**Character 1's human record (2026-12-06, `20261206_002943`; 1P side, NOFEVER; formation 29 HOSHI 1)**: 98 formations on the 1P side (153
+including the 2P side) with 3 perfects (one each of 29/0@16, 29/1@16 and 29/1@17; no perfects of incomplete formations, no star coin
+pickups). Replayed from character 1's start state, 29/0@16 and 29/1@17 became plans (29/1@16 failed both the replay and the search). After
+checking all characters, 2 plans were added: 29/0@16 (characters 1, 8) and 29/1@17, which had no plan for any character (1, 4, 6, 7, 9, 10).
+Still 16 cases; 1251 plans for 1043 cases.
+
+**After fixing replays and the start state (2026-12-06)**: the three causes in "Why replays failed, and the fixes" were fixed and things were
+rechecked.
+- Since attacks sent from the start state are now removed, all orb plans were rechecked for characters 6, 11 and 12 (the other characters'
+  start states send no attack, and 1P's field had already been emptied for the checks). Changes in whether a plan reaches 2/3: character 11
+  +53 / -11, character 12 +17 / -4, character 6 +26 / -9. The lost ones had succeeded thanks to the attack's blast. This opened new gaps
+  such as 13/1@8 HOSHI 2 (character 6), 18/1@11 HOSHI 4 (11), 21/1@18 HOSHI 1 (11), 9/0@11 and 9/0@12 HOSHI 1 (11) and 29/0@11 (12),
+  for 22 cases.
+- Of 34 perfects in gap cases from the 45 records of 2026-12-05 to 06 (excluding incomplete formations and star coins), 33 replay with the
+  fixed method; after checking all characters, 10 plans were added. 29/0@16-@19 are now filled for all characters, 29/1@16 for characters
+  1, 7, 9, 11, 12, 29/1@17 for 2, 3, 5 and so on. 15 cases remain (1261 plans for 1044 cases); the list is at the end of `orb_fail_list.md`.
+- For normal plans (`plans`), the same checker was run with `QUIET_P1` off and on for all characters, for normal and same-HP formations, and
+  `chars` / `chars_even` were changed only for (plan, character) pairs whether reaching 2/3 changed (`chars` +1214 / -96, `chars_even`
+  +961 / -49, mostly character 11). No character has a key without a usable plan (as before).
+- MAME (modified trainer ROM, 2P is character 3): 29/0@16 HOSHI 1 (the replayed plan, `ytol` = $80) was 3/3 perfect.
+
+**29/0 HOSHI 1 plans mirrored to 29/1 (2026-12-06)**: the 29 plans of 29/0 HOSHI 1 (K = 0) were mirrored with `mirror_entry` (X to
+$16800 - X) and checked on all characters as 29/1 plans at the same speed. The zako appear in the same order and the same zako becomes the
+orb on both sides, so many work as they are (at speeds 8, 10, 11, 15, 16 and others some plan succeeds for every character). Choosing those
+that fill characters without a plan, 11 plans were added; 29/1@10, @11, @13, @16 and @17 are now filled for all characters (29/1@15 for all
+but character 2, 29/1@18 for 7, 9, 11, 12, 29/1@20 for 2, 4, 6, 8, 10, etc.). The other gaps were also tried with mirrored plans of the
+opposite direction, adding 21/1@18 HOSHI 1 (character 11, from 21/0@18). 9 cases remain (1273 plans for 1046 cases). MAME (2P is
+character 3): the mirrored 29/1@16 HOSHI 1 was 3/3 perfect.
+
+**Human record 023723 (2026-12-06)**: 13 side-1 perfects (character 11: 21/1@18 ×3, 9/0@11 ×5, 9/0@12 ×5; character 2: 29/0@20 ×1;
+all HOSHI 1, complete formations, no star coin). The 12 of character 11 replayed as they were, and the 9/0@11 and 9/0@12 plans succeed
+for most characters. The character 2 29/0@20 replay failed. The ship positions matched the record, but because of the plan's `approach`
+(4: head to the firing position from 4 frames before the shot), the moves just before shots came 1-2 frames earlier than the human's,
+so a shot left from a different position and the bubble pop at frame 60 (the 2nd zako) did not happen (a shot starts from the ship's
+position of the previous frame, so moving right before firing makes a difference). With `approach` = 1 the ship follows the human almost
+exactly (one frame differs) and 5/6 shifted starts succeed, so this plan (`"approach": 1`) was added. Character 11 of 9/0@11 and 9/0@12
+and character 2 of 29/0@20 are now filled; 6 cases remain, all in 29/1 (1276 plans for 1046 cases).
+
+**Human record 024438 and time-scaling its plans (2026-12-06)**: a record of 29/1 HOSHI 1 only, with 18 side-1 perfects (29/1@12: 10 with
+characters 1, 6, 7, 9, 10; @14: 5 with 2, 11, 12; @15: 2 with 2; @18: 1 with 2. One @15 formation was incomplete (11 zako) and was
+excluded; no star coin). The 16 of @12, @14 and @15 replayed as they were, and 29/1@12, @14 and @15 are now filled for all characters.
+The @18 replay failed; with `approach` 1 it replays, but it is weak against shifted starts (2 of 6) and did not pass the all-character check.
+Then these human plans (trigger on the 7th zako, popping the bubbles of the 7th, 2nd, 8th, 3rd, 9th and 4th) were used as hints for the
+remaining 29/1@18, @19 and @20. Scaling the hit timings by the speed ratio and re-planning the shots with `plan_shots` for each character
+found almost nothing. Scaling the whole human plan in time (the ratio also times 0.97 and 1.03), on the other hand, gave plans that succeed
+for every character at 29/1@19 and @20 (from @12 plans: @19 characters 2, 4, 5, 6, 8, 10 and 3, @20 characters 1, 3, 5, 7, 9, 11; from a
+@14 plan: @20 character 12; from the @18 plan: @19 character 1). These 5 plans were added; one case remains, 29/1@18 (characters 1-6, 8,
+10) (1284 plans for 1046 cases). For 29/1@18, neither 620 plans scaled from other speeds (124 29/1 plans in the library, including those
+added here, times 0.94-1.06) nor moving each shot of the human plan by ±1-2 frames gave a plan that succeeds from 2 or more starts in the
+all-character check. In the human plan the chain after the trigger has a 36-frame gap, and shifting the start by one dot breaks the first
+bubble pops. MAME (2P is character 3): 29/1@20 HOSHI 1, scaled by 0.582, was 3/3 perfect.
+
+**Human records 030741 and 031809 of characters 3 and 0, and joining a broken chain with one shot (2026-12-06)**: records of 29/1@18
+HOSHI 1 only, with 2 perfects by character 3 (both replay with 6/6 shifted starts) and none by character 0 (the same as character 10 in
+the library; one perfect on an 11-zako formation was excluded as an incomplete formation). The character 3 plans filled 29/1@18 for
+characters 3, 5 and others. Two character 0 takes (F5123, F15560) did what the perfects did: the blast of the trigger on the 7th zako
+killed the 1st (red, the orb) and the 2nd at frame 178, and the orb blast killed the 8th at frame 214. But then the 3rd (green) survived
+two blast hits and the chain broke. In the character 3 perfects, one more shot at frame 216-217 damages the 3rd, which the blast at frame
+223 then kills. So the character 0 takes were replayed with one shot added on the 3rd right after the orb blast, searching its position
+and frame. For F5123, a shot at frame 214-217 makes it perfect in the character 10 simulator (6/6 shifted starts), and the plan works for
+every character but 5 in the all-character check (nothing was found for F15560). With this and the character 3 plans, 29/1@18 is filled
+for all characters, and no orb formation case is left without a plan (1286 plans for 1046 cases). MAME (2P is character 3): 29/1@18
+HOSHI 1 with the added shot was 3/3 perfect.
