@@ -1342,7 +1342,7 @@ def seq_update(seq, ram: bytes, frame: int):
 
 
 def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[str] = None,
-          record_rotate: int = 36000):
+          record_rotate: int = 36000, pipe: Optional[str] = None):
     """MAME からの接続を待ち、毎フレームの状態に入力を返す。
 
     record_dir: 指定すると、届いた状態をすべて記録する（tss_record.py の形式。接続ごと・
@@ -1367,16 +1367,26 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
         if perfect is not None:
             perfect.seq = seq             # 次の編隊の予測（手順の側から使えるように）
     log = open(log_path, "w") if log_path else None
-    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    srv.bind((host, port))
-    srv.listen(1)
-    print(f"[agent] listening on {host}:{port}", file=sys.stderr)
+    if pipe:
+        # FBNeo（Windows 版）の Lua とは名前付きパイプでやり取りする（tss_p2_agent_fbneo.lua。中身の行の並びはソケットと同じ）
+        from tss_pipe import PipeServer
+        psrv = PipeServer(pipe)
+        print(f"[agent] waiting on named pipes {psrv.path_up} / {psrv.path_down} (FBNeo)", file=sys.stderr)
+    else:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind((host, port))
+        srv.listen(1)
+        print(f"[agent] listening on {host}:{port}", file=sys.stderr)
     while True:
-        conn, addr = srv.accept()
-        conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        print(f"[agent] MAME connected from {addr}", file=sys.stderr)
-        f = conn.makefile("rwb", buffering=0)
+        if pipe:
+            conn = f = psrv.accept()
+            print("[agent] FBNeo connected (named pipes)", file=sys.stderr)
+        else:
+            conn, addr = srv.accept()
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            print(f"[agent] MAME connected from {addr}", file=sys.stderr)
+            f = conn.makefile("rwb", buffering=0)
         buf: List[str] = []
         ram = None
         regs = None
@@ -1447,6 +1457,8 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                         if bad == 1 or bad % 100 == 0:
                             print(f"[agent] WARNING: broken state message (#{bad}), skipped", file=sys.stderr, flush=True)
                         buf = []
+                        if pipe:
+                            f.write(b"A 0\n")         # FBNeo の Lua は返事を待っているので、フレームの番号なしの A を返す
                         continue
                     if ram is not None and len(ram) != 0x10000:
                         ram = None
@@ -1482,7 +1494,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                     elif (MID_LOGIC_SKIP and st.regs is not None and ram is not None and ram[0x5928]
                           and not (FRAME_WAIT_PC[0] <= st.regs[17] <= FRAME_WAIT_PC[1])):
                         mid_skips += 1        # ゲームの処理の途中の局面: 考えずに前の入力のまま（MID_LOGIC_SKIP）
-                    elif select.select([conn], [], [], 0)[0]:
+                    elif (conn.pending() if pipe else select.select([conn], [], [], 0)[0]):
                         skipped += 1          # 次の状態がもう届いている: 考えずに前の入力で追いつく
                     else:
                         # 考える処理で例外が出ても、止まらずに続ける（記録が途切れないように）。例外は 1 回目と 100 回ごとに表示する
@@ -1518,7 +1530,8 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                         for addr, data in perfect.pop_writes():
                             for i, v in enumerate(data):
                                 f.write(b"W %d %d\n" % (addr + i, v))
-                    if not nodecide:
+                    if not nodecide or pipe:
+                        # FBNeo の Lua は読むのを待たずに戻れないので、X の状態にも A の行を返す（Lua は A の行まで読んで入力は使わない）
                         f.write(b"A %d %d\n" % (bits, st.frame))
                     nodecide = False
                     if record_dir:
@@ -1558,6 +1571,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=5555)
+    ap.add_argument("--pipe", nargs="?", const="tss_agent", default=None, metavar="NAME",
+                    help="FBNeo（Windows 版）用: ソケットの代わりに名前付きパイプ \\\\.\\pipe\\NAME_up / NAME_down で待つ"
+                         "（既定の NAME = tss_agent。Lua は tss_p2_agent_fbneo.lua）")
     ap.add_argument("--log", default=None)
     ap.add_argument("--rom", default=None, help="twinspri.zip（先読みに使う）")
     ap.add_argument("--bios", default=None, help="neogeo.zip（任意。乱数と sin の表を読む）")
@@ -1592,6 +1608,8 @@ def main():
     ap.add_argument("--perfect-style", choices=("early", "standard"), default=None,
                     help="編隊に手順が複数あるとき、early: 上級者向け（早く起爆する・やや危険）を先に、standard: 後回しに"
                          "（省略時はライブラリの並び）")
+    ap.add_argument("--perfect-even", action="store_true",
+                    help="デモ: 編隊を体力がそろう編隊（$x512 = 1。泡ザコが出ず、組の全員の体力がそろう）として出す")
     ap.add_argument("--perfect-menu", action="store_true",
                     help="練習 MOD の練習メニュー（C+D）で ZAKO を BLOK にし、編隊の番号・速さ・向きを選んで C を押すと、"
                          "その編隊を 2P 側へ出して手順を実演する（Lua の CONFIG.perfect_demo = true も必要）")
@@ -1740,6 +1758,7 @@ def main():
                                 log=lambda m: print(m, file=sys.stderr, flush=True), menu=a.perfect_menu)
         Agent.GOAL_HOLD_FIRE = 6 * DOT if a.prep_hold_fire else -1
         PERFECT.DANGER_MODE = "path" if a.danger_path else a.danger
+        PERFECT.DEMO_EVEN = a.perfect_even
         PERFECT.FRAME_BUDGET = a.frame_budget if a.frame_budget > 0 else None
         PERFECT.BOSS_CHECK = not a.no_boss_check
         PerfectPlayer.PLAN_LEAD = a.plan_lead
@@ -1781,7 +1800,7 @@ def main():
     Agent.DEATH_LOG = a.death_log
     global SEQ_PREDICT
     SEQ_PREDICT = not (a.no_seq or a.perfect_demo or a.perfect_menu or a.practice_1p)
-    serve(a.host, a.port, a.log, a.record, a.rotate)
+    serve(a.host, a.port, a.log, a.record, a.rotate, a.pipe)
 
 
 if __name__ == "__main__":

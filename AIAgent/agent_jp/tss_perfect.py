@@ -33,6 +33,35 @@ S2 = 0xD000             # 2P 側の値（$10D000〜）
 GROUPS2 = 0xDD00        # 2P の編隊の組の枠（$4D00(a4)、$20 × 4）
 ZAKO_KINDS = (1, 2, 3)   # 1 ザコ / 2 泡ザコ / 3 オーブ（オーブも編隊の 1 匹として数えられる）
 
+# 編隊の始まりを、実機と同じにする（2026-12-04）。
+# 実機では、ゲームが次の編隊を選ぶと台本の状態 $x50A を 2 にし、次のフレームで台本を読み込む（$02AF42）。読み込んだフレームの
+# うちに最初の組まで進めるので、台本のカウンター $x500 は、編隊を RAM に書き込んで出したとき（デモ）より 1 回分（速さの値だけ）
+# 遅れて進む。1 組目の動きは同じだが、2 組目より後の組は 1 フレーム遅れて出る。手順のフレームの数え方は
+# tss_perfect_play.PerfectPlayer と同じ（最初の待ちが 0 の台本は、読み込んだ局面が 1 フレーム目、0 でない台本は 0 フレーム目）。
+# 書き込みの局面（0 フレーム目）を、実機のその局面と同じにする:
+#   最初の待ちが 0: 読み込む前の局面と同じ = 台本の位置は 1 組目、カウンター = -速さ（次のフレームでゲームが 1 組目を出し、
+#     カウンターが 0 になる。1 組目が空の泡の特殊編隊 32〜39 も同じ。ゲームは読み込みのフレームに枠 30 の物体も出す）
+#   最初の待ちが 0 でない: 読み込んだ局面と同じ = 今までの書き込みと同じ
+# どちらも $x512 = 0。$x512 は、ラウンドの始めに条件がそろったときだけ、最初の 8 編隊で立つ印（$x511 が残り回数。P ROM $02ACC6・
+# $02AE9E）で、立つと泡ザコが出ず、組の全員の体力がそろう（docs/zako_and_blasts.md）。ライブラリの手順は、ふつうの編隊用。
+# シミュレーターで、全台本（0〜39）× 両方の向き × 速さ 9・14・20 について、ゲーム自身に読ませた開始と 300 フレームの間、2P の物体・
+# 編隊の値が一致することを確かめた。False: 今までの書き込み（ライブラリの手順を作ったときの開始）
+NATURAL_START = True
+
+
+def script_start(wait0: int, script_ptr: int, speed: int, natural: Optional[bool] = None, even: bool = False):
+    """編隊を書き込むときの (台本の位置, 待ち $x502, カウンター $x500, $x512)。
+    wait0: 台本の最初の待ち（台本の始まりの word）。script_ptr: 台本の始まり（$011666 の表の値）。
+    even: 体力がそろう編隊（$x512 = 1。ラウンドの最初の 8 編隊のことがある）として出す"""
+    if natural is None:
+        natural = NATURAL_START
+    if not natural:
+        return script_ptr + 2, (wait0 * 8) & 0xFFFF, 0, int(even)
+    if wait0 == 0:
+        return script_ptr + 2, 0, (-speed) & 0xFFFF, int(even)
+    return script_ptr + 2, (wait0 * 8) & 0xFFFF, 0, int(even)
+
+
 
 def regs_of(u) -> Tuple[int, ...]:
     return (tuple(u.reg_read(r) & 0xFFFFFFFF for r in _DREGS) + tuple(u.reg_read(r) & 0xFFFFFFFF for r in _AREGS)
@@ -53,7 +82,8 @@ class Env:
         return bytes(self.sim.u.mem_read(0x100000, 0x10000)), regs_of(self.sim.u)
 
     def start_script(self, ram: bytes, script: int, direction: int, px: Optional[int] = None,
-                     py: Optional[int] = None, speed: Optional[int] = None, orb: Optional[int] = None) -> bytes:
+                     py: Optional[int] = None, speed: Optional[int] = None, orb: Optional[int] = None,
+                     even: bool = False) -> bytes:
         """orb: オーブ入りの編隊にする。台本で「o」の印のあるザコのうち、orb 番目（0 から）をオーブにする
         （ゲームは警告の後、$4240 = 1、$4241 = 0〜3 の乱数にして出す。P ROM $02AE88・$02B132）"""
         r = bytearray(ram)
@@ -64,12 +94,15 @@ class Env:
         for i in range(4):                       # 2P のショット（飛んでいる途中のものが編隊に当たらないように）
             r[0x5B00 + i * 0x100 + 0x28] = 0
         ptr = struct.unpack(">I", bytes(self.sim.u.mem_read(SCRIPT_TABLE + script * 4, 4)))[0]
-        wait = struct.unpack(">H", bytes(self.sim.u.mem_read(ptr, 2)))[0]
-        r[S2 + 0x502:S2 + 0x504] = struct.pack(">H", (wait * 8) & 0xFFFF)
-        r[S2 + 0x504:S2 + 0x508] = struct.pack(">I", ptr + 2)
-        r[S2 + 0x500:S2 + 0x502] = b"\0\0"
+        sp = speed if speed is not None else r[S2 + 0x50B]
+        wait0 = struct.unpack(">H", bytes(self.sim.u.mem_read(ptr, 2)))[0]
+        pos, wait8, counter, f512 = script_start(wait0, ptr, sp, even=even)
+        r[S2 + 0x502:S2 + 0x504] = struct.pack(">H", wait8)
+        r[S2 + 0x504:S2 + 0x508] = struct.pack(">I", pos)
+        r[S2 + 0x500:S2 + 0x502] = struct.pack(">H", counter)
         for a in (0x50D, 0x50E, 0x50F, 0x510, 0x512, 0x240, 0x220):
             r[S2 + a] = 0
+        r[S2 + 0x512] = f512
         if orb is not None:
             r[S2 + 0x240] = 1
             r[S2 + 0x241] = orb
