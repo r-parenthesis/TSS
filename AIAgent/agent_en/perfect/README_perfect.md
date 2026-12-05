@@ -1666,7 +1666,8 @@ Number of (key, K) with no usable plan in an orb formation (of the 3328 cases wh
 | Plus the character 11 human records 195446-201519 | 13 | 16 | 16 | 11 | 12 | 10 | 17 | 13 | 12 | 12 | 24 | 15 |
 | Plus the character 3 human records 211911 and 212937 | 11 | 14 | 15 | 9 | 10 | 8 | 16 | 11 | 11 | 10 | 24 | 15 |
 | Plus the human records 214757 and 215819 with character switches | 9 | 14 | 13 | 9 | 10 | 8 | 14 | 10 | 11 | 10 | 23 | 14 |
-| Plus the human records 220349 and 222711 (this version) | 9 | 13 | 12 | 9 | 10 | 8 | 12 | 10 | 11 | 10 | 17 | 13 |
+| Plus the human records 220349 and 222711 | 9 | 13 | 12 | 9 | 10 | 8 | 12 | 10 | 11 | 10 | 17 | 13 |
+| Plus the formation 29 HOSHI 1 search from other speeds (this version) | 7 | 12 | 10 | 7 | 8 | 7 | 11 | 9 | 10 | 9 | 15 | 11 |
 
 61 cases remain (31 with K = 0, 16 with K = 3, 9 with K = 1, 5 with K = 2; formation 29: 19, 21: 8, 4: 6, 5: 5, ...); they are listed at
 the end of `orb_fail_list.md` (Japanese only). Character 11 went up because many of its plans succeeded only thanks to the blast of the
@@ -1712,3 +1713,17 @@ the start state of the character used, they gave 25 plans (the two 18/1@11 perfe
 After checking all characters, 8 plans were added. Filled: 30/1@10 HOSHI 1-4 (character 11), 31/0@14 HOSHI 4 (11), 18/1@8 HOSHI 4
 (7, 11, 12), 18/1@11 HOSHI 4 (1 and 7; 1 is filled by the plan from character 7's record) and 21/1@19 HOSHI 1 (2); every targeted case is
 filled. 19 cases remain, all formation 29 HOSHI 1 (1241 plans for 1040 cases).
+
+**Formation 29 HOSHI 1 searched from plans at other speeds (2026-12-05)**: for each speed without a plan, the orb plans (K = 0) of the same
+formation and direction at other speeds (up to the 8 nearest) were used as guides. Each guide plan was run from character 3's start state to
+get the times of bubble pops, hits and the detonation and the ship positions, which were stretched by the ratio of the speeds. Tried:
+(a) the guide plan's input times stretched as they are, (b) `plan_shots` re-planning the shots with the stretched hits as goals (allowed
+time error ±4 and ±8), and (c) (b) plus one extra hit on one zako 6-90 frames before the detonation (the green third zako right after the
+red, index 2, and also indices 1, 3, 4, 5, 8, 9, 10). Formation 29 HOSHI 1 is detonated by killing the sixth zako (index 6); the chain
+then takes the orb and indices 1 and 7, then index 2 (which takes two blast hits).
+11 plans succeeded with character 3 (29/0@10, @11, @15, @19, @20, 29/1@12, @13); after checking all characters, 5 were added. Filled:
+29/0@19 (11 characters, all but 12), 29/0@11 (11, 12), 29/1@12 (2, 3) and 29/1@13 (4, 5, 12). The 29/0@10, @15 and @20 plans
+succeed with character 3 but fail for the characters still lacking a plan.
+The extra hit on the third zako (c) could almost never be scheduled by the re-planning (only twice, both failed); every successful plan
+is from (a) or (b). Extra hits on other indices did not succeed either. Nothing succeeded for 29/0@16-@18 or 29/1@15-@20.
+Still 19 cases (each still lacks a plan for some character); 1245 plans for 1041 cases.
