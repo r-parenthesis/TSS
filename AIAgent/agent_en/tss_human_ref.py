@@ -90,7 +90,7 @@ def scan_file(path, ptrs, sides=(1, 2)):
                 cur[side] = dict(file=os.path.basename(path), path=path, side=side, start=r.frame, sc=sc,
                                  d=ram[S + 0x50C], speed=ram[S + 0x50B], n=0, c=0, hurt=False,
                                  life0=ram[A["life"]], track={}, shots=[], events=[], seen={}, bubbles=set(),
-                                 popped={}, prev={}, prev_shot=[0] * 4, last_c=0, lc0=None, lc_prev=None)
+                                 popped={}, prev={}, prev_shot=[None] * 4, last_c=0, lc0=None, lc_prev=None)
             inst = cur[side]
             if inst is None:
                 continue
@@ -110,12 +110,16 @@ def scan_file(path, ptrs, sides=(1, 2)):
             inst["track"][t] = (x + A["dx"], y)
             if ram[A["life"]] < inst["life0"]:
                 inst["hurt"] = True
-            # fired (shot slot empty -> in use)
+            # fired (shot slot empty -> in use, or the shot in the same slot moved back down = fired again on the frame after
+            # the previous shot hit and vanished; the slot never becomes empty, so the in-use flag alone misses it. 2026-12-06)
             for i in range(4):
-                act = ram[A["shots"] + i * 0x100 + 0x28]
-                if act and not inst["prev_shot"][i]:
+                o = A["shots"] + i * 0x100
+                act = ram[o + 0x28]
+                sy = struct.unpack(">H", ram[o:o + 2])[0] if act else None
+                ps = inst["prev_shot"][i]
+                if act and (ps is None or sy < ps - 0x200):
                     inst["shots"].append((t, x + A["dx"], y))
-                inst["prev_shot"][i] = act
+                inst["prev_shot"][i] = sy
                 if act:
                     inst["last_shot_t"] = t
             # zako
@@ -274,8 +278,14 @@ class Sim:
         return {"hurt": hurt, "min_dist": dmin, "trigger_at": t_trig}
 
 
-def entry_from_ref(ref, shift=0, step=4, approach=4, avoid=False):
-    """act plan that traces the human's movement as is (shift: frames subtracted from the record's frames = start alignment offset)"""
+REPLAY_YTOL = 0x80
+
+
+def entry_from_ref(ref, shift=0, step=1, approach=4, avoid=False, ytol=REPLAY_YTOL):
+    """act plan that traces the human's movement as is (shift: frames subtracted from the record's frames = start alignment offset).
+    Waiting positions every step frames (default: every frame), and the vertical dead zone ytol (default $80 = 0.5 dot) is
+    put in the plan. With every 4 frames and a 2-dot dead zone (PlanController's default), the player ended up 1-2 dots below
+    the human, so shots arrived a frame off and could hit another zako (2026-12-06)"""
     tr = [(t - shift, x, y) for t, x, y in ref["track"] if t - shift >= 0]
     if not tr:
         return None
@@ -283,8 +293,11 @@ def entry_from_ref(ref, shift=0, step=4, approach=4, avoid=False):
     if not hold or hold[0][0] != 0:
         hold.insert(0, [0, tr[0][1], tr[0][2]])
     acts = [[t - shift, x, y, True] for t, x, y in ref["shots"] if t - shift >= 1]
-    return {"type": "act", "actions": acts, "hold": hold, "avoid": avoid, "approach": approach,
-            "px": tr[0][1], "py": tr[0][2]}
+    e = {"type": "act", "actions": acts, "hold": hold, "avoid": avoid, "approach": approach,
+         "px": tr[0][1], "py": tr[0][2]}
+    if ytol is not None:
+        e["ytol"] = ytol
+    return e
 
 
 def plan_from_ref(S, ref, shift, wide=4, hold_step=8):

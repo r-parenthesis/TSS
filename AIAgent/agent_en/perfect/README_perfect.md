@@ -261,6 +261,34 @@ If there is no plan, "no plan"; formations with an orb have no plans and are ski
   would not reflect the human's evasive movement after a miss).
 - Formations spawned with BLOK in the practice menu (starting from waiting = state 4) can now also be found by scan.
 
+### Why replays failed, and the fixes (2026-12-06)
+
+Of the human records of 2026-12-05 to 06, 30 perfects failed to replay. Comparing the record and the simulator per game update (player,
+shot and zako positions) found three causes. Feeding the human's pad input (`$10FD96`) to 2P as is makes 24 succeed, with the zako
+moving exactly as in the record, so the other 6 come from differences in the simulator's start state.
+
+1. **Vertical dead zone**: the plan controller (`PlanController`) does not move up or down while the player's Y is within 2 dots of the
+   goal (`y_bits`, `$200`; horizontally 0.5 dot). Tracing the human, the player ended up 1-2 dots lower, shots arrived a frame later, and
+   the detonating shot could hit another zako (29/1@16: the human hits the 6th to detonate, the replay hits the 1st and the chain misses).
+   -> `PlanController` takes a vertical dead zone `ytol` (default `$200` as before), passed from the plan's `"ytol"` by `make_controller`.
+   `tss_human_ref.entry_from_ref` now puts a waiting position every frame (was every 4) and `"ytol": 0x80` (0.5 dot).
+2. **Missed re-fires**: scan counted a shot when a shot slot went from empty to in use. Firing again in the same slot on the frame
+   after the previous shot hit and vanished leaves the slot never empty, so the shot was missed (common with rapid fire; in some records
+   more than half the shots). In 29/1@16 two pre-hits on the 9th and 4th zako were missing. -> A shot is also counted when the shot in
+   the same slot moves back down.
+3. **Attacks sent from the start state**: in the start states (`char_bases`) of characters 6, 11 and 12, 1P's script or state sends
+   attacks (kind 10-12) to 2P (character 11 at frame 69, 12 at 175, 6 at 193), which absorbed shots meant for the formation. No attack
+   came in the real records (5 of the 6 failures are character 11's records). -> `tss_perfect.QUIET_P1` (default True): `Env.start_script`
+   empties 1P's field, and every `Env.step` removes attacks sent to 2P (an attack waits for 27 updates after it appears, so it never
+   touches the plan; FastSim ignores writes from inside the input function, so they are removed after the step). Putting 1P's script in
+   the waiting state (`$10C50A` = 4) also stopped 2P's formation for character 6, so it is not used. Real matches (`tss_p2_agent.py`) do
+   not use `start_script` and are unchanged. The last one is 18/0@15 in the record where the character was switched in the trainer ROM
+   menu: at the start the script position was off and a zako had 1 less health (not fixed).
+
+Replaying the 30 again: current method 0, dead zone and every-frame waiting positions 17, plus re-fires 22 (24 by some method).
+After the fixes, of 34 perfects in (key, K) cases without plans in the 45 records of 2026-12-05 to 06 (excluding incomplete formations and
+star coins), 33 replay successfully (1 fails).
+
 ## When 2P control is OFF
 
 So that recording continues when 2P is set to OFF with CTRL in the practice menu, Lua sends the state even when the AI is not controlling 2P (CONFIG.send_always).
@@ -1670,7 +1698,8 @@ Number of (key, K) with no usable plan in an orb formation (of the 3328 cases wh
 | Plus the formation 29 HOSHI 1 search from other speeds | 7 | 12 | 10 | 7 | 8 | 7 | 11 | 9 | 10 | 9 | 15 | 11 |
 | Plus the human record 235530 | 7 | 10 | 9 | 7 | 7 | 7 | 9 | 9 | 8 | 9 | 13 | 10 |
 | Plus character 2's human record 002755 | 7 | 10 | 8 | 7 | 7 | 7 | 9 | 9 | 8 | 9 | 13 | 10 |
-| Plus character 1's human record 002943 (this version) | 7 | 8 | 8 | 6 | 7 | 6 | 8 | 8 | 7 | 8 | 13 | 10 |
+| Plus character 1's human record 002943 | 7 | 8 | 8 | 6 | 7 | 6 | 8 | 8 | 7 | 8 | 13 | 10 |
+| After fixing replays and the start state, rechecking and replaying again (this version) | 5 | 7 | 7 | 5 | 6 | 7 | 5 | 8 | 5 | 7 | 11 | 6 |
 
 61 cases remain (31 with K = 0, 16 with K = 3, 9 with K = 1, 5 with K = 2; formation 29: 19, 21: 8, 4: 6, 5: 5, ...); they are listed at
 the end of `orb_fail_list.md` (Japanese only). Character 11 went up because many of its plans succeeded only thanks to the blast of the
@@ -1749,3 +1778,18 @@ including the 2P side) with 3 perfects (one each of 29/0@16, 29/1@16 and 29/1@17
 pickups). Replayed from character 1's start state, 29/0@16 and 29/1@17 became plans (29/1@16 failed both the replay and the search). After
 checking all characters, 2 plans were added: 29/0@16 (characters 1, 8) and 29/1@17, which had no plan for any character (1, 4, 6, 7, 9, 10).
 Still 16 cases; 1251 plans for 1043 cases.
+
+**After fixing replays and the start state (2026-12-06)**: the three causes in "Why replays failed, and the fixes" were fixed and things were
+rechecked.
+- Since attacks sent from the start state are now removed, all orb plans were rechecked for characters 6, 11 and 12 (the other characters'
+  start states send no attack, and 1P's field had already been emptied for the checks). Changes in whether a plan reaches 2/3: character 11
+  +53 / -11, character 12 +17 / -4, character 6 +26 / -9. The lost ones had succeeded thanks to the attack's blast. This opened new gaps
+  such as 13/1@8 HOSHI 2 (character 6), 18/1@11 HOSHI 4 (11), 21/1@18 HOSHI 1 (11), 9/0@11 and 9/0@12 HOSHI 1 (11) and 29/0@11 (12),
+  for 22 cases.
+- Of 34 perfects in gap cases from the 45 records of 2026-12-05 to 06 (excluding incomplete formations and star coins), 33 replay with the
+  fixed method; after checking all characters, 10 plans were added. 29/0@16-@19 are now filled for all characters, 29/1@16 for characters
+  1, 7, 9, 11, 12, 29/1@17 for 2, 3, 5 and so on. 15 cases remain (1261 plans for 1044 cases); the list is at the end of `orb_fail_list.md`.
+- For normal plans (`plans`), the same checker was run with `QUIET_P1` off and on for all characters, for normal and same-HP formations, and
+  `chars` / `chars_even` were changed only for (plan, character) pairs whether reaching 2/3 changed (`chars` +1214 / -96, `chars_even`
+  +961 / -49, mostly character 11). No character has a key without a usable plan (as before).
+- MAME (modified trainer ROM, 2P is character 3): 29/0@16 HOSHI 1 (the replayed plan, `ytol` = $80) was 3/3 perfect.

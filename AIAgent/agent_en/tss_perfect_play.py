@@ -286,7 +286,7 @@ def make_controller(entry, sim, demo=False, robust=False):
     if typ == "act":
         cls = RobustPlanController if robust else P.PlanController
         return cls(sim, [tuple(a) for a in entry["actions"]], _hold(entry["hold"]), star_at,
-                   avoid=entry.get("avoid", False), approach=entry.get("approach"))
+                   avoid=entry.get("avoid", False), approach=entry.get("approach"), ytol=entry.get("ytol"))
     if typ == "timed":
         return P.TimedController(sim, entry["shots"], [tuple(w) for w in entry.get("steer", [])], _hold(entry["hold"]),
                                  star_at, avoid=entry.get("avoid", True))
