@@ -1342,7 +1342,7 @@ def seq_update(seq, ram: bytes, frame: int):
 
 
 def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[str] = None,
-          record_rotate: int = 36000):
+          record_rotate: int = 36000, pipe: Optional[str] = None):
     """Wait for a connection from MAME and return input for each frame's state.
 
     record_dir: if given, record all received states (tss_record.py format; a new file per connection
@@ -1367,16 +1367,26 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
         if perfect is not None:
             perfect.seq = seq             # prediction of the next formation (so the plan side can use it)
     log = open(log_path, "w") if log_path else None
-    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    srv.bind((host, port))
-    srv.listen(1)
-    print(f"[agent] listening on {host}:{port}", file=sys.stderr)
+    if pipe:
+        # Talk to FBNeo's (Windows) Lua through named pipes (tss_p2_agent_fbneo.lua; the lines are the same as over the socket)
+        from tss_pipe import PipeServer
+        psrv = PipeServer(pipe)
+        print(f"[agent] waiting on named pipes {psrv.path_up} / {psrv.path_down} (FBNeo)", file=sys.stderr)
+    else:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind((host, port))
+        srv.listen(1)
+        print(f"[agent] listening on {host}:{port}", file=sys.stderr)
     while True:
-        conn, addr = srv.accept()
-        conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        print(f"[agent] MAME connected from {addr}", file=sys.stderr)
-        f = conn.makefile("rwb", buffering=0)
+        if pipe:
+            conn = f = psrv.accept()
+            print("[agent] FBNeo connected (named pipes)", file=sys.stderr)
+        else:
+            conn, addr = srv.accept()
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            print(f"[agent] MAME connected from {addr}", file=sys.stderr)
+            f = conn.makefile("rwb", buffering=0)
         buf: List[str] = []
         ram = None
         regs = None
@@ -1447,6 +1457,8 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                         if bad == 1 or bad % 100 == 0:
                             print(f"[agent] WARNING: broken state message (#{bad}), skipped", file=sys.stderr, flush=True)
                         buf = []
+                        if pipe:
+                            f.write(b"A 0\n")         # FBNeo's Lua is waiting for a reply: answer with an A line without a frame number
                         continue
                     if ram is not None and len(ram) != 0x10000:
                         ram = None
@@ -1482,7 +1494,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                     elif (MID_LOGIC_SKIP and st.regs is not None and ram is not None and ram[0x5928]
                           and not (FRAME_WAIT_PC[0] <= st.regs[17] <= FRAME_WAIT_PC[1])):
                         mid_skips += 1        # a state in the middle of the game's logic: keep the previous input (MID_LOGIC_SKIP)
-                    elif select.select([conn], [], [], 0)[0]:
+                    elif (conn.pending() if pipe else select.select([conn], [], [], 0)[0]):
                         skipped += 1          # the next state has already arrived: catch up with the previous input without thinking
                     else:
                         # if the thinking code raises an exception, keep going (so the record is not interrupted). Exceptions are shown the 1st time and every 100th
@@ -1518,7 +1530,8 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                         for addr, data in perfect.pop_writes():
                             for i, v in enumerate(data):
                                 f.write(b"W %d %d\n" % (addr + i, v))
-                    if not nodecide:
+                    if not nodecide or pipe:
+                        # FBNeo's Lua cannot read without waiting, so also answer X states with an A line (Lua reads up to it and ignores the input)
                         f.write(b"A %d %d\n" % (bits, st.frame))
                     nodecide = False
                     if record_dir:
@@ -1558,6 +1571,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=5555)
+    ap.add_argument("--pipe", nargs="?", const="tss_agent", default=None, metavar="NAME",
+                    help="for FBNeo (Windows): wait on named pipes \\\\.\\pipe\\NAME_up / NAME_down instead of a socket "
+                         "(default NAME = tss_agent; the Lua side is tss_p2_agent_fbneo.lua)")
     ap.add_argument("--log", default=None)
     ap.add_argument("--rom", default=None, help="twinspri.zip (used for lookahead)")
     ap.add_argument("--bios", default=None, help="neogeo.zip (optional; reads the random and sin tables)")
@@ -1785,7 +1801,7 @@ def main():
     Agent.DEATH_LOG = a.death_log
     global SEQ_PREDICT
     SEQ_PREDICT = not (a.no_seq or a.perfect_demo or a.perfect_menu or a.practice_1p)
-    serve(a.host, a.port, a.log, a.record, a.rotate)
+    serve(a.host, a.port, a.log, a.record, a.rotate, a.pipe)
 
 
 if __name__ == "__main__":

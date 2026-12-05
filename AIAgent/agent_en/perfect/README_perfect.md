@@ -1586,3 +1586,37 @@ Keys (of 938) where the plan the agent picks succeeds in a same-HP formation (si
 - New plans have no `"chars_even"`, so they are not used in same-HP formations.
 - Character 3 also does not use a plan without "3" in "chars". `tss_char_check.py run --chars 3` checks from
   `perfect/char_bases/base_c3.tssrec` (this time "3" was taken from `perfect/base_state.tssrec`).
+
+## Plans for orb formations (`orb_plans`, 2026-12-05)
+
+When the orb is prepared (`$x240` = 1), each time the formation script puts out a zako with the mark (bit 5) the game decrements
+`$x241`, and the zako for which it would go below 0 becomes the orb (P ROM `$02B132`). Shots do not work on the orb, so a normal plan
+fails when the zako it shoots first or uses for luring becomes the orb (simulator: 582 of 3328 cases for character 3; see
+`orb_fail_list.md`). Formations 0–31 have 4 or more marked zako (`orb_marks`), so for every K = `$x241` (0–3) the orb appears in that
+formation. Formations 32–39 have no marks.
+
+- Library: `orb_plans` (key → K → plans; a plan's `chars` are the results checked with the orb, `orb_k` is K), `orb_fail` (key → K →
+  characters whose normal plan fails with the orb), `orb_marks` (script → number of marked zako).
+- Agent (`tss_perfect_play.py`): K is taken from `$x240`/`$x241` on the frame before the formation starts (state 2; on the start frame
+  the first group may already be out and `$x241` decremented) (`orb_k`), and `lookup` first looks for a usable plan in `orb_plans`. If
+  there is none it uses the normal plan, but does not start a plan when the character is in `orb_fail`. The prediction of the next
+  formation's waiting position does the same. A same-HP formation with an orb still uses the same-HP plans.
+- Practice menu (ZAKO = BLOK): with HOSHI 1–4, K = HOSHI − 1; the orb formation is also written to the 2P side (`$x240` = 1,
+  `$x241` = K) and demonstrated (it used to be skipped). It is skipped when both HOSHI and HP-SAME are not 0.
+- How the plans were made: (1) a character 3 human record (`rec/20261205_050732.tssrec`; formation 0 in both directions at speeds 8–13
+  and 20 with HOSHI 1–4 from the practice menu; 68 perfects) traced as orb formations: 67 plans (on the start frame of
+  the record `$x241` is already decremented, so K comes from the menu's HOSHI, `$10BA19`). (2) For the 1049 failing cases (key and K),
+  candidates from existing plans shifted in time, plans of nearby speeds and mirrored plans of the other direction, checked from each
+  character's start state. (3) A simulator search for the 51 cases still without one (found for 15). Candidates were checked for the 12
+  characters and picked by how many of the characters whose normal plan fails they cover: 1306 plans for 1037 cases.
+- MAME practice menu (character 3): 0/0 (HOSHI 3, a plan from the human record) and 4/1@14 (HOSHI 3, a plan made from speed 15) both
+  got a perfect.
+
+Number of (key, K) with no usable plan in an orb formation (of the 3328 cases where an orb appears, simulator):
+
+| Character | 3 | 1 | 2 | 4 | 5 | 6 | 7 | 8 | 9 | 10 (and 0) | 11 | 12 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Normal plans only | 582 | 654 | 592 | 612 | 627 | 612 | 679 | 637 | 649 | 619 | 653 | 656 |
+| After adding orb plans | 37 | 47 | 35 | 39 | 40 | 41 | 47 | 37 | 43 | 41 | 57 | 48 |
+
+91 cases remain (55 with K = 0; formation 3: 24, 29: 22, 5: 12, 18: 8, 21: 7, ...); they are listed at the end of `orb_fail_list.md`.

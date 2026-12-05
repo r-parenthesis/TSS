@@ -386,6 +386,7 @@ class PerfectPlayer:
         self.prep_stats = []     # distance from the waiting position when plans started (dots)
         self.started_n = 0       # number of formations started (counted by the number of self.seq.spawns[1])
         self.prev_st = None      # 2P's formation state $10D50A in the previous frame
+        self.prev_orb = (0, 0)   # 2P's orb preparation $10D240 and count $10D241 in the previous frame
         self.agent_char = None   # 2P's character ($10D007)
         # dodge and return to the plan (--dodge; tss_dodge.py)
         self.dodge_table = None  # tss_dodge.DodgeTable (times and directions allowed for dodging, per plan)
@@ -445,7 +446,7 @@ class PerfectPlayer:
         return sc, d, (int(sp) if sp else base_speed)
 
     # --- demo: spawn a formation (same writes as tss_perfect.Env.start_script) --------------------------------
-    def _inject(self, key, entry, even=None):
+    def _inject(self, key, entry, even=None, orb=None):
         sc, d, speed = self.parse_key(key, self.lib["speed"])
         w = self.shim.u.mem_write
         for i in range(32):
@@ -464,6 +465,9 @@ class PerfectPlayer:
         for a in (0x50D, 0x50E, 0x50F, 0x510, 0x512, 0x240, 0x220):
             w(0x10D000 + a, b"\0")
         w(0x10D512, bytes([f512]))
+        if orb is not None:                     # orb formation: the marked zako number orb + 1 becomes the orb
+            w(0x10D240, b"\1")
+            w(0x10D241, bytes([orb]))
         w(0x10D509, bytes([sc]))
         w(0x10D50A, b"\0")
         w(0x10D50C, bytes([d]))
@@ -510,7 +514,8 @@ class PerfectPlayer:
                 if pr < self.LURE_NEXT_MIN_P:
                     break
                 for sp in (speed, speed - 1, speed + 1, speed - 2, speed + 2):
-                    key, entry = self.lookup(sc, d, sp, self.next_even(ram, sc, len(sp2) > self.started_n))
+                    key, entry = self.lookup(sc, d, sp, self.next_even(ram, sc, len(sp2) > self.started_n),
+                                             self.orb_k(sc, (ram[S2 + 0x240], ram[S2 + 0x241])))
                     if entry is not None:
                         gx, gy = entry.get("px", 0xB400), entry.get("py", 0x5800)
                         if self.parse_key(key, self.lib["speed"])[0] in self.SIDE_RULE:
@@ -657,6 +662,7 @@ class PerfectPlayer:
         ptr = struct.unpack(">I", ram[SCRIPT_PTR:SCRIPT_PTR + 4])[0]
         sc, d = ram[S2 + 0x509], ram[S2 + 0x50C]
         prev_st, self.prev_st = self.prev_st, ram[S2 + 0x50A]      # remember every frame (also while running a plan)
+        prev_orb, self.prev_orb = self.prev_orb, (ram[S2 + 0x240], ram[S2 + 0x241])
         self.agent_char = ram[S2 + 0x007]                            # 2P's character
 
         if self.active:
@@ -944,7 +950,9 @@ class PerfectPlayer:
             self.prep_last = None
             return None
         even = self.next_even(ram, sc, True)
-        key, entry = self.lookup(sc, d, ram[SPEED], even)
+        # orb: on the start frame the first group may already be out and $x241 decremented, so use the previous frame (state 2)
+        orb = self.orb_k(sc, prev_orb)
+        key, entry = self.lookup(sc, d, ram[SPEED], even, orb)
         if entry is None:
             if key is None:
                 if ram[SPEED] != self.lib["speed"]:
@@ -970,6 +978,9 @@ class PerfectPlayer:
                 return None
         if even:
             self.log(f"[perfect] formation {key}: same-HP formation ($x512 = 1): plans checked as one (chars_even)")
+        elif orb is not None:
+            self.log(f"[perfect] formation {key}: orb formation (K = {orb}: the orb is marked zako #{orb + 1}): "
+                     + ("a plan checked with the orb (orb_plans)" if entry.get("orb_k") is not None else "the normal plan, which also succeeds with the orb"))
         gx, gy = entry.get("px", 0xB400), entry.get("py", 0x5800)
         dist = max(abs(s.x - gx), abs(s.y - gy)) // DOT
         self.prep_stats.append(dist)
@@ -1029,9 +1040,29 @@ class PerfectPlayer:
         have = self.CHAR_SPEED.get(c)
         return have is None or have >= need
 
-    def lookup(self, sc, d, speed, even=False):
+    def orb_k(self, sc, orb):
+        """From (orb preparation $x240, count $x241) before the formation starts, the number K (from 0) of the marked zako that
+        becomes the orb in this formation. None if no orb comes out (not prepared, or the formation has K or fewer marked zako and
+        it carries over to the next formation)"""
+        if not orb or orb[0] != 1:
+            return None
+        marks = self.lib.get("orb_marks", {}).get(str(sc), 0)
+        return orb[1] if orb[1] < marks else None
+
+    def lookup(self, sc, d, speed, even=False, orb=None):
         """(key, plan usable in actual matches) from script, direction and speed. (None, None) if there is no plan,
-        (key, None) if there are plans but none usable. Special bubble formations 36-39 use the same scripts as 32-35, so their plans are used too"""
+        (key, None) if there are plans but none usable. Special bubble formations 36-39 use the same scripts as 32-35, so their plans are used too.
+        orb: orb formation (K = 0-3, orb_k). Plans checked with the orb ("orb_plans") are looked up first; otherwise the normal plan is
+        used, but not for characters whose normal plan is known to fail with the orb ("orb_fail")"""
+        if orb is not None and not even:
+            key = self.key_of(sc, d, speed)
+            entry = next((e for e in self.lib.get("orb_plans", {}).get(key, {}).get(str(orb), [])
+                          if not e.get("star_at") and not e.get("hurt_at") and self.char_ok(e)), None)
+            if entry is not None:
+                return key, entry
+            c = self.CHAR_ALIAS.get(self.agent_char, self.agent_char)
+            if c in self.lib.get("orb_fail", {}).get(key, {}).get(str(orb), []):
+                return key, None
         for sc_ in ([sc, sc - 4] if 36 <= sc <= 39 else [sc]):
             key = self.key_of(sc_, d, speed)
             plans = self.lib["plans"].get(key)
@@ -1119,7 +1150,8 @@ class PerfectPlayer:
                 break
             # the expected speed may change at the moment of choosing. If there is no plan for that speed, use the waiting position of a plan at a nearby speed
             for sp in (speed, speed - 1, speed + 1, speed - 2, speed + 2, speed - 3, speed + 3):
-                key, entry = self.lookup(sc, pred["dir"], sp, self.next_even(ram, sc, len(sp2) > self.started_n))
+                key, entry = self.lookup(sc, pred["dir"], sp, self.next_even(ram, sc, len(sp2) > self.started_n),
+                                         self.orb_k(sc, (ram[S2 + 0x240], ram[S2 + 0x241])))
                 if entry is not None:
                     best = (key, entry, pr)
                     break
@@ -1320,16 +1352,28 @@ class PerfectPlayer:
             return None
         sc, sp, d, orb = ram[self.BK_SCRIPT], ram[self.BK_SPEED], ram[self.BK_LR] & 1, ram[self.BK_ORB]
         key = self.key_of(sc, d, sp)
-        if orb:
-            self.log(f"[perfect] menu: {key} with orb {orb} — plans are made without the orb (skip)")
+        even = ram[self.BK_HPSAME] == 1
+        # HOSHI (orb) = 1-4: the game puts the formation out with $x240 = 1 and $x241 = HOSHI - 1 (P ROM $02B948-). The marked
+        # zako number HOSHI becomes the orb. Do the same on 2P, and use plans checked with the orb (lookup's orb)
+        k = self.orb_k(sc, (1, orb - 1)) if orb else None
+        if orb and even:
+            self.log(f"[perfect] menu: {key} with orb {orb} and HP-SAME 1 — no plans checked for both (skip)")
             return None
+        if k is not None:
+            key, entry = self.lookup(sc, d, sp, False, k)
+            if entry is None:
+                self.log(f"[perfect] menu: no usable plan for {key} with orb {orb} (BLOK {sc} SPEED {sp} L-R {d})")
+                return None
+            self._inject(key, entry, even=False, orb=k)
+            self.pending_start = (key, entry, s.frame)
+            self.log(f"[perfect] menu: BLOK {sc} SPEED {sp} L-R {d} HOSHI {orb} -> {key} (orb K = {k})")
+            return 0
         plans = self.lib["plans"].get(key)
         if not plans:
             self.log(f"[perfect] menu: no plan for {key} (BLOK {sc} SPEED {sp} L-R {d})")
             return None
         # HP-SAME = 1 (modified trainer ROM): the game puts the formation out as a same-HP formation ($x512 = 1). Do the
         # same on 2P, and use only plans checked as a same-HP formation ("chars_even")
-        even = ram[self.BK_HPSAME] == 1
         if even:
             plans = [e for e in plans if not e.get("star_at") and not e.get("hurt_at") and self.char_ok(e, True)]
             if not plans:

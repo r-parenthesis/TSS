@@ -386,6 +386,7 @@ class PerfectPlayer:
         self.prep_stats = []     # 手順を始めたときの、待機位置からの距離（ドット）
         self.started_n = 0       # 始まった編隊の数（self.seq.spawns[1] の数で数える）
         self.prev_st = None      # 前のフレームの 2P の編隊の状態 $10D50A
+        self.prev_orb = (0, 0)   # 前のフレームの 2P のオーブの準備 $10D240 と残り $10D241
         self.agent_char = None   # 2P のキャラクター（$10D007）
         # かわしてから手順に戻る（--dodge。tss_dodge.py）
         self.dodge_table = None  # tss_dodge.DodgeTable（手順ごとの、かわしてよい時刻と方向）
@@ -445,7 +446,7 @@ class PerfectPlayer:
         return sc, d, (int(sp) if sp else base_speed)
 
     # --- デモ: 編隊を出す（tss_perfect.Env.start_script と同じ書き込み） --------------------------------
-    def _inject(self, key, entry, even=None):
+    def _inject(self, key, entry, even=None, orb=None):
         sc, d, speed = self.parse_key(key, self.lib["speed"])
         w = self.shim.u.mem_write
         for i in range(32):
@@ -464,6 +465,9 @@ class PerfectPlayer:
         for a in (0x50D, 0x50E, 0x50F, 0x510, 0x512, 0x240, 0x220):
             w(0x10D000 + a, b"\0")
         w(0x10D512, bytes([f512]))
+        if orb is not None:                     # オーブ入り: 印の付いたザコの orb + 1 匹目がオーブになる
+            w(0x10D240, b"\1")
+            w(0x10D241, bytes([orb]))
         w(0x10D509, bytes([sc]))
         w(0x10D50A, b"\0")
         w(0x10D50C, bytes([d]))
@@ -510,7 +514,8 @@ class PerfectPlayer:
                 if pr < self.LURE_NEXT_MIN_P:
                     break
                 for sp in (speed, speed - 1, speed + 1, speed - 2, speed + 2):
-                    key, entry = self.lookup(sc, d, sp, self.next_even(ram, sc, len(sp2) > self.started_n))
+                    key, entry = self.lookup(sc, d, sp, self.next_even(ram, sc, len(sp2) > self.started_n),
+                                             self.orb_k(sc, (ram[S2 + 0x240], ram[S2 + 0x241])))
                     if entry is not None:
                         gx, gy = entry.get("px", 0xB400), entry.get("py", 0x5800)
                         if self.parse_key(key, self.lib["speed"])[0] in self.SIDE_RULE:
@@ -657,6 +662,7 @@ class PerfectPlayer:
         ptr = struct.unpack(">I", ram[SCRIPT_PTR:SCRIPT_PTR + 4])[0]
         sc, d = ram[S2 + 0x509], ram[S2 + 0x50C]
         prev_st, self.prev_st = self.prev_st, ram[S2 + 0x50A]      # 毎フレーム覚える（手順の実行中も）
+        prev_orb, self.prev_orb = self.prev_orb, (ram[S2 + 0x240], ram[S2 + 0x241])
         self.agent_char = ram[S2 + 0x007]                            # 2P のキャラクター
 
         if self.active:
@@ -943,7 +949,9 @@ class PerfectPlayer:
             self.prep_last = None
             return None
         even = self.next_even(ram, sc, True)
-        key, entry = self.lookup(sc, d, ram[SPEED], even)
+        # オーブ: 始まりのフレームには、もう 1 組目が出て $x241 が減っていることがあるので、前のフレーム（状態 2）の値を使う
+        orb = self.orb_k(sc, prev_orb)
+        key, entry = self.lookup(sc, d, ram[SPEED], even, orb)
         if entry is None:
             if key is None:
                 if ram[SPEED] != self.lib["speed"]:
@@ -969,6 +977,9 @@ class PerfectPlayer:
                 return None
         if even:
             self.log(f"[perfect] formation {key}: same-HP formation ($x512 = 1): plans checked as one (chars_even)")
+        elif orb is not None:
+            self.log(f"[perfect] formation {key}: orb formation (K = {orb}: the orb is marked zako #{orb + 1}): "
+                     + ("a plan checked with the orb (orb_plans)" if entry.get("orb_k") is not None else "the normal plan, which also succeeds with the orb"))
         gx, gy = entry.get("px", 0xB400), entry.get("py", 0x5800)
         dist = max(abs(s.x - gx), abs(s.y - gy)) // DOT
         self.prep_stats.append(dist)
@@ -1027,9 +1038,28 @@ class PerfectPlayer:
         have = self.CHAR_SPEED.get(c)
         return have is None or have >= need
 
-    def lookup(self, sc, d, speed, even=False):
+    def orb_k(self, sc, orb):
+        """編隊が始まる前の (オーブの準備 $x240, 残り $x241) から、この編隊でオーブになる印のザコの番号 K（0 から）。
+        オーブが出ない（準備がない、または印の付いたザコが K 匹以下で、次の編隊へ持ち越す）なら None"""
+        if not orb or orb[0] != 1:
+            return None
+        marks = self.lib.get("orb_marks", {}).get(str(sc), 0)
+        return orb[1] if orb[1] < marks else None
+
+    def lookup(self, sc, d, speed, even=False, orb=None):
         """台本・向き・速さから (キー, 実際の対戦で使える手順)。手順がなければ (None, None)、
-        あっても使えるものがなければ (キー, None)。泡の特殊編隊 36〜39 は 32〜35 と同じ台本なので、その手順も使う"""
+        あっても使えるものがなければ (キー, None)。泡の特殊編隊 36〜39 は 32〜35 と同じ台本なので、その手順も使う。
+        orb: オーブ入りの編隊（K = 0〜3、orb_k）。オーブ入りで確かめた手順（"orb_plans"）を先に探し、なければ通常の手順を
+        使う。ただし、通常の手順がオーブ入りで失敗すると分かっているキャラクター（"orb_fail"）では使わない"""
+        if orb is not None and not even:
+            key = self.key_of(sc, d, speed)
+            entry = next((e for e in self.lib.get("orb_plans", {}).get(key, {}).get(str(orb), [])
+                          if not e.get("star_at") and not e.get("hurt_at") and self.char_ok(e)), None)
+            if entry is not None:
+                return key, entry
+            c = self.CHAR_ALIAS.get(self.agent_char, self.agent_char)
+            if c in self.lib.get("orb_fail", {}).get(key, {}).get(str(orb), []):
+                return key, None
         for sc_ in ([sc, sc - 4] if 36 <= sc <= 39 else [sc]):
             key = self.key_of(sc_, d, speed)
             plans = self.lib["plans"].get(key)
@@ -1116,7 +1146,8 @@ class PerfectPlayer:
                 break
             # 速さの見込みは、選ぶ瞬間に変わることがある。その速さの手順がなければ、近い速さの手順の待機位置を使う
             for sp in (speed, speed - 1, speed + 1, speed - 2, speed + 2, speed - 3, speed + 3):
-                key, entry = self.lookup(sc, pred["dir"], sp, self.next_even(ram, sc, len(sp2) > self.started_n))
+                key, entry = self.lookup(sc, pred["dir"], sp, self.next_even(ram, sc, len(sp2) > self.started_n),
+                                         self.orb_k(sc, (ram[S2 + 0x240], ram[S2 + 0x241])))
                 if entry is not None:
                     best = (key, entry, pr)
                     break
@@ -1317,16 +1348,28 @@ class PerfectPlayer:
             return None
         sc, sp, d, orb = ram[self.BK_SCRIPT], ram[self.BK_SPEED], ram[self.BK_LR] & 1, ram[self.BK_ORB]
         key = self.key_of(sc, d, sp)
-        if orb:
-            self.log(f"[perfect] menu: {key} with orb {orb} — plans are made without the orb (skip)")
+        even = ram[self.BK_HPSAME] == 1
+        # HOSHI（オーブ）= 1〜4: ゲームは $x240 = 1、$x241 = HOSHI − 1 にして出す（P ROM $02B948〜）。印の付いたザコの
+        # HOSHI 匹目がオーブになる。2P も同じにし、オーブ入りで確かめた手順（lookup の orb）を使う
+        k = self.orb_k(sc, (1, orb - 1)) if orb else None
+        if orb and even:
+            self.log(f"[perfect] menu: {key} with orb {orb} and HP-SAME 1 — no plans checked for both (skip)")
             return None
+        if k is not None:
+            key, entry = self.lookup(sc, d, sp, False, k)
+            if entry is None:
+                self.log(f"[perfect] menu: no usable plan for {key} with orb {orb} (BLOK {sc} SPEED {sp} L-R {d})")
+                return None
+            self._inject(key, entry, even=False, orb=k)
+            self.pending_start = (key, entry, s.frame)
+            self.log(f"[perfect] menu: BLOK {sc} SPEED {sp} L-R {d} HOSHI {orb} -> {key} (orb K = {k})")
+            return 0
         plans = self.lib["plans"].get(key)
         if not plans:
             self.log(f"[perfect] menu: no plan for {key} (BLOK {sc} SPEED {sp} L-R {d})")
             return None
         # HP-SAME = 1（改造したトレーナー ROM）: ゲームは体力がそろう編隊（$x512 = 1）として出す。2P も同じにし、
         # 体力がそろう編隊として確かめた手順（"chars_even"）だけを使う
-        even = ram[self.BK_HPSAME] == 1
         if even:
             plans = [e for e in plans if not e.get("star_at") and not e.get("hurt_at") and self.char_ok(e, True)]
             if not plans:
