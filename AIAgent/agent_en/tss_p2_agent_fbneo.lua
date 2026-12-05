@@ -366,7 +366,12 @@ end
 -- input (each joypad.set call clears the previous one, so pass everything once per frame;
 --       inputs not passed come from the person's pad as usual)
 -- ---------------------------------------------------------------------------
+local sent_bits = nil      -- input given to 2P on the previous frame (as bits); used for the SOCD check
+local socd_bad, socd_warned = 0, false
+
 local function put_action(inp, a)
+  sent_bits = (a.up and 1 or 0) + (a.down and 2 or 0) + (a.left and 4 or 0) + (a.right and 8 or 0)
+            + (a.fire and 16 or 0) + (a.bomb and 32 or 0)
   inp[CONFIG.btn_up] = a.up and true or false
   inp[CONFIG.btn_down] = a.down and true or false
   inp[CONFIG.btn_left] = a.left and true or false
@@ -405,7 +410,26 @@ end
 -- ---------------------------------------------------------------------------
 local log = CONFIG.log_file and io.open(CONFIG.log_file, "w") or nil
 
+-- FBNeo's SOCD handling (opposite directions held together; on by default) drops a direction for one frame when the input
+-- reverses at once, e.g. right to left. That changes the agent's input, so compare the 2P input the game received (BIOS $10FD9C)
+-- with the input given on the previous frame, and warn when they differ several times
+local function check_socd()
+  if sent_bits == nil then return end
+  local got = memory.readbyte(0x10FD9C) % 64
+  if got ~= sent_bits then
+    socd_bad = socd_bad + 1
+    if socd_bad >= 5 and not socd_warned then
+      socd_warned = true
+      print("[agent] warning: the input given to 2P differed from the input the game received " .. socd_bad .. " times.")
+      print("[agent] With FBNeo's SOCD on, an input that reverses direction at once is dropped.")
+      print("[agent] Choose \"P2 Disable SOCD\" in the menu Input > SOCD Settings (README_fbneo.md).")
+    end
+  end
+end
+
 local function on_frame()
+  check_socd()
+  sent_bits = nil
   local inp = {}
   local p1 = ADR.p1_obj
   local in_game = u8(p1 + OBJ.active) ~= 0

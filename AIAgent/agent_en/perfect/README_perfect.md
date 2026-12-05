@@ -1608,7 +1608,9 @@ formation. Formations 32–39 have no marks.
   the record `$x241` is already decremented, so K comes from the menu's HOSHI, `$10BA19`). (2) For the 1049 failing cases (key and K),
   candidates from existing plans shifted in time, plans of nearby speeds and mirrored plans of the other direction, checked from each
   character's start state. (3) A simulator search for the 51 cases still without one (found for 15). Candidates were checked for the 12
-  characters and picked by how many of the characters whose normal plan fails they cover: 1306 plans for 1037 cases.
+  (4) A second character 3 human record (`rec/20261205_145056.tssrec`; formations 1, 3 and 4 with an orb; 149 orb
+  perfects on the 1P side traced, 114 succeeded, 122 plans, 2026-12-05). Candidates were checked for the 12 characters and
+  picked by how many of the characters whose normal plan fails they cover: 1288 plans for 1040 cases.
 - MAME practice menu (character 3): 0/0 (HOSHI 3, a plan from the human record) and 4/1@14 (HOSHI 3, a plan made from speed 15) both
   got a perfect.
 
@@ -1618,5 +1620,6 @@ Number of (key, K) with no usable plan in an orb formation (of the 3328 cases wh
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | Normal plans only | 582 | 654 | 592 | 612 | 627 | 612 | 679 | 637 | 649 | 619 | 653 | 656 |
 | After adding orb plans | 37 | 47 | 35 | 39 | 40 | 41 | 47 | 37 | 43 | 41 | 57 | 48 |
+| After also adding the second human record (this version) | 24 | 29 | 29 | 28 | 32 | 30 | 32 | 27 | 28 | 29 | 37 | 37 |
 
-91 cases remain (55 with K = 0; formation 3: 24, 29: 22, 5: 12, 18: 8, 21: 7, ...); they are listed at the end of `orb_fail_list.md`.
+61 cases remain (31 with K = 0, 25 with K = 3; formation 29: 22, 5: 12, 18: 8, 21: 7, ...; none left for formations 1 and 3); they are listed at the end of `orb_fail_list.md`.

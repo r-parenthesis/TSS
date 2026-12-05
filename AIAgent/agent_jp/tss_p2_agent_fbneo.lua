@@ -366,7 +366,12 @@ end
 -- 入力（joypad.set は呼ぶたびに前の指定を消すので、1 フレームに 1 回、まとめて渡す。
 --       渡さなかった入力は、人のパッドの入力がそのまま使われる）
 -- ---------------------------------------------------------------------------
+local sent_bits = nil      -- 前のフレームに 2P へ渡した入力（ビットの値）。SOCD の確認に使う
+local socd_bad, socd_warned = 0, false
+
 local function put_action(inp, a)
+  sent_bits = (a.up and 1 or 0) + (a.down and 2 or 0) + (a.left and 4 or 0) + (a.right and 8 or 0)
+            + (a.fire and 16 or 0) + (a.bomb and 32 or 0)
   inp[CONFIG.btn_up] = a.up and true or false
   inp[CONFIG.btn_down] = a.down and true or false
   inp[CONFIG.btn_left] = a.left and true or false
@@ -405,7 +410,26 @@ end
 -- ---------------------------------------------------------------------------
 local log = CONFIG.log_file and io.open(CONFIG.log_file, "w") or nil
 
+-- FBNeo の SOCD（反対方向の同時押しの処理。既定で有効）は、右から左のように向きをすぐ反対へ変えると、
+-- その方向を 1 フレーム消す。エージェントの入力が変わってしまうので、ゲームが受け取った 2P の入力（BIOS の $10FD9C）と
+-- 前のフレームに渡した入力を比べ、違うことが何度もあれば知らせる
+local function check_socd()
+  if sent_bits == nil then return end
+  local got = memory.readbyte(0x10FD9C) % 64
+  if got ~= sent_bits then
+    socd_bad = socd_bad + 1
+    if socd_bad >= 5 and not socd_warned then
+      socd_warned = true
+      print("[agent] 注意: 2P に渡した入力が、ゲームに届いた入力と " .. socd_bad .. " 回違いました。")
+      print("[agent] FBNeo の SOCD が有効だと、向きをすぐ反対へ変えた入力が消えます。")
+      print("[agent] メニューの Input > SOCD Settings で「P2 Disable SOCD」を選んでください（README_fbneo.md）。")
+    end
+  end
+end
+
 local function on_frame()
+  check_socd()
+  sent_bits = nil
   local inp = {}
   local p1 = ADR.p1_obj
   local in_game = u8(p1 + OBJ.active) ~= 0

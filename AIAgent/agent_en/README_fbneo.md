@@ -19,6 +19,17 @@ start it with `--pipe`.
 Stop the script and Run it again to reconnect while Python keeps running.
 When Python is not reachable, the simple logic in Lua (`local_decide`) plays, and it reconnects every `py_retry` frames.
 
+## First: turn off FBNeo's SOCD (required)
+
+FBNeo has an "SOCD" feature for opposite directions held together, on by default (Last Input Priority 8 Way).
+With it on, when the input reverses direction at once (e.g. right to left), that direction is dropped for one frame
+(`interp` in `src/burn/devices/joyprocess.h`). The agent often reverses direction at once, so it cannot follow its plans
+(in the test record `20261205_151618.tssrec`, the input was changed on 207 of the 6674 frames where the AI drove 2P).
+
+Choose **"P2 Disable SOCD"** in the menu **Input > SOCD Settings** (FBNeo saves the setting).
+Also choose "P1 Disable SOCD" when the 1P side is driven by an AI or a script.
+If it runs with SOCD on, the Lua console shows "the input given to 2P differed from the input the game received ... times".
+
 ## Settings (CONFIG in Lua)
 
 The same items as the MAME version (`tss_p2_agent.lua`): `mode`, `versus`, `p1_cpu`, `randomize`, `autostart`, `log_file`,
@@ -48,5 +59,8 @@ There is no `py_host`, `py_port` or `py_timeout`.
 ## What has and has not been checked
 
 - RAM, registers, named pipes and input in FBNeo's Lua were checked with `fbneo_probe/tss_fbneo_probe.lua`.
-- The agent itself (`tss_p2_agent_fbneo.lua` and `--pipe`) has not yet been run on FBNeo. On the Python side, only receiving
-  states and replying was checked, with the pipe part replaced by a stand-in.
+- The agent itself (`tss_p2_agent_fbneo.lua` and `--pipe`) worked in a test play (`rec/20261205_151618.tssrec`, 2P Yan Yanyan):
+  19 of the 28 2P formations were perfect. SOCD was on at the time and changed some inputs.
+- From that record's states, running the simulator 1 to 10 game-logic passes ahead with the recorded input and comparing with the
+  record: where SOCD did not change the input, 398 of 403 matched. The 5 that did not are cases such as a formation starting during
+  slowdown, which also happen on MAME. The look-ahead works on FBNeo as it does on MAME.
