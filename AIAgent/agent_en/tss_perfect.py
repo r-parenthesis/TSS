@@ -33,6 +33,38 @@ S2 = 0xD000             # 2P-side values ($10D000-)
 GROUPS2 = 0xDD00        # 2P's formation group slots ($4D00(a4), $20 x 4)
 ZAKO_KINDS = (1, 2, 3)   # 1 zako / 2 bubble zako / 3 orb (an orb also counts as one of the formation)
 
+# Start formations the same way as a real match (2026-12-04).
+# In a real match the game sets the script state $x50A to 2 when it picks the next formation, and loads the script on the
+# next frame ($02AF42). It runs up to the first group within the load frame, so the script counter $x500 runs one step (the
+# speed value) behind the case where the formation is written into RAM (the demo). The first group moves the same, but the
+# groups after it come out one frame later. Plan frames are counted as in tss_perfect_play.PerfectPlayer (for a script whose
+# first wait is 0, the loaded state is plan frame 1; otherwise it is plan frame 0).
+# The written state (plan frame 0) is made identical to that state of a real match:
+#   first wait 0: the same as the state before loading = script position at the first group, counter = -speed (on the
+#     next frame the game puts out the first group and the counter becomes 0. Same for the special bubble formations 32-39,
+#     whose first group is empty; the game also puts out an object in slot 30 in the load frame)
+#   first wait not 0: the same as the loaded state = the same as the old write
+# In both cases $x512 = 0. $x512 is a flag set only for the first 8 formations when some conditions hold at the start of a
+# round ($x511 is the remaining count; P ROM $02ACC6, $02AE9E). While it is set, no bubble zako come out and all the zako
+# of a group get the same HP (docs/zako_and_blasts.md). The library plans are for normal formations.
+# Checked in the simulator for all scripts (0-39) x both directions x speeds 9, 14, 20: the 2P objects and formation values
+# match a start loaded by the game itself for 300 frames. False: the old write (the start the library plans were made with)
+NATURAL_START = True
+
+
+def script_start(wait0: int, script_ptr: int, speed: int, natural: Optional[bool] = None, even: bool = False):
+    """(script position, wait $x502, counter $x500, $x512) for writing a formation.
+    wait0: the first wait of the script (the word at its start). script_ptr: the script start (value in the $011666 table).
+    even: put it out as a same-HP formation ($x512 = 1; can be one of the first 8 formations of a round)"""
+    if natural is None:
+        natural = NATURAL_START
+    if not natural:
+        return script_ptr + 2, (wait0 * 8) & 0xFFFF, 0, int(even)
+    if wait0 == 0:
+        return script_ptr + 2, 0, (-speed) & 0xFFFF, int(even)
+    return script_ptr + 2, (wait0 * 8) & 0xFFFF, 0, int(even)
+
+
 
 def regs_of(u) -> Tuple[int, ...]:
     return (tuple(u.reg_read(r) & 0xFFFFFFFF for r in _DREGS) + tuple(u.reg_read(r) & 0xFFFFFFFF for r in _AREGS)
@@ -53,7 +85,8 @@ class Env:
         return bytes(self.sim.u.mem_read(0x100000, 0x10000)), regs_of(self.sim.u)
 
     def start_script(self, ram: bytes, script: int, direction: int, px: Optional[int] = None,
-                     py: Optional[int] = None, speed: Optional[int] = None, orb: Optional[int] = None) -> bytes:
+                     py: Optional[int] = None, speed: Optional[int] = None, orb: Optional[int] = None,
+                     even: bool = False) -> bytes:
         """orb: make it a formation with an orb. Of the zako marked "o" in the script, the orb-th (from 0) becomes the orb
         (after a warning the game sets $4240 = 1 and $4241 = random 0-3. P ROM $02AE88, $02B132)"""
         r = bytearray(ram)
@@ -64,12 +97,15 @@ class Env:
         for i in range(4):                       # 2P's shots (so that shots in flight do not hit the formation)
             r[0x5B00 + i * 0x100 + 0x28] = 0
         ptr = struct.unpack(">I", bytes(self.sim.u.mem_read(SCRIPT_TABLE + script * 4, 4)))[0]
-        wait = struct.unpack(">H", bytes(self.sim.u.mem_read(ptr, 2)))[0]
-        r[S2 + 0x502:S2 + 0x504] = struct.pack(">H", (wait * 8) & 0xFFFF)
-        r[S2 + 0x504:S2 + 0x508] = struct.pack(">I", ptr + 2)
-        r[S2 + 0x500:S2 + 0x502] = b"\0\0"
+        sp = speed if speed is not None else r[S2 + 0x50B]
+        wait0 = struct.unpack(">H", bytes(self.sim.u.mem_read(ptr, 2)))[0]
+        pos, wait8, counter, f512 = script_start(wait0, ptr, sp, even=even)
+        r[S2 + 0x502:S2 + 0x504] = struct.pack(">H", wait8)
+        r[S2 + 0x504:S2 + 0x508] = struct.pack(">I", pos)
+        r[S2 + 0x500:S2 + 0x502] = struct.pack(">H", counter)
         for a in (0x50D, 0x50E, 0x50F, 0x510, 0x512, 0x240, 0x220):
             r[S2 + a] = 0
+        r[S2 + 0x512] = f512
         if orb is not None:
             r[S2 + 0x240] = 1
             r[S2 + 0x241] = orb
