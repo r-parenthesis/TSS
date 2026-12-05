@@ -1494,8 +1494,22 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                     elif (MID_LOGIC_SKIP and st.regs is not None and ram is not None and ram[0x5928]
                           and not (FRAME_WAIT_PC[0] <= st.regs[17] <= FRAME_WAIT_PC[1])):
                         mid_skips += 1        # ゲームの処理の途中の局面: 考えずに前の入力のまま（MID_LOGIC_SKIP）
+                        if perfect is not None and hasattr(perfect, "latch_menu_c") and perfect.latch_menu_c(ram):
+                            try:
+                                pb = perfect.step(st)        # 練習メニューの C のフレーム: 考えないフレームでも、ここで編隊を出し直す
+                                if pb is not None:
+                                    bits = pb
+                            except Exception:
+                                pass
                     elif (conn.pending() if pipe else select.select([conn], [], [], 0)[0]):
                         skipped += 1          # 次の状態がもう届いている: 考えずに前の入力で追いつく
+                        if perfect is not None and hasattr(perfect, "latch_menu_c") and perfect.latch_menu_c(ram):
+                            try:
+                                pb = perfect.step(st)        # 練習メニューの C のフレーム: 考えないフレームでも、ここで編隊を出し直す
+                                if pb is not None:
+                                    bits = pb
+                            except Exception:
+                                pass
                     else:
                         # 考える処理で例外が出ても、止まらずに続ける（記録が途切れないように）。例外は 1 回目と 100 回ごとに表示する
                         try:

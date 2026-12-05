@@ -376,6 +376,7 @@ class PerfectPlayer:
     ZAKO_MODE = 0xBA40         # 0 AUTO（ふだん）/ 1 ZAKO（ZAKO TEST MODE。ザコの組だけ。編隊の処理は止まる）/ 2 BLOK
     BK_SCRIPT, BK_SPEED, BK_LR, BK_ORB = 0xBA16, 0xBA17, 0xBA18, 0xBA19
     BK_HPSAME = 0xBA1D         # 改造したトレーナー ROM の HP-SAME（1 で体力がそろう編隊として出す。元の ROM では使われない）
+    BK_NOFEVER = 0xBA1E        # 改造したトレーナー ROM の NOFEVER（1 でオーブを倒してもフィーバーがすぐ終わる。ログに出すだけ）
 
     def __init__(self, lib, demo=False, any_speed=False, keys=None, log=print, menu=False):
         self.lib, self.demo, self.any_speed, self.log = lib, demo, any_speed, log
@@ -453,6 +454,7 @@ class PerfectPlayer:
             w(0x103400 + i * 0x100 + 0x28, b"\0")
         for g in range(4):
             w(0x10DD00 + g * 0x20, b"\0")
+        w(0x10D00C, b"\0")                       # 組の数（P ROM $02B224 で +1、ザコを消す処理 $029BD4 で −1）。ザコを直接消すので 0 に戻す（残ると、編隊が終わっても待ち（$x50A = 4）にならない）
         for i in range(4):
             w(0x105B00 + i * 0x100 + 0x28, b"\0")
         # 実機と同じ開始（tss_perfect.NATURAL_START）: 最初の待ちが 0 の台本は「読み込む前の局面」として書き込み、
@@ -1339,6 +1341,12 @@ class PerfectPlayer:
         self.prep_last = goal
         return goal
 
+    def latch_menu_c(self, ram):
+        """考えないフレーム（処理の途中・追いつき）でも呼ぶ。練習メニューの C が押されたフレームなら True（呼んだ側はそのフレームで step を呼ぶ。
+        C は 1 フレームしか見えないので、処理落ちのときに見落とさないように。次のフレームに回すと、ゲームがもう編隊を始めていて、
+        出し直した編隊が終わらなくなる（$x50A が 1 のまま）ことがある）"""
+        return bool(self.menu and ram is not None and ram[self.ZAKO_MODE] == 2 and (ram[0xFD97] | ram[0xFD9D]) & 0x40)
+
     def _menu_step(self, s, ram, in_round):
         """練習メニュー（ZAKO = BLOK）: C が押されたら、選ばれた編隊を 2P 側へ出して手順を実演する"""
         self.menu_restore = False
@@ -1362,7 +1370,7 @@ class PerfectPlayer:
                 return None
             self._inject(key, entry, even=False, orb=k)
             self.pending_start = (key, entry, s.frame)
-            self.log(f"[perfect] menu: BLOK {sc} SPEED {sp} L-R {d} HOSHI {orb} -> {key} (orb K = {k})")
+            self.log(f"[perfect] menu: BLOK {sc} SPEED {sp} L-R {d} HOSHI {orb} NOFEVER {ram[self.BK_NOFEVER]} -> {key} (orb K = {k})")
             return 0
         plans = self.lib["plans"].get(key)
         if not plans:
@@ -2263,6 +2271,7 @@ class Practice1P:
             w(0x100000 + P1F + i * 0x100 + 0x28, b"\0")
         for g in range(4):
             w(0x10CD00 + g * 0x20, b"\0")
+        w(0x10C00C, b"\0")                       # 組の数（P ROM $02B224 で +1、ザコを消す処理 $029BD4 で −1）。ザコを直接消すので 0 に戻す（残ると、編隊が終わっても待ち（$x50A = 4）にならない）
         # 実機と同じ開始（tss_perfect.NATURAL_START）: 最初の待ちが 0 の台本は「読み込む前の局面」として書き込み、
         # 1 組目はゲームに出させる
         pos, wait8, counter, f512 = P.script_start(self.lib["script_waits"][sc], self.ptrs[sc], speed)

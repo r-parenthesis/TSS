@@ -1,4 +1,4 @@
-# Keys with no usable plan, per character (updated 2026-12-02)
+# Keys with no usable plan, per character (updated 2026-12-05)
 
 Results checked in the simulator for each character.
 The targets are 938 keys: formations 0-35, both directions, speeds 8-20.
@@ -11,7 +11,7 @@ The remaining keys of characters 5 and 9 were filled with plans made from record
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | 11-29 | 0 | - | 1 | 4 | 9 | - | 5 | 3 | 3 | - | 9 | 35 | 13 |
 | 12-01 | 0 | 0 | 0 | 0 | 0 | 8 | 0 | 0 | 0 | 15 | 0 | 0 | 0 |
-| now | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| 12-05 (rechecked with the 1P side cleared) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 0 |
 
 ## Character 3 (0 keys)
 
@@ -57,9 +57,9 @@ none
 
 none
 
-## Character 11 (0 keys)
+## Character 11 (3 keys)
 
-none
+24/1@8, 28/1@8, 29/1@16 (with the 1P side cleared in the start state, no plan reaches 2 of 3)
 
 ## Character 12 (0 keys)
 

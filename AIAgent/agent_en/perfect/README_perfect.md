@@ -218,6 +218,16 @@ ZAKO item of the practice MOD menu (C+D):
   Changed places: the C handling (P ROM `$02B92E`, `$02B966`), cursor range 0–3 → 0–4 (`$02B81E`, `$02B82C`), left/right handling (from
   `$02B87C` and `$02B8D8` to code placed in the unused display code at `$02BA78`–`$02BB13`), initialization (`$014E6E`, `$015C80`).
   In MAME, 21/0 put out with HP-SAME set to 1 through the menu input had HP 1 for all zako; with 0, HP 1, 3 and 4.
+- Further modified trainer ROM (2026-12-05, only `224-p1.p1` changed): a 6th item **NOFEVER** (`$10BA1E`) was added to the BLOK screen,
+  below HP-SAME, chosen the same way (D + up/down; right sets 1, left sets 0; 0 at start). With 1, destroying an orb sets the fever timer
+  (`$x252`) to 1 (originally 479–1739 F by Hit count; P ROM `$029B1E`). The fever start (the screen-stop effect, after which the orb's remains
+  turn into a blast) still runs as in the original, and the fever ends when the effect ends. The formation speed +3 and bubble zako becoming
+  normal zako (both decided when a formation is put out) no longer carry over to the next formation, so orb formations with bubble zako can be
+  tried one after another. Apart from the attacks sent during fever (to the other side), the 2P formation behaves the same.
+  Changed places: cursor range 0–4 → 0–5 (`$02B81E`, `$02B82C`), left/right and display handling (from `$02B87C`, `$02B8D8`, `$02BAA0` to code
+  placed at `$02BB14`–`$02BB9B`; this uses up that free space), the orb timer (`$029B1E`), initialization (`$014E6E`, `$015C80`).
+  MAME (2P character 3, 16/0@8 HOSHI 4): with NOFEVER 1 the timer peaked at 1 and the fever flag was set only for the 49 frames of the effect;
+  with NOFEVER 0, 1439 and 1738 F as before. All tries perfect (4/4).
 
 With --perfect-menu, when C is pressed on the screen with ZAKO set to BLOK, the agent reads the number, speed and direction, and using the library plan
 "number/direction@speed", respawns that formation on the 2P side (with the same start as when the plan was made, such as player position) and demonstrates it.
@@ -1611,15 +1621,28 @@ formation. Formations 32–39 have no marks.
   (4) A second character 3 human record (`rec/20261205_145056.tssrec`; formations 1, 3 and 4 with an orb; 149 orb
   perfects on the 1P side traced, 114 succeeded, 122 plans, 2026-12-05). Candidates were checked for the 12 characters and
   picked by how many of the characters whose normal plan fails they cover: 1288 plans for 1040 cases.
+  (5) Ten more character 3 human records (`rec/20261205_155922`, `161000`, `162514`, `163702`, `165015`, `165534`, `171005`,
+  `172027`, `173530`, `174551`; formations 16, 18, 21, 24, 28 and 29 with an orb) traced: 116 plans (perfects of an incomplete
+  formation, i.e. fewer zako than the most seen for the same script, are not used as models: three 28/1@20 in 172027). (6) For 16/0@8
+  (HOSHI 4), the normal plan plus one shot at the 11th (or 12th) zako (the 11th-zako one is 3/3 for all 12 characters).
+- **Start-state fix (2026-12-05)**: the simulator's start states (`base_state.tssrec`, `char_bases/`) had 2 zako left on the 1P side,
+  and an attack came to the 2P side around 118 F. It does not come in the practice menu, so plans whose chain was completed by that
+  attack's blast failed in MAME (this is why 16/0@8 HOSHI 4 ended 10/11). With the 1P field cleared, all candidates (about 6000), the
+  normal plans with an orb and the normal plans (no orb) were checked again, and `orb_plans`, `orb_fail` and `chars` were rebuilt.
+  For normal plans (no orb) almost only characters 11 and 12 were affected; of the 23 keys that lost their plan, 20 were filled with
+  another plan of the same key or a plan of a nearby speed (24/1@8, 28/1@8 and 29/1@16 remain for character 11; `no_plan_by_char.md`).
 - MAME practice menu (character 3): 0/0 (HOSHI 3, a plan from the human record) and 4/1@14 (HOSHI 3, a plan made from speed 15) both
-  got a perfect.
+  got a perfect. 16/0@8 (HOSHI 4, plan with the added shot): character 3 2/2, character 0 1/1 (4/4 in the NOFEVER 1 / 0 check).
 
 Number of (key, K) with no usable plan in an orb formation (of the 3328 cases where an orb appears, simulator):
 
 | Character | 3 | 1 | 2 | 4 | 5 | 6 | 7 | 8 | 9 | 10 (and 0) | 11 | 12 |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| Normal plans only | 582 | 654 | 592 | 612 | 627 | 612 | 679 | 637 | 649 | 619 | 653 | 656 |
+| Normal plans only (values of the recheck with the 1P side cleared) | 582 | 654 | 592 | 617 | 644 | 612 | 679 | 637 | 666 | 633 | 653 | 658 |
 | After adding orb plans | 37 | 47 | 35 | 39 | 40 | 41 | 47 | 37 | 43 | 41 | 57 | 48 |
-| After also adding the second human record (this version) | 24 | 29 | 29 | 28 | 32 | 30 | 32 | 27 | 28 | 29 | 37 | 37 |
+| After also adding the second human record | 24 | 29 | 29 | 28 | 32 | 30 | 32 | 27 | 28 | 29 | 37 | 37 |
+| Rechecked with the 1P side cleared, plus records 155922–174551 (this version) | 14 | 18 | 17 | 14 | 17 | 12 | 19 | 14 | 17 | 17 | 53 | 24 |
 
-61 cases remain (31 with K = 0, 25 with K = 3; formation 29: 22, 5: 12, 18: 8, 21: 7, ...; none left for formations 1 and 3); they are listed at the end of `orb_fail_list.md`.
+61 cases remain (31 with K = 0, 16 with K = 3, 9 with K = 1, 5 with K = 2; formation 29: 19, 21: 8, 4: 6, 5: 5, ...); they are listed at
+the end of `orb_fail_list.md` (Japanese only). Character 11 went up because many of its plans succeeded only thanks to the blast of the
+start state's attack (the added cases are mostly character 11 alone). 1190 plans for 1016 cases.

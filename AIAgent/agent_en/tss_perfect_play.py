@@ -376,6 +376,7 @@ class PerfectPlayer:
     ZAKO_MODE = 0xBA40         # 0 AUTO (normal) / 1 ZAKO (ZAKO TEST MODE; zako groups only, formation processing stops) / 2 BLOK
     BK_SCRIPT, BK_SPEED, BK_LR, BK_ORB = 0xBA16, 0xBA17, 0xBA18, 0xBA19
     BK_HPSAME = 0xBA1D         # HP-SAME of the modified trainer ROM (1: put out as a same-HP formation; unused in the original ROM)
+    BK_NOFEVER = 0xBA1E        # NOFEVER of the modified trainer ROM (1: fever ends at once after an orb is destroyed; only logged)
 
     def __init__(self, lib, demo=False, any_speed=False, keys=None, log=print, menu=False):
         self.lib, self.demo, self.any_speed, self.log = lib, demo, any_speed, log
@@ -453,6 +454,7 @@ class PerfectPlayer:
             w(0x103400 + i * 0x100 + 0x28, b"\0")
         for g in range(4):
             w(0x10DD00 + g * 0x20, b"\0")
+        w(0x10D00C, b"\0")                       # number of groups (+1 at P ROM $02B224, −1 in the zako removal $029BD4). The zako are erased directly, so reset it (if it stays, the side never returns to waiting, $x50A = 4)
         for i in range(4):
             w(0x105B00 + i * 0x100 + 0x28, b"\0")
         # Same start as a real match (tss_perfect.NATURAL_START): a script whose first wait is 0 is written as "the state
@@ -1343,6 +1345,12 @@ class PerfectPlayer:
         self.prep_last = goal
         return goal
 
+    def latch_menu_c(self, ram):
+        """Called also on frames that are not decided (mid-logic / catching up). True on a practice-menu C frame (the caller then calls step on
+        that frame). C is visible for one frame only, so it must not be missed during slowdown. Deferring it to the next frame lets the game
+        start the formation first, and the re-written formation can then never end ($x50A stays 1)"""
+        return bool(self.menu and ram is not None and ram[self.ZAKO_MODE] == 2 and (ram[0xFD97] | ram[0xFD9D]) & 0x40)
+
     def _menu_step(self, s, ram, in_round):
         """Practice menu (ZAKO = BLOK): when C is pressed, spawn the chosen formation on the 2P side and demonstrate the plan"""
         self.menu_restore = False
@@ -1366,7 +1374,7 @@ class PerfectPlayer:
                 return None
             self._inject(key, entry, even=False, orb=k)
             self.pending_start = (key, entry, s.frame)
-            self.log(f"[perfect] menu: BLOK {sc} SPEED {sp} L-R {d} HOSHI {orb} -> {key} (orb K = {k})")
+            self.log(f"[perfect] menu: BLOK {sc} SPEED {sp} L-R {d} HOSHI {orb} NOFEVER {ram[self.BK_NOFEVER]} -> {key} (orb K = {k})")
             return 0
         plans = self.lib["plans"].get(key)
         if not plans:
@@ -2267,6 +2275,7 @@ class Practice1P:
             w(0x100000 + P1F + i * 0x100 + 0x28, b"\0")
         for g in range(4):
             w(0x10CD00 + g * 0x20, b"\0")
+        w(0x10C00C, b"\0")                       # number of groups (+1 at P ROM $02B224, −1 in the zako removal $029BD4). The zako are erased directly, so reset it (if it stays, the side never returns to waiting, $x50A = 4)
         # Same start as a real match (tss_perfect.NATURAL_START): a script whose first wait is 0 is written as "the state
         # before loading", and the game puts out the first group
         pos, wait8, counter, f512 = P.script_start(self.lib["script_waits"][sc], self.ptrs[sc], speed)
