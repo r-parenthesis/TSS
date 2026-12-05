@@ -1494,8 +1494,22 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                     elif (MID_LOGIC_SKIP and st.regs is not None and ram is not None and ram[0x5928]
                           and not (FRAME_WAIT_PC[0] <= st.regs[17] <= FRAME_WAIT_PC[1])):
                         mid_skips += 1        # a state in the middle of the game's logic: keep the previous input (MID_LOGIC_SKIP)
+                        if perfect is not None and hasattr(perfect, "latch_menu_c") and perfect.latch_menu_c(ram):
+                            try:
+                                pb = perfect.step(st)        # practice-menu C frame: re-write the formation here even on a frame that is not decided
+                                if pb is not None:
+                                    bits = pb
+                            except Exception:
+                                pass
                     elif (conn.pending() if pipe else select.select([conn], [], [], 0)[0]):
                         skipped += 1          # the next state has already arrived: catch up with the previous input without thinking
+                        if perfect is not None and hasattr(perfect, "latch_menu_c") and perfect.latch_menu_c(ram):
+                            try:
+                                pb = perfect.step(st)        # practice-menu C frame: re-write the formation here even on a frame that is not decided
+                                if pb is not None:
+                                    bits = pb
+                            except Exception:
+                                pass
                     else:
                         # if the thinking code raises an exception, keep going (so the record is not interrupted). Exceptions are shown the 1st time and every 100th
                         try:
