@@ -1664,7 +1664,8 @@ Number of (key, K) with no usable plan in an orb formation (of the 3328 cases wh
 | Rechecked with the 1P side cleared, plus records 155922–174551 | 14 | 18 | 17 | 14 | 17 | 12 | 19 | 14 | 17 | 17 | 53 | 24 |
 | Plus the character 11 human records 192627 and 193647 | 14 | 17 | 16 | 12 | 14 | 11 | 17 | 13 | 14 | 14 | 37 | 17 |
 | Plus the character 11 human records 195446-201519 | 13 | 16 | 16 | 11 | 12 | 10 | 17 | 13 | 12 | 12 | 24 | 15 |
-| Plus the character 3 human records 211911 and 212937 (this version) | 11 | 14 | 15 | 9 | 10 | 8 | 16 | 11 | 11 | 10 | 24 | 15 |
+| Plus the character 3 human records 211911 and 212937 | 11 | 14 | 15 | 9 | 10 | 8 | 16 | 11 | 11 | 10 | 24 | 15 |
+| Plus the human records 214757 and 215819 with character switches (this version) | 9 | 14 | 13 | 9 | 10 | 8 | 14 | 10 | 11 | 10 | 23 | 14 |
 
 61 cases remain (31 with K = 0, 16 with K = 3, 9 with K = 1, 5 with K = 2; formation 29: 19, 21: 8, 4: 6, 5: 5, ...); they are listed at
 the end of `orb_fail_list.md` (Japanese only). Character 11 went up because many of its plans succeeded only thanks to the blast of the
@@ -1694,3 +1695,12 @@ formations on the 1P side with 4 perfects (one each of 29/0@16, @18, @19 and @20
 star coin pickups). Replayed from character 3's start state with the 1P side cleared, @20 and @18 became plans (@19 and @16 failed both
 the replay and the search). 29/0@20 HOSHI 1 is filled for 10 characters (1, 3-10) and 29/0@18 HOSHI 1 for 8 (1-6, 8, 10); both fail
 for characters 11 and 12. 32 cases still remain (each still lacks a plan for some character); 1226 plans for 1034 cases.
+
+**Human records with character switches (2026-12-05, `20261205_214757`, `20261205_215819`; 1P side, NOFEVER; the character was
+changed midway in the trainer ROM menu)**: 126 formations on the 1P side with 22 perfects (no perfects of incomplete formations; the two
+star coins were both taken after the formation's zako were gone). Each formation was replayed from the start state (1P side cleared) of
+the character used at that time (`$10C007`), giving 17 plans (the 5 that failed to replay were not found by the search either). After
+checking all characters, 7 plans were added. Filled: 13/0@8 HOSHI 2 (characters 2, 3, 8), 13/1@8 HOSHI 2 (7), 16/1@8 HOSHI 4 (2),
+16/1 HOSHI 4 (7, 11, 12) and 18/0@15 HOSHI 4 (3); every case the records targeted is now filled. 13/0@7 HOSHI 2 (outside the recheck
+range) also got a usable plan for characters 1-11. 27 cases remain (21 with K = 0, 4 with K = 3, one each with K = 1 and 2); 1233 plans for
+1035 cases.
