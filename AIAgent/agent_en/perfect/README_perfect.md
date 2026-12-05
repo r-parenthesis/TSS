@@ -1665,7 +1665,8 @@ Number of (key, K) with no usable plan in an orb formation (of the 3328 cases wh
 | Plus the character 11 human records 192627 and 193647 | 14 | 17 | 16 | 12 | 14 | 11 | 17 | 13 | 14 | 14 | 37 | 17 |
 | Plus the character 11 human records 195446-201519 | 13 | 16 | 16 | 11 | 12 | 10 | 17 | 13 | 12 | 12 | 24 | 15 |
 | Plus the character 3 human records 211911 and 212937 | 11 | 14 | 15 | 9 | 10 | 8 | 16 | 11 | 11 | 10 | 24 | 15 |
-| Plus the human records 214757 and 215819 with character switches (this version) | 9 | 14 | 13 | 9 | 10 | 8 | 14 | 10 | 11 | 10 | 23 | 14 |
+| Plus the human records 214757 and 215819 with character switches | 9 | 14 | 13 | 9 | 10 | 8 | 14 | 10 | 11 | 10 | 23 | 14 |
+| Plus the human records 220349 and 222711 (this version) | 9 | 13 | 12 | 9 | 10 | 8 | 12 | 10 | 11 | 10 | 17 | 13 |
 
 61 cases remain (31 with K = 0, 16 with K = 3, 9 with K = 1, 5 with K = 2; formation 29: 19, 21: 8, 4: 6, 5: 5, ...); they are listed at
 the end of `orb_fail_list.md` (Japanese only). Character 11 went up because many of its plans succeeded only thanks to the blast of the
@@ -1704,3 +1705,10 @@ checking all characters, 7 plans were added. Filled: 13/0@8 HOSHI 2 (characters 
 16/1 HOSHI 4 (7, 11, 12) and 18/0@15 HOSHI 4 (3); every case the records targeted is now filled. 13/0@7 HOSHI 2 (outside the recheck
 range) also got a usable plan for characters 1-11. 27 cases remain (21 with K = 0, 4 with K = 3, one each with K = 1 and 2); 1233 plans for
 1035 cases.
+
+**Human records (2026-12-05, `20261205_220349`, `20261205_222711`; 1P side, NOFEVER; characters 1, 2, 7, 11, 12)**: 87 formations on
+the 1P side with 37 perfects (no perfects of incomplete formations, no star coin pickups). All aimed at cases without plans; replayed from
+the start state of the character used, they gave 25 plans (the two 18/1@11 perfects of character 1 failed both the replay and the search).
+After checking all characters, 8 plans were added. Filled: 30/1@10 HOSHI 1-4 (character 11), 31/0@14 HOSHI 4 (11), 18/1@8 HOSHI 4
+(7, 11, 12), 18/1@11 HOSHI 4 (1 and 7; 1 is filled by the plan from character 7's record) and 21/1@19 HOSHI 1 (2); every targeted case is
+filled. 19 cases remain, all formation 29 HOSHI 1 (1241 plans for 1040 cases).
