@@ -1662,7 +1662,8 @@ Number of (key, K) with no usable plan in an orb formation (of the 3328 cases wh
 | After adding orb plans | 37 | 47 | 35 | 39 | 40 | 41 | 47 | 37 | 43 | 41 | 57 | 48 |
 | After also adding the second human record | 24 | 29 | 29 | 28 | 32 | 30 | 32 | 27 | 28 | 29 | 37 | 37 |
 | Rechecked with the 1P side cleared, plus records 155922–174551 | 14 | 18 | 17 | 14 | 17 | 12 | 19 | 14 | 17 | 17 | 53 | 24 |
-| Plus the character 11 human records 192627 and 193647 (this version) | 14 | 17 | 16 | 12 | 14 | 11 | 17 | 13 | 14 | 14 | 37 | 17 |
+| Plus the character 11 human records 192627 and 193647 | 14 | 17 | 16 | 12 | 14 | 11 | 17 | 13 | 14 | 14 | 37 | 17 |
+| Plus the character 11 human records 195446-201519 (this version) | 13 | 16 | 16 | 11 | 12 | 10 | 17 | 13 | 12 | 12 | 24 | 15 |
 
 61 cases remain (31 with K = 0, 16 with K = 3, 9 with K = 1, 5 with K = 2; formation 29: 19, 21: 8, 4: 6, 5: 5, ...); they are listed at
 the end of `orb_fail_list.md` (Japanese only). Character 11 went up because many of its plans succeeded only thanks to the blast of the
@@ -1677,4 +1678,12 @@ traced from character 11's start state with the 1P side cleared: 52 plans (27 (k
 `chars` of an added plan has only the values of the characters it fills (the plans other characters choose do not change; the results for all
 characters are in `chars_all`). Filled: 17 for character 11, 7 for character 12 (including 12/1 HOSHI 1, 2 and 4), and 1-3 for each other
 character (13/0@8 and 13/1@8 HOSHI 2 had no plan for any character). 43 cases remain (24 with K = 0, 10 with K = 3, 5 with K = 1, 4 with
-K = 2); 1211 plans for 1025 cases. 12/1@17 HOSHI 3 (2 perfects) could not be made into a plan: both tracing and the search failed.
+K = 2); 1211 plans for 1025 cases. 12/1@17 HOSHI 3 (2 perfects) could not be made into a plan: both tracing and the search failed (filled by the next records).
+
+**Character 11 human records, part 2 (2026-12-05, `20261205_195446`, `20261205_200510`, `20261205_201519`; 1P side, NOFEVER)**: 288
+formations with 57 perfects. A perfect of an incomplete formation (one 21/1) and perfects where a star coin was taken while zako of the
+formation were still there (`$10C510` = 1; all bubbles come off; one each of 18/0@11 HOSHI 4 and 21/0@20 HOSHI 1) were not used as models.
+Star coins were also checked in the earlier character 11 records (191847-193647); all other pickups were after the formation's zako were
+gone (no effect on the plans). 37 plans were checked for all characters and 13 were added: 13 cases filled for character 11, and 21/1@20
+HOSHI 1 filled for 9 characters. 32 cases remain (21 with K = 0, 7 with K = 3, 3 with K = 1, 1 with K = 2); 1224 plans for 1032 cases.
+Character 11's remaining 24 cases are formation 29 HOSHI 1 (17), 30/1@10 (4), and HOSHI 4 of 16/1, 18/1@8 and 31/0@14.
