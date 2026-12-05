@@ -1661,10 +1661,20 @@ Number of (key, K) with no usable plan in an orb formation (of the 3328 cases wh
 | Normal plans only (values of the recheck with the 1P side cleared) | 582 | 654 | 592 | 617 | 644 | 612 | 679 | 637 | 666 | 633 | 653 | 658 |
 | After adding orb plans | 37 | 47 | 35 | 39 | 40 | 41 | 47 | 37 | 43 | 41 | 57 | 48 |
 | After also adding the second human record | 24 | 29 | 29 | 28 | 32 | 30 | 32 | 27 | 28 | 29 | 37 | 37 |
-| Rechecked with the 1P side cleared, plus records 155922–174551 (this version) | 14 | 18 | 17 | 14 | 17 | 12 | 19 | 14 | 17 | 17 | 53 | 24 |
+| Rechecked with the 1P side cleared, plus records 155922–174551 | 14 | 18 | 17 | 14 | 17 | 12 | 19 | 14 | 17 | 17 | 53 | 24 |
+| Plus the character 11 human records 192627 and 193647 (this version) | 14 | 17 | 16 | 12 | 14 | 11 | 17 | 13 | 14 | 14 | 37 | 17 |
 
 61 cases remain (31 with K = 0, 16 with K = 3, 9 with K = 1, 5 with K = 2; formation 29: 19, 21: 8, 4: 6, 5: 5, ...); they are listed at
 the end of `orb_fail_list.md` (Japanese only). Character 11 went up because many of its plans succeeded only thanks to the blast of the
 start state's attack (the added cases are mostly character 11 alone). 1190 plans for 1016 cases.
 After adding the character 11 human record: character 11 is 54 (one more, because 29/1@16 HOSHI 1 is now counted), the others are
 unchanged; 1191 plans for 1017 cases.
+
+**Character 11 human records (2026-12-05, `20261205_192627` and `20261205_193647`; 1P side, NOFEVER)**: 183 formations, mostly orb
+formations with no plan for character 11, with 66 perfects (1P side; no perfects of incomplete formations). The orb-formation perfects were
+traced from character 11's start state with the 1P side cleared: 52 plans (27 (key, K)). They were checked for all characters, and for each
+(key, K) plans were picked greedily to fill the characters with no usable plan; 20 plans were appended to the end of the orb plans. The
+`chars` of an added plan has only the values of the characters it fills (the plans other characters choose do not change; the results for all
+characters are in `chars_all`). Filled: 17 for character 11, 7 for character 12 (including 12/1 HOSHI 1, 2 and 4), and 1-3 for each other
+character (13/0@8 and 13/1@8 HOSHI 2 had no plan for any character). 43 cases remain (24 with K = 0, 10 with K = 3, 5 with K = 1, 4 with
+K = 2); 1211 plans for 1025 cases. 12/1@17 HOSHI 3 (2 perfects) could not be made into a plan: both tracing and the search failed.
