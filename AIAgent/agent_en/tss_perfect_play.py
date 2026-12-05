@@ -457,6 +457,12 @@ class PerfectPlayer:
         w(0x10D00C, b"\0")                       # number of groups (+1 at P ROM $02B224, −1 in the zako removal $029BD4). The zako are erased directly, so reset it (if it stays, the side never returns to waiting, $x50A = 4)
         for i in range(4):
             w(0x105B00 + i * 0x100 + 0x28, b"\0")
+        # End the 2P chain (Hit count $10D8F1, boss-attack count $10D8F3, blast list $10D940- and its copy $10D900-,
+        # per-object hit marks $10D980-). The practice menu can start the next formation while the previous chain is still going;
+        # if the chain is left after the blasts are removed, new blasts continue it and the plan's result changes (2026-12-05: 29/0@17)
+        w(0x10D8F1, b"\0")
+        w(0x10D8F3, b"\0")
+        w(0x10D900, bytes(0xF4))
         # Same start as a real match (tss_perfect.NATURAL_START): a script whose first wait is 0 is written as "the state
         # before loading", and the game puts out the first group
         pos, wait8, counter, f512 = P.script_start(self.lib["script_waits"][sc], self.ptrs[sc], speed,
@@ -925,11 +931,7 @@ class PerfectPlayer:
             # This state with the writes is plan frame 0 (same as the "first group not out yet" state in a normal match). The input
             # returned here takes effect on frame 1, when the formation appears. Returning 0 drops the frame-1 input and leaves the
             # player one frame behind (2026-12-04)
-            self.pre_ctl = None
-            if self.PLAN_LEAD > 0:
-                self.pre_ctl = make_controller(entry, self.shim, demo=self.demo, robust=True)
-                return plan_bits(self.pre_ctl, 0)[0]
-            return 0
+            return self._pre_start(entry)
 
         # Normal: detect formation starts. When the game chooses the next formation it sets state 2 ($02AE98), and on the next frame loads the script and
         # sets state 0 ($02AF42). Scripts with initial wait 0 (70% of all) also spawn the first group within the loading frame, so
@@ -1374,8 +1376,9 @@ class PerfectPlayer:
                 return None
             self._inject(key, entry, even=False, orb=k)
             self.pending_start = (key, entry, s.frame)
+            b0 = self._pre_start(entry)
             self.log(f"[perfect] menu: BLOK {sc} SPEED {sp} L-R {d} HOSHI {orb} NOFEVER {ram[self.BK_NOFEVER]} -> {key} (orb K = {k})")
-            return 0
+            return b0
         plans = self.lib["plans"].get(key)
         if not plans:
             self.log(f"[perfect] menu: no plan for {key} (BLOK {sc} SPEED {sp} L-R {d})")
@@ -1391,8 +1394,30 @@ class PerfectPlayer:
         # the game also puts the same formation on the 2P side (when waiting), but respawn it here to get the same start as when the plan was made
         self._inject(key, entry, even=even)
         self.pending_start = (key, entry, s.frame)
+        b0 = self._pre_start(entry)
         self.log(f"[perfect] menu: BLOK {sc} SPEED {sp} L-R {d} HP-SAME {int(even)} -> {key}")
-        return 0
+        return b0
+
+    def _pre_start(self, entry):
+        """The input to return on the injected state (plan frame 0); it takes effect on the first frame of the formation.
+        Returning 0 drops the frame-1 input (2026-12-05: the practice menu dropped it, so plans such as
+        29/0@17 that are perfect in the simulator failed on MAME)"""
+        self.pre_ctl = None
+        if self.PLAN_LEAD <= 0:
+            return 0
+        self.pre_ctl = make_controller(entry, self.shim, demo=self.demo, robust=True)
+        # Decide the input on the state after the writes (ship position etc.); the received RAM is from before the writes
+        ram0 = self.shim.ram
+        r = bytearray(ram0)
+        for addr, data in self.shim.writes:
+            a = addr - 0x100000
+            if 0 <= a and a + len(data) <= len(r):
+                r[a:a + len(data)] = data
+        self.shim.ram = bytes(r)
+        try:
+            return plan_bits(self.pre_ctl, 0)[0]
+        finally:
+            self.shim.ram = ram0
 
     def _clean(self, ram):
         """Demo: remove reapers and sent attacks from 2P's field (the same formation-only situation as when the plan was made)"""
