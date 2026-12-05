@@ -1667,7 +1667,10 @@ Number of (key, K) with no usable plan in an orb formation (of the 3328 cases wh
 | Plus the character 3 human records 211911 and 212937 | 11 | 14 | 15 | 9 | 10 | 8 | 16 | 11 | 11 | 10 | 24 | 15 |
 | Plus the human records 214757 and 215819 with character switches | 9 | 14 | 13 | 9 | 10 | 8 | 14 | 10 | 11 | 10 | 23 | 14 |
 | Plus the human records 220349 and 222711 | 9 | 13 | 12 | 9 | 10 | 8 | 12 | 10 | 11 | 10 | 17 | 13 |
-| Plus the formation 29 HOSHI 1 search from other speeds (this version) | 7 | 12 | 10 | 7 | 8 | 7 | 11 | 9 | 10 | 9 | 15 | 11 |
+| Plus the formation 29 HOSHI 1 search from other speeds | 7 | 12 | 10 | 7 | 8 | 7 | 11 | 9 | 10 | 9 | 15 | 11 |
+| Plus the human record 235530 | 7 | 10 | 9 | 7 | 7 | 7 | 9 | 9 | 8 | 9 | 13 | 10 |
+| Plus character 2's human record 002755 | 7 | 10 | 8 | 7 | 7 | 7 | 9 | 9 | 8 | 9 | 13 | 10 |
+| Plus character 1's human record 002943 (this version) | 7 | 8 | 8 | 6 | 7 | 6 | 8 | 8 | 7 | 8 | 13 | 10 |
 
 61 cases remain (31 with K = 0, 16 with K = 3, 9 with K = 1, 5 with K = 2; formation 29: 19, 21: 8, 4: 6, 5: 5, ...); they are listed at
 the end of `orb_fail_list.md` (Japanese only). Character 11 went up because many of its plans succeeded only thanks to the blast of the
@@ -1727,3 +1730,22 @@ succeed with character 3 but fail for the characters still lacking a plan.
 The extra hit on the third zako (c) could almost never be scheduled by the re-planning (only twice, both failed); every successful plan
 is from (a) or (b). Extra hits on other indices did not succeed either. Nothing succeeded for 29/0@16-@18 or 29/1@15-@20.
 Still 19 cases (each still lacks a plan for some character); 1245 plans for 1041 cases.
+
+**Human record (2026-12-05, `20261205_235530`; 1P side, NOFEVER; formation 29/0 HOSHI 1, characters 1, 2, 7, 9, 11)**: 52 formations
+on the 1P side (82 including the 2P side) with 16 perfects (29/0@10, @11, @15, @16; no perfects of incomplete formations, no star coin pickups). Replayed
+from the start state of the character used, they gave 11 plans (character 2's 29/0@15 failed both the replay and the search). After
+checking all characters, 3 plans were added. Filled: 29/0@10 (characters 1, 11), 29/0@11 (1, 7, 9) and 29/0@16 (2, 5, 7, 9, 11, 12; no
+character had a plan there before. Character 1, whose record it is, succeeded only 1 of 3 times in the check and is not filled). Using the
+new 29/0@16 plan as a guide, 29/0@15-@20 were searched again, but only a 29/0@15 plan (which fails for character 2) was found.
+17 cases remain; 1248 plans for 1042 cases.
+
+**Character 2's human record (2026-12-06, `20261206_002755`; 1P side, NOFEVER; 29/0@15 HOSHI 1)**: 4 formations on the 1P side (6 including
+the 2P side) with 3 perfects (no perfects of incomplete formations, no star coin pickups). Replayed from character 2's start state, one
+became a plan (the other two failed both the replay and the search); it was checked on all characters and added. 29/0@15 HOSHI 1 is now
+filled for character 2 too (2 of 3 in the check), so every character has a plan for this key. 16 cases remain; 1249 plans for 1042 cases.
+
+**Character 1's human record (2026-12-06, `20261206_002943`; 1P side, NOFEVER; formation 29 HOSHI 1)**: 98 formations on the 1P side (153
+including the 2P side) with 3 perfects (one each of 29/0@16, 29/1@16 and 29/1@17; no perfects of incomplete formations, no star coin
+pickups). Replayed from character 1's start state, 29/0@16 and 29/1@17 became plans (29/1@16 failed both the replay and the search). After
+checking all characters, 2 plans were added: 29/0@16 (characters 1, 8) and 29/1@17, which had no plan for any character (1, 4, 6, 7, 9, 10).
+Still 16 cases; 1251 plans for 1043 cases.
