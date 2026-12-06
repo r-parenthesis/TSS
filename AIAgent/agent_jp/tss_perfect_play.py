@@ -476,6 +476,9 @@ class PerfectPlayer:
         if orb is not None:                     # オーブ入り: 印の付いたザコの orb + 1 匹目がオーブになる
             w(0x10D240, b"\1")
             w(0x10D241, bytes([orb]))
+        if self.DEMO_FEVER:                     # デモ: フィーバー中にする（泡の印のザコが普通のザコになる。タイマーは 1 フレームに 1 減る）
+            w(0x10D251, b"\1")
+            w(0x10D252, struct.pack(">H", 0x300))
         w(0x10D509, bytes([sc]))
         w(0x10D50A, b"\0")
         w(0x10D50C, bytes([d]))
@@ -523,7 +526,8 @@ class PerfectPlayer:
                     break
                 for sp in (speed, speed - 1, speed + 1, speed - 2, speed + 2):
                     key, entry = self.lookup(sc, d, sp, self.next_even(ram, sc, len(sp2) > self.started_n),
-                                             self.orb_k(sc, (ram[S2 + 0x240], ram[S2 + 0x241])))
+                                             self.orb_k(sc, (ram[S2 + 0x240], ram[S2 + 0x241])),
+                                             self.fever_formation(ram, sc, sp))
                     if entry is not None:
                         gx, gy = entry.get("px", 0xB400), entry.get("py", 0x5800)
                         if self.parse_key(key, self.lib["speed"])[0] in self.SIDE_RULE:
@@ -626,7 +630,9 @@ class PerfectPlayer:
         # 編隊 12: 泡の外し漏らしで分ける（tss_bubble12.Bubble12）。体力がそろう編隊には泡がないので使わない
         self.bubble12 = None
         self.cur_even = self.EVEN_PLANS and bool(ram[S2 + 0x512])
-        if self.BUBBLE12 and not self.cur_even and self.parse_key(key, self.lib["speed"])[0] == 12 and entry.get("bubble_pops"):
+        sc_, _, sp_ = self.parse_key(key, self.lib["speed"])
+        self.cur_fever = not self.cur_even and self.fever_formation(ram, sc_, sp_)
+        if self.BUBBLE12 and not self.cur_even and not self.cur_fever and sc_ == 12 and entry.get("bubble_pops"):
             from tss_bubble12 import Bubble12
             # 端に寄らない手順（edge_safe）で泡が残ったときに切り替える、これまでの手順（同じキー、このキャラクターで使えるもの）
             fb = next((e for e in self.lib["plans"].get(key, []) if not e.get("edge_safe") and not e.get("star_at")
@@ -925,6 +931,12 @@ class PerfectPlayer:
             self.demo_i += 1
             plans = self.lib["plans"][key]
             # うまくいかなかった編隊は、次に出すときライブラリの次の手順を使う
+            # --perfect-fever / --perfect-even: その編隊として確かめた手順（chars_fever / chars_even）だけを使う
+            if self.DEMO_FEVER or self.DEMO_EVEN:
+                sc_, d_, sp_ = self.parse_key(key, self.lib["speed"])
+                fev = self.DEMO_FEVER and not self.DEMO_EVEN and self.bubble_last(sc_, sp_) > 0
+                plans = [e for e in plans if not e.get("star_at") and not e.get("hurt_at")
+                         and self.char_ok(e, self.DEMO_EVEN, fev)] or plans
             entry = plans[self.fails.get(key, 0) % len(plans)]
             self._inject(key, entry)
             self.pending_start = (key, entry, s.frame)
@@ -955,7 +967,8 @@ class PerfectPlayer:
         even = self.next_even(ram, sc, True)
         # オーブ: 始まりのフレームには、もう 1 組目が出て $x241 が減っていることがあるので、前のフレーム（状態 2）の値を使う
         orb = self.orb_k(sc, prev_orb)
-        key, entry = self.lookup(sc, d, ram[SPEED], even, orb)
+        fever = not even and self.fever_formation(ram, sc, ram[SPEED])
+        key, entry = self.lookup(sc, d, ram[SPEED], even, orb, fever)
         if entry is None:
             if key is None:
                 if ram[SPEED] != self.lib["speed"]:
@@ -981,7 +994,13 @@ class PerfectPlayer:
                 return None
         if even:
             self.log(f"[perfect] formation {key}: same-HP formation ($x512 = 1): plans checked as one (chars_even)")
-        elif orb is not None:
+        elif fever and entry.get("orb_k") is None:
+            self.log(f"[perfect] formation {key}: fever (timer {self.fever_timer(ram)}): the bubble zako come as normal zako: "
+                     f"plans checked in fever (chars_fever)")
+        elif ram[S2 + 0x251] and self.bubble_last(sc, ram[SPEED]):
+            self.log(f"[perfect] formation {key}: fever ends (timer {self.fever_timer(ram)}) before the last bubble zako "
+                     f"comes (frame {self.bubble_last(sc, ram[SPEED])}): normal plans (chars)")
+        if orb is not None and not even:
             self.log(f"[perfect] formation {key}: orb formation (K = {orb}: the orb is marked zako #{orb + 1}): "
                      + ("a plan checked with the orb (orb_plans)" if entry.get("orb_k") is not None else "the normal plan, which also succeeds with the orb"))
         gx, gy = entry.get("px", 0xB400), entry.get("py", 0x5800)
@@ -1022,12 +1041,39 @@ class PerfectPlayer:
     # False: ふつうの編隊と同じ手順（"chars"）を使う
     EVEN_PLANS = True
     DEMO_EVEN = False          # デモ: 編隊を体力がそろう編隊として出す（tss_p2_agent.py --perfect-even）
+    DEMO_FEVER = False         # デモ: 編隊をフィーバー中に出す（tss_p2_agent.py --perfect-fever）
 
     # 同じ性能のキャラクター: キャラクター 0 は、キャラクター 10 で確かめた手順を使う
     #   （速さの表が同じ。シミュレーターで、キャラクター番号だけを 0 にして 40 キーを実行し、毎フレーム完全に同じだった）
     CHAR_ALIAS = {0: 10}
 
-    def char_ok(self, entry, even=False):
+    # フィーバー中（$x251 ≠ 0）に出たザコは、泡の印が付いていても普通の編隊ザコになる（P ROM $02B144〜、
+    # docs/zako_and_blasts.md）。泡を割って体力を減らす前提の手順は、そのままでは連爆が途切れることがある
+    # （テストプレイの F30455: フィーバー中、泡のない 5 匹目が早く倒れ、8 匹中 4 匹で途切れた）。泡ザコのある台本では、フィーバー中として
+    # 確かめた結果（"chars_fever"）で手順を選ぶ。ザコごとに出たときに決まるので、泡の印のザコが最後に出るフレーム
+    # （"bubble_last"、台本・速さごと）までフィーバーが続くときだけ。途中で終わるなら（泡ザコが混ざる）、ふつうの手順
+    FEVER_PLANS = True
+    FEVER_MARGIN = 2           # フィーバーのタイマーの余裕（フレーム）
+
+    @staticmethod
+    def fever_timer(ram):
+        return struct.unpack(">H", bytes(ram[S2 + 0x252:S2 + 0x254]))[0]
+
+    def bubble_last(self, sc, speed):
+        """台本 sc・速さ speed で、泡の印のザコが最後に出るフレーム（泡ザコのない台本は 0）"""
+        t = self.lib.get("bubble_last", {}).get(str(sc))
+        if not t:
+            return 0
+        return t.get(str(speed)) or max(t.values())
+
+    def fever_formation(self, ram, sc, speed):
+        """この編隊の泡の印のザコが、すべてフィーバー中に出る（普通のザコになる）か"""
+        if not self.FEVER_PLANS or ram is None or not ram[S2 + 0x251]:
+            return False
+        need = self.bubble_last(sc, speed)
+        return need > 0 and self.fever_timer(ram) >= need + self.FEVER_MARGIN
+
+    def char_ok(self, entry, even=False, fever=False):
         """2P のキャラクターで使える手順か。
         確かめたキャラクター（CHECKED_CHARS）: そのキャラクターの始めの状態で確かめて成功した手順だけ（"chars"）。
         確かめていないキャラクター（今はない。キャラクター 0 は 10 の結果を使う）: 手順を作ったときのキャラクターより
@@ -1036,7 +1082,12 @@ class PerfectPlayer:
         if entry.get("for_chars") and c not in entry["for_chars"]:
             return False                      # ほかのキャラクター用に足した手順
         if c in self.CHECKED_CHARS:
-            n = entry.get("chars_even" if even else "chars", {}).get(str(c))
+            if even:
+                n = entry.get("chars_even", {}).get(str(c))
+            elif fever and "chars_fever" in entry:
+                n = entry["chars_fever"].get(str(c))
+            else:
+                n = entry.get("chars", {}).get(str(c))
             return n is not None and n >= self.CHAR_MIN_OK
         need = entry.get("char_speed", self.BASE_CHAR_SPEED)
         have = self.CHAR_SPEED.get(c)
@@ -1050,11 +1101,12 @@ class PerfectPlayer:
         marks = self.lib.get("orb_marks", {}).get(str(sc), 0)
         return orb[1] if orb[1] < marks else None
 
-    def lookup(self, sc, d, speed, even=False, orb=None):
+    def lookup(self, sc, d, speed, even=False, orb=None, fever=False):
         """台本・向き・速さから (キー, 実際の対戦で使える手順)。手順がなければ (None, None)、
         あっても使えるものがなければ (キー, None)。泡の特殊編隊 36〜39 は 32〜35 と同じ台本なので、その手順も使う。
         orb: オーブ入りの編隊（K = 0〜3、orb_k）。オーブ入りで確かめた手順（"orb_plans"）を先に探し、なければ通常の手順を
-        使う。ただし、通常の手順がオーブ入りで失敗すると分かっているキャラクター（"orb_fail"）では使わない"""
+        使う。ただし、通常の手順がオーブ入りで失敗すると分かっているキャラクター（"orb_fail"）では使わない。
+        fever: 泡ザコが普通のザコとして出る（fever_formation）。フィーバー中として確かめた結果（"chars_fever"）で選ぶ"""
         if orb is not None and not even:
             key = self.key_of(sc, d, speed)
             entry = next((e for e in self.lib.get("orb_plans", {}).get(key, {}).get(str(orb), [])
@@ -1071,7 +1123,7 @@ class PerfectPlayer:
                 key = f"{sc_}/{d}"
                 plans = self.lib["plans"].get(key)
             if plans:
-                entry = next((e for e in plans if not e.get("star_at") and not e.get("hurt_at") and self.char_ok(e, even)), None)
+                entry = next((e for e in plans if not e.get("star_at") and not e.get("hurt_at") and self.char_ok(e, even, fever)), None)
                 return key, entry
         return None, None
 
@@ -1151,7 +1203,8 @@ class PerfectPlayer:
             # 速さの見込みは、選ぶ瞬間に変わることがある。その速さの手順がなければ、近い速さの手順の待機位置を使う
             for sp in (speed, speed - 1, speed + 1, speed - 2, speed + 2, speed - 3, speed + 3):
                 key, entry = self.lookup(sc, pred["dir"], sp, self.next_even(ram, sc, len(sp2) > self.started_n),
-                                         self.orb_k(sc, (ram[S2 + 0x240], ram[S2 + 0x241])))
+                                         self.orb_k(sc, (ram[S2 + 0x240], ram[S2 + 0x241])),
+                                         self.fever_formation(ram, sc, sp))
                 if entry is not None:
                     best = (key, entry, pr)
                     break
@@ -1386,12 +1439,20 @@ class PerfectPlayer:
             if not plans:
                 self.log(f"[perfect] menu: no usable plan for {key} as a same-HP formation (HP-SAME 1)")
                 return None
+        # フィーバー中: 泡ザコが普通のザコとして出るので、フィーバー中として確かめた手順（"chars_fever"）だけを使う
+        fever = not even and self.fever_formation(ram, sc, sp)
+        if fever:
+            plans = [e for e in plans if not e.get("star_at") and not e.get("hurt_at") and self.char_ok(e, False, True)]
+            if not plans:
+                self.log(f"[perfect] menu: no usable plan for {key} in fever (timer {self.fever_timer(ram)})")
+                return None
         entry = plans[self.fails.get(key, 0) % len(plans)]
         # ゲームも 2P 側に同じ編隊を入れるが（待っているとき）、手順を作ったときと同じ始まりにするため、こちらで出し直す
         self._inject(key, entry, even=even)
         self.pending_start = (key, entry, s.frame)
         b0 = self._pre_start(entry)
-        self.log(f"[perfect] menu: BLOK {sc} SPEED {sp} L-R {d} HP-SAME {int(even)} -> {key}")
+        self.log(f"[perfect] menu: BLOK {sc} SPEED {sp} L-R {d} HP-SAME {int(even)} -> {key}"
+                 + (f" (fever, timer {self.fever_timer(ram)}: chars_fever)" if fever else ""))
         return b0
 
     def _pre_start(self, entry):

@@ -4,6 +4,8 @@
 -- In a 1P vs CPU match, switch the 2P side (CPU) to "human"
 -- and control 2P with the input made by this script's decide().
 -- In versus mode (a match with a human on 2P), the AI also controls 2P if CONFIG.versus = true.
+-- With CONFIG.side = 1 the AI controls 1P, with "both" both sides (agent vs agent: connect a separate Python,
+-- possibly a different version, to 1P and 2P). 1P's state is sent in 2P's coordinates (X + $4800).
 --
 -- Usage:
 --   1) Start the Python side first:   python3 tss_p2_agent.py
@@ -25,7 +27,11 @@ local CONFIG = {
   versus     = true,   -- true: in versus mode (a match with a human on 2P) too, the AI controls 2P.
                        --       2P's pad input is overwritten by the AI's input (menus and character select can be operated with 2P's buttons)
                        --       false: do nothing in versus mode (a human controls 2P)
-  p1_cpu     = false,  -- true: let the game's CPU control 1P too (when collecting AI vs CPU unattended)
+  -- side controlled by the AI: 2 = 2P (as before) / 1 = 1P (2P stays the game's CPU) / "both" = 1P and 2P (AI vs AI)
+  --   The Python for 1P receives the state in the same form as 2P (X converted to X + $4800). RAM and registers are sent as is,
+  --   and the first M line tells it that it is on 1P (Python swaps 1P and 2P in its view. tss_side.py)
+  side       = 2,
+  p1_cpu     = false,  -- true: let the game's CPU control 1P too (when collecting AI vs CPU unattended. Not used when side is 1 or "both")
   randomize  = false,  -- true: change the random position at the start of every round (for collecting records).
                        --       With the same input the game proceeds exactly the same every time, so leaving CPU vs CPU or AI vs CPU
                        --       unattended records the same rounds over and over
@@ -33,12 +39,17 @@ local CONFIG = {
                        --       continue screens, to keep playing (when collecting unattended)
   log_file   = nil,    -- e.g. "agent_log.txt". nil: no log
   log_every  = 60,     -- log interval (frames)
+  result_file = nil,   -- e.g. "results.txt". At the end of every round, appends a line "frame 1P-life 2P-life winner (1P / 2P / draw) K.O.-type elapsed-frames"
+                       -- (for comparing versions in agent vs agent matches). Results are also printed to MAME's console
   -- button assignment (game-side meaning to be confirmed; assumes A=shot, B=bomb)
   btn_fire   = "P2 A",
   btn_bomb   = "P2 B",
+  btn_fire1  = "P1 A",  -- when the AI controls 1P
+  btn_bomb1  = "P1 B",
   -- connection with Python
   py_host    = "127.0.0.1",
-  py_port    = 5555,
+  py_port    = 5555,   -- port when the AI controls one side (side = 2 or 1). With side = "both", the port for 2P
+  py_port1   = 5556,   -- port for 1P with side = "both"
   py_timeout = 0.05,   -- maximum wait for a reply per frame (seconds, CPU time). If exceeded, the previous input is used
   py_retry   = 300,    -- when not connected, how many frames between reconnect attempts
   -- when to send RAM (the 64KB of $100000-$10FFFF) to Python. Used by Python's lookahead (tss_sim.py)
@@ -99,6 +110,18 @@ local OBJ = {
 }
 local P2_XOFS   = 0x4800        -- X offset of 2P's field
 local FIELD = { xmin = 0x5000 + P2_XOFS, xmax = 0x8800 + P2_XOFS, ymin = 0x5000, ymax = 0xA000 }
+
+-- per-side locations. 1P's object slots = 2P - $3400, 1P's per-player values = 2P - $1000.
+-- xadd: value added to X sent to Python (converts 1P's X to 2P's coordinates)
+local SIDES = {
+  [2] = { n = 2, obj = 0x105900, shots = 0x105B00, field = 0x103400, coin = 0x105300, v = 0x10D000,
+          joined = 0x10D0D1, xadd = 0, joy = ":edge:joy:JOY2", pre = "P2 " },
+  [1] = { n = 1, obj = 0x102500, shots = 0x102700, field = 0x100000, coin = 0x101F00, v = 0x10C000,
+          joined = 0x10C0D1, xadd = P2_XOFS, joy = ":edge:joy:JOY1", pre = "P1 " },
+}
+-- offsets inside the per-player values (ADR's p2_* - $10D000)
+local SV = { gauge = 0x088, gaugemax = 0x08A, charging = 0x084, bombs = 0x021, bombing = 0x030, bomblock = 0x031,
+             deathhp = 0x288, deathtrn = 0x28C, deathspd = 0x28E }
 -- coordinates: 128 = 1 dot. Y is larger toward the top.
 
 -- ---------------------------------------------------------------------------
@@ -108,6 +131,34 @@ local function u8(a)  return mem:read_u8(a)  end
 local function u16(a) return mem:read_u16(a) end
 local function s16(a) local v = mem:read_u16(a); if v >= 0x8000 then v = v - 0x10000 end; return v end
 local function u32(a) return mem:read_u32(a) end
+
+-- replay (when recording with MAME's -record): MAME's .inp holds pad input (including the input this Lua gives), but not the
+-- values this Lua writes to RAM (switching CPU to human, random positions, W lines). Without them the playback goes out of sync,
+-- so the writes are logged as "frame address value" lines to "<name>.inp.ram" in the same folder as the .inp.
+-- Playback: tss_replay.lua (README_replay.md)
+local replay_log = nil
+do
+  local ok, rec = pcall(function() return manager.options.entries["record"]:value() end)
+  if ok and rec and rec ~= "" then
+    local dir = manager.options.entries["input_directory"]:value()
+    local path = dir .. "/" .. rec .. ".ram"
+    replay_log = io.open(path, "w")
+    if replay_log then
+      replay_log:write("# tss_p2_agent.lua RAM writes for " .. rec .. " (frame address value)\n")
+      replay_log:flush()
+      print("[agent] replay: recording RAM writes to " .. path)
+    else
+      print("[agent] replay: WARNING: cannot open " .. path)
+    end
+  end
+end
+local function wr8(a, v)
+  mem:write_u8(a, v)
+  if replay_log then
+    replay_log:write(string.format("%d %d %d\n", machine.screens[":screen"]:frame_number(), a, v))
+    replay_log:flush()
+  end
+end
 
 -- hitbox of a sprite (relative to the object's position; nil if none)
 local function hitbox(obj)
@@ -127,42 +178,48 @@ end
 -- ---------------------------------------------------------------------------
 -- For boss-related objects (kinds 20-23), the recorded movement (+$68 / +$6A) sometimes does not match the actual movement
 -- (e.g. objects attached to the boss), so the movement is computed from the difference to the previous frame's position.
-local prev_pos = {}   -- slot number -> { x, y, kind }
-local prev_frame = -1
+-- each side keeps sd.prev_pos (slot number -> { x, y, kind }) and sd.prev_frame
 
-local function read_state()
-  local me = ADR.p2_obj
+local function read_state(sd)
+  sd = sd or SIDES[2]
+  local me, v = sd.obj, sd.v
+  local function vx(x) return (x + sd.xadd) & 0xFFFF end     -- convert to 2P's coordinates
   local s = {
     frame   = machine.screens[":screen"]:frame_number(),
     active  = u8(me + OBJ.active) ~= 0,
     ctrl    = u8(me + OBJ.ctrl),
-    x       = u16(me + OBJ.x),
+    x       = vx(u16(me + OBJ.x)),
     y       = u16(me + OBJ.y),
     slowed  = u8(me + OBJ.slowed) ~= 0,
     shots   = 0,
-    gauge     = u16(ADR.p2_gauge),
-    gauge_max = u16(ADR.p2_gaugemax),
-    charging  = u8(ADR.p2_charging) ~= 0,
-    bombs     = u8(ADR.p2_bombs),
-    bombing   = u8(ADR.p2_bombing) ~= 0,
-    bomb_lock = u8(ADR.p2_bomblock) ~= 0,
+    gauge     = u16(v + SV.gauge),
+    gauge_max = u16(v + SV.gaugemax),
+    charging  = u8(v + SV.charging) ~= 0,
+    bombs     = u8(v + SV.bombs),
+    bombing   = u8(v + SV.bombing) ~= 0,
+    bomb_lock = u8(v + SV.bomblock) ~= 0,
     objects = {},
   }
   s.level     = s.gauge // 0x1000       -- level if A is released now (0-3; 0 means no charged shot)
   s.level_max = s.gauge_max // 0x1000   -- maximum level that can be charged now
   for i = 0, 3 do
-    local o = ADR.p2_shots + i * 0x100
+    local o = sd.shots + i * 0x100
     if u8(o + OBJ.active) ~= 0 and u8(o + 0x68) ~= 0 then s.shots = s.shots + 1 end
   end
-  s.death_turn  = u16(ADR.p2_deathtrn)
-  s.death_speed = u16(ADR.p2_deathspd)
+  s.death_turn  = u16(v + SV.deathtrn)
+  s.death_speed = u16(v + SV.deathspd)
+  local prev_pos, prev_frame = sd.prev_pos or {}, sd.prev_frame or -1
   for i = 0, 29 do
-    local o = ADR.p2_field + i * 0x100
+    local o = sd.field + i * 0x100
     if u8(o + OBJ.active) ~= 0 then
       local kind = u8(o + OBJ.kind)
       local has_vel = (kind >= 1 and kind <= 3) or (kind >= 9 and kind <= 12)
       local dx, dy, heading, dtimer = 0, 0, 0, 0
-      local x, y = u16(o + OBJ.x), u16(o + OBJ.y)
+      local x, y = vx(u16(o + OBJ.x)), u16(o + OBJ.y)
+      -- an extra attack flying toward 1P (kind 12, +$90 = 1) is mirrored about its target X +$4A
+      -- (attacks enter 1P from the right and 2P from the left. Same as tss_side.py on the Python side)
+      local mirror = sd.xadd ~= 0 and kind == 12 and u8(o + 0x90) == 1 and u16(o + 0x4A) ~= 0
+      if mirror then x = (2 * u16(o + 0x4A) + sd.xadd - u16(o + OBJ.x)) & 0xFFFF end
       if kind >= 20 and kind <= 23 then
         local p = (s.frame == prev_frame + 1) and prev_pos[i] or nil
         if p and p.kind == kind then
@@ -171,6 +228,7 @@ local function read_state()
         end
       elseif has_vel then
         dx, dy = s16(o + OBJ.dx), s16(o + OBJ.dy)
+        if mirror then dx = -dx end
       elseif kind == 5 then
         -- reaper: compute movement per frame from heading +$D4 (one turn = $8000, 0 = right, counterclockwise) and speed
         heading = u16(o + 0xD4)
@@ -196,7 +254,8 @@ local function read_state()
     end
   end
   -- remember positions of boss-related objects for the next frame
-  prev_pos, prev_frame = {}, s.frame
+  prev_pos = {}
+  sd.prev_pos, sd.prev_frame = prev_pos, s.frame
   for _, o in ipairs(s.objects) do
     if o.kind >= 20 and o.kind <= 23 then prev_pos[o.slot] = { x = o.x, y = o.y, kind = o.kind } end
   end
@@ -225,11 +284,11 @@ local function read_state()
       table.insert(s.deaths, { x = o.x, y = o.y, hp = o.hp, dx = o.dx, dy = o.dy, heading = o.heading, box = o.box })
     end
   end
-  s.death_next_hp = u8(ADR.p2_deathhp)
+  s.death_next_hp = u8(v + SV.deathhp)
   -- coin
-  local c = ADR.p2_coin
+  local c = sd.coin
   if u8(c + OBJ.active) ~= 0 then
-    s.coin = { x = u16(c + OBJ.x), y = u16(c + OBJ.y), dy = s16(c + 0x0C), dx = s16(c + 0x0E),
+    s.coin = { x = vx(u16(c + OBJ.x)), y = u16(c + OBJ.y), dy = s16(c + 0x0C), dx = s16(c + 0x0E),
                state = u8(c + 0x40), face = u8(c + 0x65), type = u8(c + 0x63), bounces = u8(c + 0x62) }
   end
   return s
@@ -308,22 +367,25 @@ end
 --         frame: which S line (frame number) this replies to. If omitted, treated as a reply to the current frame
 --   All numbers are decimal. Coordinates are internal units (128 = 1 dot, Y larger toward the top).
 -- ---------------------------------------------------------------------------
-local sock, sock_ok, retry_wait = nil, false, 0
-local stats = { replies = 0, late = 0 }   -- late: number of times the reply for this frame did not arrive within py_timeout
-local rbuf = ""
-local last_action = {}
+-- One connection to Python per side controlled by the AI (new_conn).
+--   First sends "M <mode> <p1_cpu 0/1> <perfect_demo 0/1> <side>". With side = 1, Python swaps 1P and 2P in the received
+--   RAM and registers (older Python versions do not read side, so put tss_side_proxy.py in between for 1P)
+local function new_conn(port, sd)
+  return { port = port, sd = sd, sock = nil, ok = false, retry = 0, rbuf = "", last = {},
+           stats = { replies = 0, late = 0 } }   -- late: number of times the reply for this frame did not arrive within py_timeout
+end
 
-local function connect()
-  sock = emu.file("rw")
-  local err = sock:open("socket." .. CONFIG.py_host .. ":" .. CONFIG.py_port)
-  sock_ok = (err == nil)
-  if sock_ok then
-    rbuf = ""; print("[agent] connected to Python")
-    -- first announce the drive mode: M <mode> <p1_cpu 0/1>
-    pcall(function() sock:write(string.format("M %s %d %d\n", CONFIG.mode, CONFIG.p1_cpu and 1 or 0,
-                                                CONFIG.perfect_demo and 1 or 0)) end)
+local function connect(c)
+  c.sock = emu.file("rw")
+  local err = c.sock:open("socket." .. CONFIG.py_host .. ":" .. c.port)
+  c.ok = (err == nil)
+  if c.ok then
+    c.rbuf = ""; print(string.format("[agent] %dP: connected to Python (port %d)", c.sd.n, c.port))
+    pcall(function() c.sock:write(string.format("M %s %d %d %d\n", CONFIG.mode,
+                                                  (CONFIG.p1_cpu and c.sd.n == 2) and 1 or 0,
+                                                  CONFIG.perfect_demo and 1 or 0, c.sd.n)) end)
   else
-    sock = nil
+    c.sock = nil
   end
 end
 
@@ -368,79 +430,80 @@ local function decode(bits)
            fire = bits & 16 ~= 0, bomb = bits & 32 ~= 0 }
 end
 
-local function remote_decide(s)
-  if not sock_ok then
-    retry_wait = retry_wait - 1
-    if retry_wait <= 0 then retry_wait = CONFIG.py_retry; connect() end
-    if not sock_ok then return local_decide(s) end
+-- Read the received lines. W lines are applied, A lines go to c.last. Returns true if there is a reply to the current frame (frame)
+local function read_replies(c, frame)
+  local got_now = false
+  while true do
+    local nl = c.rbuf:find("\n")
+    if not nl then break end
+    local line = c.rbuf:sub(1, nl - 1); c.rbuf = c.rbuf:sub(nl + 1)
+    local wa, wv = line:match("^W%s+(%d+)%s+(%d+)")
+    if wa and CONFIG.perfect_demo then
+      wr8(tonumber(wa), tonumber(wv))      -- perfect demo: rewrites to spawn formations
+    end
+    local bits, fr = line:match("^A%s+(%d+)%s*(%d*)")
+    bits, fr = tonumber(bits), tonumber(fr)
+    if bits and frame then
+      c.last = decode(bits)
+      c.stats.replies = c.stats.replies + 1
+      if fr == nil or fr == frame then got_now = true end
+    end
   end
-  local ok = pcall(function() sock:write(encode(s)) end)
-  if not ok then sock_ok = false; return local_decide(s) end
-  -- The reply is "A <bits> <frame>". Read all replies that have arrived, including late old ones, and use the newest.
-  -- Return as soon as the reply for this frame arrives. After py_timeout, proceed with the newest reply so far
+  return got_now
+end
+
+local function ensure_conn(c)
+  if not c.ok then
+    c.retry = c.retry - 1
+    if c.retry <= 0 then c.retry = CONFIG.py_retry; connect(c) end
+  end
+  return c.ok
+end
+
+local function remote_decide(c, s)
+  if not ensure_conn(c) then return local_decide(s) end
+  local ok = pcall(function() c.sock:write(encode(s)) end)
+  if not ok then c.ok = false; return local_decide(s) end
+  -- Replies are "A <bits> <frame>". Read all replies that have arrived, including late old ones, and use the newest.
+  -- Return as soon as the reply for this frame arrives. After py_timeout, continue with the newest reply so far
   -- (using late replies one per frame would keep the delay forever).
   local t0 = os.clock()
   while true do
-    local d = sock:read(4096)
-    if d and #d > 0 then rbuf = rbuf .. d end
-    local got_now = false
-    while true do
-      local nl = rbuf:find("\n")
-      if not nl then break end
-      local line = rbuf:sub(1, nl - 1); rbuf = rbuf:sub(nl + 1)
-      local wa, wv = line:match("^W%s+(%d+)%s+(%d+)")
-      if wa and CONFIG.perfect_demo then
-        mem:write_u8(tonumber(wa), tonumber(wv))      -- perfect demo: rewrite to spawn a formation
-      end
-      local bits, fr = line:match("^A%s+(%d+)%s*(%d*)")
-      bits, fr = tonumber(bits), tonumber(fr)
-      if bits then
-        last_action = decode(bits)
-        stats.replies = stats.replies + 1
-        if fr == nil or fr == s.frame then got_now = true end
-      end
-    end
-    if got_now then return last_action end
-    if os.clock() - t0 > CONFIG.py_timeout then stats.late = stats.late + 1; return last_action end
+    local d = c.sock:read(4096)
+    if d and #d > 0 then c.rbuf = c.rbuf .. d end
+    if read_replies(c, s.frame) then return c.last end
+    if os.clock() - t0 > CONFIG.py_timeout then c.stats.late = c.stats.late + 1; return c.last end
   end
 end
 
-local decide = remote_decide
-
--- When the AI is not controlling 2P (for recording): only send the state, do not wait for a reply (waiting while Python looks ahead
+-- When the AI is not controlling the side (for recording): only send the state, do not wait for a reply (waiting while Python looks ahead
 -- would slow the game). Prefix an "X" line to tell Python to only record without deciding. W lines that have arrived are applied
-local function send_only(s)
-  if not sock_ok then
-    retry_wait = retry_wait - 1
-    if retry_wait <= 0 then retry_wait = CONFIG.py_retry; connect() end
-    if not sock_ok then return end
-  end
-  local ok = pcall(function() sock:write("X\n" .. encode(s)) end)
-  if not ok then sock_ok = false; return end
-  local d = sock:read(4096)
-  if d and #d > 0 then rbuf = rbuf .. d end
-  while true do
-    local nl = rbuf:find("\n")
-    if not nl then break end
-    local line = rbuf:sub(1, nl - 1); rbuf = rbuf:sub(nl + 1)
-    local wa, wv = line:match("^W%s+(%d+)%s+(%d+)")
-    if wa and CONFIG.perfect_demo then mem:write_u8(tonumber(wa), tonumber(wv)) end
-  end
+local function send_only(c, s)
+  if not ensure_conn(c) then return end
+  local ok = pcall(function() c.sock:write("X\n" .. encode(s)) end)
+  if not ok then c.ok = false; return end
+  local d = c.sock:read(4096)
+  if d and #d > 0 then c.rbuf = c.rbuf .. d end
+  read_replies(c, nil)
 end
 
 -- ---------------------------------------------------------------------------
 -- input output
 -- ---------------------------------------------------------------------------
-local JOY2 = ports[":edge:joy:JOY2"]
-local function set(field, v)
-  local f = JOY2.fields[field]
-  if f then f:set_value(v and 1 or 0) end
+local function apply(sd, a)
+  local port = ports[sd.joy]
+  local function set(field, v)
+    local f = port and port.fields[field]
+    if f then f:set_value(v and 1 or 0) end
+  end
+  set(sd.pre .. "Up", a.up); set(sd.pre .. "Down", a.down); set(sd.pre .. "Left", a.left); set(sd.pre .. "Right", a.right)
+  if sd.n == 2 then
+    set(CONFIG.btn_fire, a.fire); set(CONFIG.btn_bomb, a.bomb)
+  else
+    set(CONFIG.btn_fire1, a.fire); set(CONFIG.btn_bomb1, a.bomb)
+  end
 end
-local function apply(a)
-  set("P2 Up", a.up); set("P2 Down", a.down); set("P2 Left", a.left); set("P2 Right", a.right)
-  set(CONFIG.btn_fire, a.fire); set(CONFIG.btn_bomb, a.bomb)
-end
-local function release_all() apply({}) end
+local function release_all(sd) apply(sd, {}) end
 
 -- ---------------------------------------------------------------------------
 -- auto start (1P side)
@@ -473,58 +536,109 @@ local was_in_round = false
 local function randomize_round()
   local in_round = u8(ADR.p1_obj + OBJ.active) ~= 0 and u8(ADR.p2_obj + OBJ.active) ~= 0
   if in_round and not was_in_round then
-    mem:write_u8(0x10B924, math.random(0, 255))
+    wr8(0x10B924, math.random(0, 255))
     local a, b = math.random(0, 255), math.random(0, 255)
-    mem:write_u8(0x10C012, a); mem:write_u8(0x10D012, a)
-    mem:write_u8(0x10C013, b); mem:write_u8(0x10D013, b)
+    wr8(0x10C012, a); wr8(0x10D012, a)
+    wr8(0x10C013, b); wr8(0x10D013, b)
   end
   was_in_round = in_round
+end
+
+-- sides controlled by the AI, and the connection to each Python
+local ACTIVE = {}
+if CONFIG.side == "both" then
+  ACTIVE = { { sd = SIDES[1], conn = new_conn(CONFIG.py_port1, SIDES[1]) },
+             { sd = SIDES[2], conn = new_conn(CONFIG.py_port, SIDES[2]) } }
+elseif CONFIG.side == 1 then
+  ACTIVE = { { sd = SIDES[1], conn = new_conn(CONFIG.py_port, SIDES[1]) } }
+else
+  ACTIVE = { { sd = SIDES[2], conn = new_conn(CONFIG.py_port, SIDES[2]) } }
+end
+local p1_cpu = CONFIG.p1_cpu and CONFIG.side ~= 1 and CONFIG.side ~= "both"
+if CONFIG.p1_cpu and not p1_cpu then print("[agent] CONFIG.p1_cpu is not used because the AI controls 1P") end
+
+-- round results (life at $10C014 / $10D014: the side whose life became 0 at the end of the round lost)
+-- K.O. type ($10BB04: 0 NORMAL / 1 REVERSE / 2 EXTRA / 3 BOSS / 4 DEATH / 6 DOUBLE K.O. The top bit marks that +$6A of the
+-- object that hit was nonzero). Written on the frame a life becomes 0 and kept until the next K.O. (not reset at round start),
+-- so it is read at the end of the round. Elapsed time is in-game time from the start of the round (both players appeared) to
+-- the moment a life became 0 (difference of the game's logic step counter $10BB0A: slowdown frames and pauses are not counted).
+-- Seconds: 60 frames = 1 second
+local KO_NAMES = { [0] = "NORMAL ATTACK K.O.", [1] = "REVERSE ATTACK K.O.", [2] = "EXTRA ATTACK K.O.", [3] = "BOSS ATTACK K.O.",
+                   [4] = "DEATH K.O.", [6] = "DOUBLE K.O." }
+local res = { inr = false, t = 0, c0 = 0, tko = nil, l1 = 0, l2 = 0, n = { ["1P"] = 0, ["2P"] = 0, draw = 0 } }
+local function track_round()
+  local inr = u8(ADR.p1_obj + OBJ.active) ~= 0 and u8(ADR.p2_obj + OBJ.active) ~= 0
+  if inr then
+    res.l1, res.l2 = u8(0x10C014), u8(0x10D014)
+    res.t = res.t + 1
+    local c = u16(0x10BB0A)                  -- the game's logic step counter
+    if res.t == 1 then res.c0 = c end
+    if not res.tko and (res.l1 == 0 or res.l2 == 0) then res.tko = (c - res.c0) & 0xFFFF end
+  elseif res.inr and res.t >= 600 then     -- the RAM test at boot (short) is not counted
+    local w = (res.l1 == 0 and res.l2 > 0) and "2P" or ((res.l2 == 0 and res.l1 > 0) and "1P" or "draw")
+    res.n[w] = res.n[w] + 1
+    local fr = machine.screens[":screen"]:frame_number()
+    local ko = u8(0x10BB04) & 0x7F
+    local kname = KO_NAMES[ko] or string.format("K.O. type %d", ko)
+    local t = res.tko or ((u16(0x10BB0A) - res.c0) & 0xFFFF)
+    print(string.format("[agent] round over at frame %d: 1P life %d, 2P life %d -> %s, %s, in-game time %d frames = %.2f s  (1P %d / 2P %d / draw %d)",
+                        fr, res.l1, res.l2, w, kname, t, t / 60, res.n["1P"], res.n["2P"], res.n.draw))
+    if CONFIG.result_file then
+      local f = io.open(CONFIG.result_file, "a")
+      if f then f:write(string.format("%d %d %d %s %d %d\n", fr, res.l1, res.l2, w, ko, t)); f:close() end
+    end
+  end
+  if not inr then res.t, res.tko = 0, nil end
+  res.inr = inr
 end
 
 emu.register_frame_done(function()
   local p1 = ADR.p1_obj
   local in_game = u8(p1 + OBJ.active) ~= 0
+  track_round()
   if CONFIG.randomize then randomize_round() end
   if CONFIG.autostart then autostart(in_game) end
 
   -- let the game's CPU control 1P (rewrite only when the player is valid, so as not to break the RAM test at boot)
-  if CONFIG.p1_cpu and in_game and u8(p1 + OBJ.ctrl) == 1 then
-    mem:write_u8(p1 + OBJ.ctrl, 2)
+  if p1_cpu and in_game and u8(p1 + OBJ.ctrl) == 1 then
+    wr8(p1 + OBJ.ctrl, 2)
   end
 
-  local me = ADR.p2_obj
-  if CONFIG.mode == "record" then
-    -- record only: send the state every frame during a match (replies are not used)
-    if in_game and u8(me + OBJ.active) ~= 0 then decide(read_state()) end
-    return
-  end
+  for _, act in ipairs(ACTIVE) do
+    local sd, c = act.sd, act.conn
+    local me = sd.obj
+    if CONFIG.mode == "record" then
+      -- record only: send the state every frame during a match (replies are not used)
+      if in_game and u8(me + OBJ.active) ~= 0 then remote_decide(c, read_state(sd)) end
+    else
+      -- rewrite only when the player is valid and CPU, so as not to break the RAM test at boot
+      if u8(me + OBJ.active) ~= 0 and u8(me + OBJ.ctrl) == 2 then
+        wr8(me + OBJ.ctrl, 1)          -- CPU -> human
+        taken = taken + 1
+      end
 
-  -- rewrite only when 2P's player is valid and CPU, so as not to break the RAM test at boot
-  if u8(me + OBJ.active) ~= 0 and u8(me + OBJ.ctrl) == 2 then
-    mem:write_u8(me + OBJ.ctrl, 1)          -- CPU -> human
-    taken = taken + 1
-  end
-
-  -- The AI controls 2P when 2P is human (switched from CPU, or a human joined in versus mode).
-  -- Versus mode ($10D0D1 nonzero) only when CONFIG.versus is true
-  if u8(me + OBJ.active) ~= 0 and u8(me + OBJ.ctrl) == 1 and (u8(ADR.p2_joined) == 0 or CONFIG.versus) then
-    local s = read_state()
-    local a = decide(s)
-    apply(a)
-    if log and s.frame % CONFIG.log_every == 0 then
-      log:write(string.format("f=%d x=%04x y=%04x slowed=%s shots=%d gauge=%04x/%04x charging=%s bombs=%d bombing=%s boss=%s bshots=%d deaths=%d objs=%d in=%s%s%s%s%s%s late=%d\n",
-        s.frame, s.x, s.y, tostring(s.slowed), s.shots, s.gauge, s.gauge_max, tostring(s.charging), s.bombs, tostring(s.bombing),
-        s.boss and string.format("%04x,%04x,hp%d", s.boss.x, s.boss.y, s.boss.hp) or "-", #s.boss_shots, #s.deaths, #s.objects,
-        a.up and "U" or "-", a.down and "D" or "-", a.left and "L" or "-", a.right and "R" or "-",
-        a.fire and "F" or "-", a.bomb and "B" or "-", stats.late))
-      log:flush()
-    end
-  else
-    release_all()
-    -- Even when the AI is not controlling 2P (2P set to OFF via CTRL in the practice menu, a human joined on 2P, etc.),
-    -- keep sending the state during a match (so the record is not interrupted; reply input is not used)
-    if CONFIG.send_always and in_game then
-      send_only(read_state())
+      -- The AI controls the side when it is human (switched from CPU, or a human joined).
+      -- For 2P in versus mode ($10D0D1 nonzero), only when CONFIG.versus is true
+      if u8(me + OBJ.active) ~= 0 and u8(me + OBJ.ctrl) == 1 and (sd.n == 1 or u8(sd.joined) == 0 or CONFIG.versus) then
+        local s = read_state(sd)
+        local a = remote_decide(c, s)
+        apply(sd, a)
+        if log and s.frame % CONFIG.log_every == 0 then
+          log:write(string.format("%dP f=%d x=%04x y=%04x slowed=%s shots=%d gauge=%04x/%04x charging=%s bombs=%d bombing=%s boss=%s bshots=%d deaths=%d objs=%d in=%s%s%s%s%s%s late=%d\n",
+            sd.n, s.frame, s.x, s.y, tostring(s.slowed), s.shots, s.gauge, s.gauge_max, tostring(s.charging), s.bombs, tostring(s.bombing),
+            s.boss and string.format("%04x,%04x,hp%d", s.boss.x, s.boss.y, s.boss.hp) or "-", #s.boss_shots, #s.deaths, #s.objects,
+            a.up and "U" or "-", a.down and "D" or "-", a.left and "L" or "-", a.right and "R" or "-",
+            a.fire and "F" or "-", a.bomb and "B" or "-", c.stats.late))
+          log:flush()
+        end
+      else
+        release_all(sd)
+        -- Even when the AI is not controlling the side (set to OFF via CTRL in the practice menu, a human joined, etc.),
+        -- keep sending the state during a match (so the record is not interrupted; reply input is not used)
+        if CONFIG.send_always and in_game then
+          send_only(c, read_state(sd))
+        end
+      end
     end
   end
 end)

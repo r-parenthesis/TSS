@@ -93,7 +93,7 @@ class Env:
 
     def start_script(self, ram: bytes, script: int, direction: int, px: Optional[int] = None,
                      py: Optional[int] = None, speed: Optional[int] = None, orb: Optional[int] = None,
-                     even: bool = False) -> bytes:
+                     even: bool = False, fever: bool = False) -> bytes:
         """orb: オーブ入りの編隊にする。台本で「o」の印のあるザコのうち、orb 番目（0 から）をオーブにする
         （ゲームは警告の後、$4240 = 1、$4241 = 0〜3 の乱数にして出す。P ROM $02AE88・$02B132）"""
         r = bytearray(ram)
@@ -116,6 +116,9 @@ class Env:
         if orb is not None:
             r[S2 + 0x240] = 1
             r[S2 + 0x241] = orb
+        if fever:                                # フィーバー中（$4251 ≠ 0）：泡の印のザコが、普通のザコになる
+            r[S2 + 0x251] = 1
+            r[S2 + 0x252:S2 + 0x254] = struct.pack(">H", 0x300)
         r[S2 + 0x509] = script
         r[S2 + 0x50A] = 0
         r[S2 + 0x50C] = direction

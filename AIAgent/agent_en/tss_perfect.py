@@ -96,7 +96,7 @@ class Env:
 
     def start_script(self, ram: bytes, script: int, direction: int, px: Optional[int] = None,
                      py: Optional[int] = None, speed: Optional[int] = None, orb: Optional[int] = None,
-                     even: bool = False) -> bytes:
+                     even: bool = False, fever: bool = False) -> bytes:
         """orb: make it a formation with an orb. Of the zako marked "o" in the script, the orb-th (from 0) becomes the orb
         (after a warning the game sets $4240 = 1 and $4241 = random 0-3. P ROM $02AE88, $02B132)"""
         r = bytearray(ram)
@@ -119,6 +119,9 @@ class Env:
         if orb is not None:
             r[S2 + 0x240] = 1
             r[S2 + 0x241] = orb
+        if fever:                                # in fever ($4251 != 0): bubble-marked zako become normal zako
+            r[S2 + 0x251] = 1
+            r[S2 + 0x252:S2 + 0x254] = struct.pack(">H", 0x300)
         r[S2 + 0x509] = script
         r[S2 + 0x50A] = 0
         r[S2 + 0x50C] = direction

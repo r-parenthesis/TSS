@@ -476,6 +476,9 @@ class PerfectPlayer:
         if orb is not None:                     # orb formation: the marked zako number orb + 1 becomes the orb
             w(0x10D240, b"\1")
             w(0x10D241, bytes([orb]))
+        if self.DEMO_FEVER:                     # demo: make it fever (bubble-marked zako become normal zako; the timer decreases by 1 per frame)
+            w(0x10D251, b"\1")
+            w(0x10D252, struct.pack(">H", 0x300))
         w(0x10D509, bytes([sc]))
         w(0x10D50A, b"\0")
         w(0x10D50C, bytes([d]))
@@ -523,7 +526,8 @@ class PerfectPlayer:
                     break
                 for sp in (speed, speed - 1, speed + 1, speed - 2, speed + 2):
                     key, entry = self.lookup(sc, d, sp, self.next_even(ram, sc, len(sp2) > self.started_n),
-                                             self.orb_k(sc, (ram[S2 + 0x240], ram[S2 + 0x241])))
+                                             self.orb_k(sc, (ram[S2 + 0x240], ram[S2 + 0x241])),
+                                             self.fever_formation(ram, sc, sp))
                     if entry is not None:
                         gx, gy = entry.get("px", 0xB400), entry.get("py", 0x5800)
                         if self.parse_key(key, self.lib["speed"])[0] in self.SIDE_RULE:
@@ -626,7 +630,9 @@ class PerfectPlayer:
         # formation 12: split by missed bubbles (tss_bubble12.Bubble12). Not used for same-HP formations, which have no bubbles
         self.bubble12 = None
         self.cur_even = self.EVEN_PLANS and bool(ram[S2 + 0x512])
-        if self.BUBBLE12 and not self.cur_even and self.parse_key(key, self.lib["speed"])[0] == 12 and entry.get("bubble_pops"):
+        sc_, _, sp_ = self.parse_key(key, self.lib["speed"])
+        self.cur_fever = not self.cur_even and self.fever_formation(ram, sc_, sp_)
+        if self.BUBBLE12 and not self.cur_even and not self.cur_fever and sc_ == 12 and entry.get("bubble_pops"):
             from tss_bubble12 import Bubble12
             # earlier plans (same key, usable by this character) to switch to when a bubble remains with a plan that does not move to the edge (edge_safe)
             fb = next((e for e in self.lib["plans"].get(key, []) if not e.get("edge_safe") and not e.get("star_at")
@@ -925,6 +931,12 @@ class PerfectPlayer:
             self.demo_i += 1
             plans = self.lib["plans"][key]
             # for formations that did not work, use the next plan in the library next time
+            # --perfect-fever / --perfect-even: use only plans checked as such formations (chars_fever / chars_even)
+            if self.DEMO_FEVER or self.DEMO_EVEN:
+                sc_, d_, sp_ = self.parse_key(key, self.lib["speed"])
+                fev = self.DEMO_FEVER and not self.DEMO_EVEN and self.bubble_last(sc_, sp_) > 0
+                plans = [e for e in plans if not e.get("star_at") and not e.get("hurt_at")
+                         and self.char_ok(e, self.DEMO_EVEN, fev)] or plans
             entry = plans[self.fails.get(key, 0) % len(plans)]
             self._inject(key, entry)
             self.pending_start = (key, entry, s.frame)
@@ -956,7 +968,8 @@ class PerfectPlayer:
         even = self.next_even(ram, sc, True)
         # orb: on the start frame the first group may already be out and $x241 decremented, so use the previous frame (state 2)
         orb = self.orb_k(sc, prev_orb)
-        key, entry = self.lookup(sc, d, ram[SPEED], even, orb)
+        fever = not even and self.fever_formation(ram, sc, ram[SPEED])
+        key, entry = self.lookup(sc, d, ram[SPEED], even, orb, fever)
         if entry is None:
             if key is None:
                 if ram[SPEED] != self.lib["speed"]:
@@ -982,7 +995,13 @@ class PerfectPlayer:
                 return None
         if even:
             self.log(f"[perfect] formation {key}: same-HP formation ($x512 = 1): plans checked as one (chars_even)")
-        elif orb is not None:
+        elif fever and entry.get("orb_k") is None:
+            self.log(f"[perfect] formation {key}: fever (timer {self.fever_timer(ram)}): the bubble zako come as normal zako: "
+                     f"plans checked in fever (chars_fever)")
+        elif ram[S2 + 0x251] and self.bubble_last(sc, ram[SPEED]):
+            self.log(f"[perfect] formation {key}: fever ends (timer {self.fever_timer(ram)}) before the last bubble zako "
+                     f"comes (frame {self.bubble_last(sc, ram[SPEED])}): normal plans (chars)")
+        if orb is not None and not even:
             self.log(f"[perfect] formation {key}: orb formation (K = {orb}: the orb is marked zako #{orb + 1}): "
                      + ("a plan checked with the orb (orb_plans)" if entry.get("orb_k") is not None else "the normal plan, which also succeeds with the orb"))
         gx, gy = entry.get("px", 0xB400), entry.get("py", 0x5800)
@@ -1024,12 +1043,40 @@ class PerfectPlayer:
     # result checked as such a formation ("chars_even"). False: use the same plans as a normal formation ("chars")
     EVEN_PLANS = True
     DEMO_EVEN = False          # demo: put formations out as same-HP formations (tss_p2_agent.py --perfect-even)
+    DEMO_FEVER = False         # demo: put formations out in fever (tss_p2_agent.py --perfect-fever)
 
     # characters with the same performance: character 0 uses plans checked with character 10
     #   (same speed table. In the simulator, running 40 keys with only the character number set to 0 was identical every frame)
     CHAR_ALIAS = {0: 10}
 
-    def char_ok(self, entry, even=False):
+    # Zako that appear in fever ($x251 != 0) become normal formation zako even with the bubble mark (P ROM $02B144-,
+    # docs/zako_and_blasts.md). A plan that relies on popping bubbles to lower HP may then break its chain
+    # (test play F30455: in fever, the bubbleless 5th zako died early and the chain stopped at 4 of 8). For scripts with
+    # bubble zako, choose plans by the results checked in fever ("chars_fever"). This is decided per zako when it appears,
+    # so only when fever lasts until the frame the last bubble-marked zako appears ("bubble_last", per script and speed).
+    # If it ends earlier (bubble zako are mixed in), use the normal plans
+    FEVER_PLANS = True
+    FEVER_MARGIN = 2           # margin of the fever timer (frames)
+
+    @staticmethod
+    def fever_timer(ram):
+        return struct.unpack(">H", bytes(ram[S2 + 0x252:S2 + 0x254]))[0]
+
+    def bubble_last(self, sc, speed):
+        """the frame the last bubble-marked zako appears in script sc at speed speed (0 for scripts without bubble zako)"""
+        t = self.lib.get("bubble_last", {}).get(str(sc))
+        if not t:
+            return 0
+        return t.get(str(speed)) or max(t.values())
+
+    def fever_formation(self, ram, sc, speed):
+        """whether all bubble-marked zako of this formation appear in fever (and become normal zako)"""
+        if not self.FEVER_PLANS or ram is None or not ram[S2 + 0x251]:
+            return False
+        need = self.bubble_last(sc, speed)
+        return need > 0 and self.fever_timer(ram) >= need + self.FEVER_MARGIN
+
+    def char_ok(self, entry, even=False, fever=False):
         """Whether a plan is usable by 2P's character.
         Checked characters (CHECKED_CHARS): only plans checked and successful from that character's starting state ("chars").
         Characters not checked (none now; character 0 uses the results of 10): not used if the player is slower than the character
@@ -1038,7 +1085,12 @@ class PerfectPlayer:
         if entry.get("for_chars") and c not in entry["for_chars"]:
             return False                      # a plan added for other characters
         if c in self.CHECKED_CHARS:
-            n = entry.get("chars_even" if even else "chars", {}).get(str(c))
+            if even:
+                n = entry.get("chars_even", {}).get(str(c))
+            elif fever and "chars_fever" in entry:
+                n = entry["chars_fever"].get(str(c))
+            else:
+                n = entry.get("chars", {}).get(str(c))
             return n is not None and n >= self.CHAR_MIN_OK
         need = entry.get("char_speed", self.BASE_CHAR_SPEED)
         have = self.CHAR_SPEED.get(c)
@@ -1053,11 +1105,12 @@ class PerfectPlayer:
         marks = self.lib.get("orb_marks", {}).get(str(sc), 0)
         return orb[1] if orb[1] < marks else None
 
-    def lookup(self, sc, d, speed, even=False, orb=None):
+    def lookup(self, sc, d, speed, even=False, orb=None, fever=False):
         """(key, plan usable in actual matches) from script, direction and speed. (None, None) if there is no plan,
         (key, None) if there are plans but none usable. Special bubble formations 36-39 use the same scripts as 32-35, so their plans are used too.
         orb: orb formation (K = 0-3, orb_k). Plans checked with the orb ("orb_plans") are looked up first; otherwise the normal plan is
-        used, but not for characters whose normal plan is known to fail with the orb ("orb_fail")"""
+        used, but not for characters whose normal plan is known to fail with the orb ("orb_fail").
+        fever: the bubble zako come as normal zako (fever_formation). Choose by the results checked in fever ("chars_fever")"""
         if orb is not None and not even:
             key = self.key_of(sc, d, speed)
             entry = next((e for e in self.lib.get("orb_plans", {}).get(key, {}).get(str(orb), [])
@@ -1074,7 +1127,7 @@ class PerfectPlayer:
                 key = f"{sc_}/{d}"
                 plans = self.lib["plans"].get(key)
             if plans:
-                entry = next((e for e in plans if not e.get("star_at") and not e.get("hurt_at") and self.char_ok(e, even)), None)
+                entry = next((e for e in plans if not e.get("star_at") and not e.get("hurt_at") and self.char_ok(e, even, fever)), None)
                 return key, entry
         return None, None
 
@@ -1155,7 +1208,8 @@ class PerfectPlayer:
             # the expected speed may change at the moment of choosing. If there is no plan for that speed, use the waiting position of a plan at a nearby speed
             for sp in (speed, speed - 1, speed + 1, speed - 2, speed + 2, speed - 3, speed + 3):
                 key, entry = self.lookup(sc, pred["dir"], sp, self.next_even(ram, sc, len(sp2) > self.started_n),
-                                         self.orb_k(sc, (ram[S2 + 0x240], ram[S2 + 0x241])))
+                                         self.orb_k(sc, (ram[S2 + 0x240], ram[S2 + 0x241])),
+                                         self.fever_formation(ram, sc, sp))
                 if entry is not None:
                     best = (key, entry, pr)
                     break
@@ -1390,12 +1444,20 @@ class PerfectPlayer:
             if not plans:
                 self.log(f"[perfect] menu: no usable plan for {key} as a same-HP formation (HP-SAME 1)")
                 return None
+        # in fever: bubble zako come as normal zako, so use only plans checked in fever ("chars_fever")
+        fever = not even and self.fever_formation(ram, sc, sp)
+        if fever:
+            plans = [e for e in plans if not e.get("star_at") and not e.get("hurt_at") and self.char_ok(e, False, True)]
+            if not plans:
+                self.log(f"[perfect] menu: no usable plan for {key} in fever (timer {self.fever_timer(ram)})")
+                return None
         entry = plans[self.fails.get(key, 0) % len(plans)]
         # the game also puts the same formation on the 2P side (when waiting), but respawn it here to get the same start as when the plan was made
         self._inject(key, entry, even=even)
         self.pending_start = (key, entry, s.frame)
         b0 = self._pre_start(entry)
-        self.log(f"[perfect] menu: BLOK {sc} SPEED {sp} L-R {d} HP-SAME {int(even)} -> {key}")
+        self.log(f"[perfect] menu: BLOK {sc} SPEED {sp} L-R {d} HP-SAME {int(even)} -> {key}"
+                 + (f" (fever, timer {self.fever_timer(ram)}: chars_fever)" if fever else ""))
         return b0
 
     def _pre_start(self, entry):

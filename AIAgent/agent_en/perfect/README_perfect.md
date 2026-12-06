@@ -1618,10 +1618,69 @@ Keys (of 938) where the plan the agent picks succeeds in a same-HP formation (si
   (the other keys and the normal-formation demos of character 11 succeed).
 - In one run of 12/1@11 no blast happened without being hit (cause not checked).
 
+### Plans in fever (`chars_fever`, 2026-12-05)
+
+Zako that appear in fever (`$10D251` != 0) become normal formation zako even with the bubble mark (bit 4) (P ROM `$02B144`-,
+`docs/zako_and_blasts.md`). In fever, a plan that relies on popping bubbles to lower HP sees zako die in a different order
+or at different times, and its chain may break (test play F30455: in fever, the bubbleless 5th zako died early and the
+chain stopped at 4 of 8).
+
+- Scripts with bubble-marked zako: 4, 6, 10-13, 15, 18, 20, 21, 25, 28-39 (23 scripts, 496 keys). Other scripts are not affected by fever.
+- Whether a zako is a bubble zako is decided when it appears (the fever timer `$10D252` decreases by 1 per frame; in the
+  simulator, a zako did not become a bubble zako when fever ended after it appeared). The frame the last bubble-marked zako
+  appears was measured per script and speed and stored as `bubble_last` (script -> speed -> frame) in the library (the
+  longest is frame 208 for 21 at speed 8; 4, 12, 20, 25 and 28 are frame 1).
+
+**Agent behavior** (`PerfectPlayer.FEVER_PLANS`)
+- When a formation starts in fever with at least `bubble_last` + 2 (`FEVER_MARGIN`) left on the timer (`fever_formation`),
+  plans are chosen by each plan's `"chars_fever"` (results checked in fever; same form as `"chars"`).
+  The log shows `fever (timer N): the bubble zako come as normal zako: plans checked in fever (chars_fever)`.
+- When fever ends midway (bubble zako are mixed in), the normal plans (`"chars"`) are used and the log shows
+  `fever ends ... before the last bubble zako comes`.
+- Same-HP formations (`chars_even`) take precedence. For orb formations, the orb plans (`orb_plans`, not checked in fever)
+  are searched first as before.
+- Moving ahead to the next formation's waiting position and the practice menu (ZAKO = BLOK) choose the same way. The check
+  for missed bubbles in formation 12 (`tss_bubble12`) is not used in fever.
+- `FEVER_PLANS = False` uses the normal plans as before.
+- Demo: `tss_p2_agent.py --perfect-demo --perfect-fever` puts out formations in fever (`$x251` = 1, timer `$x252` = `$300`)
+  and chooses plans usable by `chars_fever` (`Env.start_script(..., fever=True)` writes the same). The `--perfect-even`
+  demo now also chooses only from plans usable by `chars_even`.
+
+**How it was checked**: all plans of the 496 keys were checked in fever from the start states of the 12 characters (2 or
+more of 3 starts; for character 3 also the late start; with the run-time shot target check `_filter_fire`; same as for
+same-HP formations). For the 19 keys / 66 pairs with no successful plan, time-shifted plans of the same key and plans of
+nearby speeds were tried, and 19 plans were added to 19 keys (`source: "fever"`, `fever_from`. They are appended to the
+end of each key's plans and have no `chars_even`, so the choice in normal and same-HP formations does not change; this
+was confirmed in the simulator for all characters and keys). 5 of them are based on plans that were for other characters
+(`for_chars`), added without the restriction (3 with unchanged timing).
+
+Keys where the plan the agent chooses succeeds in fever (of the 496 keys with bubble zako, simulator):
+
+| Character | Before (normal plans as they were) | Re-chosen by `chars_fever` | After adding 19 plans (this version) |
+|---|---|---|---|
+| 1 | 417 | 490 | 496 |
+| 2 | 414 | 485 | 496 |
+| 3 | 430 | 493 | 496 |
+| 4 | 422 | 492 | 496 |
+| 5 | 419 | 491 | 496 |
+| 6 | 425 | 493 | 496 |
+| 7 | 420 | 486 | 496 |
+| 8 | 416 | 494 | 496 |
+| 9 | 417 | 488 | 496 |
+| 10 (and 0) | 426 | 492 | 496 |
+| 11 | 420 | 490 | 496 |
+| 12 | 419 | 492 | 496 |
+
+- The earlier plans that fail in fever were mostly in formations 12, 29, 21 and 18.
+
+**MAME demo** (`--perfect-fever`, character 3, the plan the agent picks; all keys whose earlier plan fails in fever):
+12/0 6/6, 18/0 6/6, 28/1 6/6, 21/0 5/5, 29/1@14 (added plan) 4/4, 15/0@18 (added plan) 5/5, 20/0@16 5/5 (2 round-overs
+not counted). In the record (13541 of 17062 frames in fever), no bubble zako appeared.
+
 ### When adding new plans
 
 - Plans made with `tss_perfect.py`, `tss_plan_tool.py` and others are made with the new start (a normal formation).
-- New plans have no `"chars_even"`, so they are not used in same-HP formations.
+- New plans have no `"chars_even"`, so they are not used in same-HP formations. They also have no `"chars_fever"`, so in fever they are chosen by `"chars"`.
 - Character 3 also does not use a plan without "3" in "chars". `tss_char_check.py run --chars 3` checks from
   `perfect/char_bases/base_c3.tssrec` (this time "3" was taken from `perfect/base_state.tssrec`).
 
