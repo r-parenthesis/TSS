@@ -42,7 +42,9 @@ Protocol (one line at a time, newline separated, numbers in decimal):
         R 65536      (when Lua's CONFIG.send_ram condition holds. The 64KB of RAM follows right after this line)
         C <d0>..<d7> <a0>..<a6> <sp> <sr> <pc>   (same time as R. The 18 68000 registers. Used for lookahead)
         E
-        M <mode> <p1_cpu 0/1>   (once at connection. Lua's CONFIG.mode and p1_cpu)
+        M <mode> <p1_cpu 0/1> <perfect_demo 0/1> <side 1/2>
+                (once at connection. Lua's CONFIG.mode, p1_cpu, perfect_demo, and the side this connection controls.
+                 With side = 1, 1P and 2P of the received RAM and registers are swapped. README_side.md)
     Python -> MAME
         A <bits> <frame>   bits: 1=up 2=down 4=left 8=right 16=shot 32=bomb. frame: which S this replies to
 
@@ -72,6 +74,7 @@ and are only reset at round start.
 Boxes (ylo..xhi) are relative to the object's position.
 """
 import argparse
+from tss_side import swap_ram, swap_regs, swap_addr
 import math
 import tss_speeds as SPD
 import socket
@@ -1391,6 +1394,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
         ram = None
         regs = None
         mode, p1_cpu = "agent", False
+        side = 2                  # side driven by the Lua (5th field of the M line). With 1, 1P and 2P of RAM and registers are swapped
         rec = None
         bits = 0
         skipped = decided = errors = bad = mid_skips = 0
@@ -1402,8 +1406,9 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
             from tss_record import RecordWriter, new_path
             path = new_path(record_dir)
             print(f"[agent] recording to {path}", file=sys.stderr)
+            # with side = 1 too, the swapped view (2P's form) is recorded. Swapping twice gives the original (tss_side.swap_ram)
             return RecordWriter(path, {"mode": mode, "p1_cpu": p1_cpu, "start": time.strftime("%Y-%m-%d %H:%M:%S"),
-                                       "agent": type(agent).__name__})
+                                       "agent": type(agent).__name__, "side": side})
         try:
             while True:
                 raw = f.readline()
@@ -1417,7 +1422,11 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                     mode = p[1]
                     p1_cpu = len(p) > 2 and p[2] == "1"
                     lua_demo = len(p) > 3 and p[3] == "1"
-                    print(f"[agent] mode={mode} p1_cpu={p1_cpu} perfect_demo(lua)={lua_demo}", file=sys.stderr)
+                    side = 1 if len(p) > 4 and p[4] == "1" else 2
+                    print(f"[agent] mode={mode} p1_cpu={p1_cpu} perfect_demo(lua)={lua_demo} side={side}P", file=sys.stderr)
+                    if side == 1 and perfect is not None and perfect.demo:
+                        print("[agent] WARNING: --perfect-demo / --perfect-menu / --practice-1p work only on 2P"
+                              " (on 1P the writes that spawn formations do not match)", file=sys.stderr)
                     if perfect is not None and perfect.demo and not lua_demo:
                         print("[agent] WARNING: --perfect-demo / --perfect-menu / --practice-1p is set but Lua's CONFIG.perfect_demo is false. "
                               "The writes that spawn formations will not be made", file=sys.stderr)
@@ -1441,9 +1450,13 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                         if not more:
                             break
                         ram += more
+                    if side == 1 and len(ram) == 0x10000:
+                        ram = swap_ram(ram)       # 1P: view with 1P and 2P swapped (the agent plays as if it were 2P)
                 elif line.startswith("C "):
                     try:
                         regs = tuple(int(v) for v in line.split()[1:19])
+                        if side == 1:
+                            regs = swap_regs(regs)
                     except ValueError:
                         regs = None
                 elif line == "E":
@@ -1543,7 +1556,8 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                     if perfect is not None:
                         for addr, data in perfect.pop_writes():
                             for i, v in enumerate(data):
-                                f.write(b"W %d %d\n" % (addr + i, v))
+                                a = addr + i if side == 2 else swap_addr(addr + i)
+                                f.write(b"W %d %d\n" % (a, v))
                     if not nodecide or pipe:
                         # FBNeo's Lua cannot read without waiting, so also answer X states with an A line (Lua reads up to it and ignores the input)
                         f.write(b"A %d %d\n" % (bits, st.frame))

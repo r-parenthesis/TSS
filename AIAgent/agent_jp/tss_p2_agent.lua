@@ -4,6 +4,8 @@
 -- 1P vs CPU の対戦で、2P側（CPU）を「人間扱い」に切り替え、
 -- このスクリプトの decide() が作る入力で 2P を操作します。
 -- 対戦モード（2P に人が参加した対戦）でも、CONFIG.versus = true なら 2P を AI が操作します。
+-- CONFIG.side = 1 なら 1P 側を、"both" なら両方を AI が操作します（エージェント同士の対戦。1P と 2P に別の
+-- Python（違う版でもよい）をつなぐ）。1P 側の状態は、2P 側と同じ座標（X + $4800）に直して送ります。
 --
 -- 使い方:
 --   1) 先に Python 側を起動:   python3 tss_p2_agent.py
@@ -25,7 +27,11 @@ local CONFIG = {
   versus     = true,   -- true: 対戦モード（2P に人が参加している対戦）でも、2P を AI が操作する。
                        --       2P のパッドの入力は AI の入力で上書きされる（メニューやキャラ選びは 2P のボタンで操作できる）
                        --       false: 対戦モードでは何もしない（2P は人が操作する）
-  p1_cpu     = false,  -- true: 1P もゲームの CPU に操作させる（AI 対 CPU を放っておいて集めるとき）
+  -- AI が操作する側: 2 = 2P（今までどおり） / 1 = 1P（2P はゲームの CPU のまま） / "both" = 1P と 2P の両方（AI 同士の対戦）
+  --   1P 側の Python には、2P 側と同じ形の状態を送る（座標は X + $4800 に直す）。RAM とレジスタはそのまま送り、
+  --   最初の M の行で 1P 側だと知らせる（Python 側で 1P と 2P を入れ替えて見る。tss_side.py）
+  side       = 2,
+  p1_cpu     = false,  -- true: 1P もゲームの CPU に操作させる（AI 対 CPU を放っておいて集めるとき。side が 1 か "both" のときは使わない）
   randomize  = false,  -- true: ラウンドが始まるたびに乱数の位置を変える（記録を集めるとき用）。
                        --       ゲームは入力が同じなら毎回まったく同じに進むので、CPU 対 CPU や AI 対 CPU を
                        --       放っておくと、同じラウンドばかりがくり返し記録される
@@ -33,12 +39,17 @@ local CONFIG = {
                        --       コンティニューの画面でも同じ操作をくり返し、遊び続ける（無人で集めるとき）
   log_file   = nil,    -- 例 "agent_log.txt"。nil ならログを書かない
   log_every  = 60,     -- ログを書く間隔（フレーム）
+  result_file = nil,   -- 例 "results.txt"。ラウンドが終わるたびに「フレーム 1P の体力 2P の体力 勝った側（1P / 2P / draw）」を
+                       -- 1 行足す（エージェント同士の対戦で、版を比べるとき用）。結果は MAME の画面の出力にも出す
   -- ボタンの割り当て（ゲーム側の意味は要確認。A=ショット、B=ボム を想定）
   btn_fire   = "P2 A",
   btn_bomb   = "P2 B",
+  btn_fire1  = "P1 A",  -- 1P 側を AI が操作するとき
+  btn_bomb1  = "P1 B",
   -- Python との連携
   py_host    = "127.0.0.1",
-  py_port    = 5555,
+  py_port    = 5555,   -- AI が操作する側が 1 つ（side = 2 か 1）のときはこのポート。side = "both" のときは 2P 側
+  py_port1   = 5556,   -- side = "both" のときの 1P 側のポート
   py_timeout = 0.05,   -- 1 フレームで返事を待つ上限（秒、CPU 時間）。超えたら前回の入力を使う
   py_retry   = 300,    -- つながらないとき、何フレームごとにつなぎ直すか
   -- RAM（$100000-$10FFFF の 64KB）を Python に送る条件。Python 側の先読み（tss_sim.py）に使う
@@ -99,6 +110,18 @@ local OBJ = {
 }
 local P2_XOFS   = 0x4800        -- 2P フィールドの X のずれ
 local FIELD = { xmin = 0x5000 + P2_XOFS, xmax = 0x8800 + P2_XOFS, ymin = 0x5000, ymax = 0xA000 }
+
+-- 側ごとの場所。1P 側の物体の枠 = 2P − $3400、1P 側の値 = 2P − $1000。
+-- xadd: Python へ送る X に足す値（1P 側の X を 2P 側の座標に直す）
+local SIDES = {
+  [2] = { n = 2, obj = 0x105900, shots = 0x105B00, field = 0x103400, coin = 0x105300, v = 0x10D000,
+          joined = 0x10D0D1, xadd = 0, joy = ":edge:joy:JOY2", pre = "P2 " },
+  [1] = { n = 1, obj = 0x102500, shots = 0x102700, field = 0x100000, coin = 0x101F00, v = 0x10C000,
+          joined = 0x10C0D1, xadd = P2_XOFS, joy = ":edge:joy:JOY1", pre = "P1 " },
+}
+-- 側ごとの値の中の場所（ADR の p2_* − $10D000）
+local SV = { gauge = 0x088, gaugemax = 0x08A, charging = 0x084, bombs = 0x021, bombing = 0x030, bomblock = 0x031,
+             deathhp = 0x288, deathtrn = 0x28C, deathspd = 0x28E }
 -- 座標: 128 = 1 ドット。Y は上が大きい。
 
 -- ---------------------------------------------------------------------------
@@ -127,42 +150,48 @@ end
 -- ---------------------------------------------------------------------------
 -- ボス関係の物体（種類 20〜23）は、記録された移動量（+$68 / +$6A）が実際の動きと合わないことがある
 -- （ボスに付いて動く物体など）ので、前のフレームの位置との差から移動量を求める。
-local prev_pos = {}   -- 枠の番号 -> { x, y, kind }
-local prev_frame = -1
+-- 側ごとに sd.prev_pos（枠の番号 -> { x, y, kind }）と sd.prev_frame を持つ
 
-local function read_state()
-  local me = ADR.p2_obj
+local function read_state(sd)
+  sd = sd or SIDES[2]
+  local me, v = sd.obj, sd.v
+  local function vx(x) return (x + sd.xadd) & 0xFFFF end     -- 2P 側の座標に直す
   local s = {
     frame   = machine.screens[":screen"]:frame_number(),
     active  = u8(me + OBJ.active) ~= 0,
     ctrl    = u8(me + OBJ.ctrl),
-    x       = u16(me + OBJ.x),
+    x       = vx(u16(me + OBJ.x)),
     y       = u16(me + OBJ.y),
     slowed  = u8(me + OBJ.slowed) ~= 0,
     shots   = 0,
-    gauge     = u16(ADR.p2_gauge),
-    gauge_max = u16(ADR.p2_gaugemax),
-    charging  = u8(ADR.p2_charging) ~= 0,
-    bombs     = u8(ADR.p2_bombs),
-    bombing   = u8(ADR.p2_bombing) ~= 0,
-    bomb_lock = u8(ADR.p2_bomblock) ~= 0,
+    gauge     = u16(v + SV.gauge),
+    gauge_max = u16(v + SV.gaugemax),
+    charging  = u8(v + SV.charging) ~= 0,
+    bombs     = u8(v + SV.bombs),
+    bombing   = u8(v + SV.bombing) ~= 0,
+    bomb_lock = u8(v + SV.bomblock) ~= 0,
     objects = {},
   }
   s.level     = s.gauge // 0x1000       -- 今 A を放したときの段階（0〜3。0 なら溜め撃ちは出ない）
   s.level_max = s.gauge_max // 0x1000   -- 今溜められる最大の段階
   for i = 0, 3 do
-    local o = ADR.p2_shots + i * 0x100
+    local o = sd.shots + i * 0x100
     if u8(o + OBJ.active) ~= 0 and u8(o + 0x68) ~= 0 then s.shots = s.shots + 1 end
   end
-  s.death_turn  = u16(ADR.p2_deathtrn)
-  s.death_speed = u16(ADR.p2_deathspd)
+  s.death_turn  = u16(v + SV.deathtrn)
+  s.death_speed = u16(v + SV.deathspd)
+  local prev_pos, prev_frame = sd.prev_pos or {}, sd.prev_frame or -1
   for i = 0, 29 do
-    local o = ADR.p2_field + i * 0x100
+    local o = sd.field + i * 0x100
     if u8(o + OBJ.active) ~= 0 then
       local kind = u8(o + OBJ.kind)
       local has_vel = (kind >= 1 and kind <= 3) or (kind >= 9 and kind <= 12)
       local dx, dy, heading, dtimer = 0, 0, 0, 0
-      local x, y = u16(o + OBJ.x), u16(o + OBJ.y)
+      local x, y = vx(u16(o + OBJ.x)), u16(o + OBJ.y)
+      -- 1P 側へ飛んでくる途中のエキストラアタック（種類 12、+$90 = 1）は、目標の X +$4A を中心に折り返す
+      -- （1P へは右から、2P へは左から入ってくるため。Python 側の tss_side.py と同じ）
+      local mirror = sd.xadd ~= 0 and kind == 12 and u8(o + 0x90) == 1 and u16(o + 0x4A) ~= 0
+      if mirror then x = (2 * u16(o + 0x4A) + sd.xadd - u16(o + OBJ.x)) & 0xFFFF end
       if kind >= 20 and kind <= 23 then
         local p = (s.frame == prev_frame + 1) and prev_pos[i] or nil
         if p and p.kind == kind then
@@ -171,6 +200,7 @@ local function read_state()
         end
       elseif has_vel then
         dx, dy = s16(o + OBJ.dx), s16(o + OBJ.dy)
+        if mirror then dx = -dx end
       elseif kind == 5 then
         -- 死神: 向き +$D4（1 周 = $8000、0 = 右、反時計回り）と移動速度から 1 フレームの移動量を計算
         heading = u16(o + 0xD4)
@@ -196,7 +226,8 @@ local function read_state()
     end
   end
   -- 次のフレームのために、ボス関係の物体の位置を覚えておく
-  prev_pos, prev_frame = {}, s.frame
+  prev_pos = {}
+  sd.prev_pos, sd.prev_frame = prev_pos, s.frame
   for _, o in ipairs(s.objects) do
     if o.kind >= 20 and o.kind <= 23 then prev_pos[o.slot] = { x = o.x, y = o.y, kind = o.kind } end
   end
@@ -225,11 +256,11 @@ local function read_state()
       table.insert(s.deaths, { x = o.x, y = o.y, hp = o.hp, dx = o.dx, dy = o.dy, heading = o.heading, box = o.box })
     end
   end
-  s.death_next_hp = u8(ADR.p2_deathhp)
+  s.death_next_hp = u8(v + SV.deathhp)
   -- コイン
-  local c = ADR.p2_coin
+  local c = sd.coin
   if u8(c + OBJ.active) ~= 0 then
-    s.coin = { x = u16(c + OBJ.x), y = u16(c + OBJ.y), dy = s16(c + 0x0C), dx = s16(c + 0x0E),
+    s.coin = { x = vx(u16(c + OBJ.x)), y = u16(c + OBJ.y), dy = s16(c + 0x0C), dx = s16(c + 0x0E),
                state = u8(c + 0x40), face = u8(c + 0x65), type = u8(c + 0x63), bounces = u8(c + 0x62) }
   end
   return s
@@ -308,22 +339,25 @@ end
 --         frame: どの S の行（そのフレームの番号）への返事か。省略すると今のフレームへの返事とみなす
 --   数値はすべて 10 進。座標は内部単位（128 = 1 ドット、Y は上が大きい）。
 -- ---------------------------------------------------------------------------
-local sock, sock_ok, retry_wait = nil, false, 0
-local stats = { replies = 0, late = 0 }   -- late: このフレームへの返事が py_timeout までに来なかった回数
-local rbuf = ""
-local last_action = {}
+-- Python とのつながりは、AI が操作する側ごとに 1 つ（new_conn）。
+--   最初に「M <mode> <p1_cpu 0/1> <perfect_demo 0/1> <side>」を送る。side = 1 なら、Python は届いた RAM とレジスタの
+--   1P と 2P を入れ替えて見る（古い版の Python は side を読まないので、1P 側には tss_side_proxy.py を間に入れる）
+local function new_conn(port, sd)
+  return { port = port, sd = sd, sock = nil, ok = false, retry = 0, rbuf = "", last = {},
+           stats = { replies = 0, late = 0 } }   -- late: このフレームへの返事が py_timeout までに来なかった回数
+end
 
-local function connect()
-  sock = emu.file("rw")
-  local err = sock:open("socket." .. CONFIG.py_host .. ":" .. CONFIG.py_port)
-  sock_ok = (err == nil)
-  if sock_ok then
-    rbuf = ""; print("[agent] connected to Python")
-    -- 最初に動かし方を知らせる: M <mode> <p1_cpu 0/1>
-    pcall(function() sock:write(string.format("M %s %d %d\n", CONFIG.mode, CONFIG.p1_cpu and 1 or 0,
-                                                CONFIG.perfect_demo and 1 or 0)) end)
+local function connect(c)
+  c.sock = emu.file("rw")
+  local err = c.sock:open("socket." .. CONFIG.py_host .. ":" .. c.port)
+  c.ok = (err == nil)
+  if c.ok then
+    c.rbuf = ""; print(string.format("[agent] %dP: connected to Python (port %d)", c.sd.n, c.port))
+    pcall(function() c.sock:write(string.format("M %s %d %d %d\n", CONFIG.mode,
+                                                  (CONFIG.p1_cpu and c.sd.n == 2) and 1 or 0,
+                                                  CONFIG.perfect_demo and 1 or 0, c.sd.n)) end)
   else
-    sock = nil
+    c.sock = nil
   end
 end
 
@@ -368,79 +402,80 @@ local function decode(bits)
            fire = bits & 16 ~= 0, bomb = bits & 32 ~= 0 }
 end
 
-local function remote_decide(s)
-  if not sock_ok then
-    retry_wait = retry_wait - 1
-    if retry_wait <= 0 then retry_wait = CONFIG.py_retry; connect() end
-    if not sock_ok then return local_decide(s) end
+-- 届いた行を読む。W の行は書き換え、A の行は c.last に入れる。今のフレーム（frame）への返事があれば true
+local function read_replies(c, frame)
+  local got_now = false
+  while true do
+    local nl = c.rbuf:find("\n")
+    if not nl then break end
+    local line = c.rbuf:sub(1, nl - 1); c.rbuf = c.rbuf:sub(nl + 1)
+    local wa, wv = line:match("^W%s+(%d+)%s+(%d+)")
+    if wa and CONFIG.perfect_demo then
+      mem:write_u8(tonumber(wa), tonumber(wv))      -- パーフェクトのデモ: 編隊を出すための書き換え
+    end
+    local bits, fr = line:match("^A%s+(%d+)%s*(%d*)")
+    bits, fr = tonumber(bits), tonumber(fr)
+    if bits and frame then
+      c.last = decode(bits)
+      c.stats.replies = c.stats.replies + 1
+      if fr == nil or fr == frame then got_now = true end
+    end
   end
-  local ok = pcall(function() sock:write(encode(s)) end)
-  if not ok then sock_ok = false; return local_decide(s) end
+  return got_now
+end
+
+local function ensure_conn(c)
+  if not c.ok then
+    c.retry = c.retry - 1
+    if c.retry <= 0 then c.retry = CONFIG.py_retry; connect(c) end
+  end
+  return c.ok
+end
+
+local function remote_decide(c, s)
+  if not ensure_conn(c) then return local_decide(s) end
+  local ok = pcall(function() c.sock:write(encode(s)) end)
+  if not ok then c.ok = false; return local_decide(s) end
   -- 返事は「A <bits> <frame>」。遅れて届いた古い返事も含め、届いている返事をすべて読み、いちばん新しいものを使う。
   -- このフレームへの返事が来たらすぐ戻る。py_timeout を過ぎたら、それまでで一番新しい返事のまま進む
   -- （遅れた返事を 1 フレームに 1 つずつ使うと、遅れがずっと残るため）。
   local t0 = os.clock()
   while true do
-    local d = sock:read(4096)
-    if d and #d > 0 then rbuf = rbuf .. d end
-    local got_now = false
-    while true do
-      local nl = rbuf:find("\n")
-      if not nl then break end
-      local line = rbuf:sub(1, nl - 1); rbuf = rbuf:sub(nl + 1)
-      local wa, wv = line:match("^W%s+(%d+)%s+(%d+)")
-      if wa and CONFIG.perfect_demo then
-        mem:write_u8(tonumber(wa), tonumber(wv))      -- パーフェクトのデモ: 編隊を出すための書き換え
-      end
-      local bits, fr = line:match("^A%s+(%d+)%s*(%d*)")
-      bits, fr = tonumber(bits), tonumber(fr)
-      if bits then
-        last_action = decode(bits)
-        stats.replies = stats.replies + 1
-        if fr == nil or fr == s.frame then got_now = true end
-      end
-    end
-    if got_now then return last_action end
-    if os.clock() - t0 > CONFIG.py_timeout then stats.late = stats.late + 1; return last_action end
+    local d = c.sock:read(4096)
+    if d and #d > 0 then c.rbuf = c.rbuf .. d end
+    if read_replies(c, s.frame) then return c.last end
+    if os.clock() - t0 > CONFIG.py_timeout then c.stats.late = c.stats.late + 1; return c.last end
   end
 end
 
-local decide = remote_decide
-
--- 2P を AI が操作していないとき（記録用）: 状態を送るだけで、返事は待たない（返事を待つと、Python が先読みする間
+-- AI が操作していないとき（記録用）: 状態を送るだけで、返事は待たない（返事を待つと、Python が先読みする間
 -- ゲームが遅くなるため）。先頭に「X」の行を付け、Python には考えずに記録だけするよう知らせる。届いている W の行は書き換える
-local function send_only(s)
-  if not sock_ok then
-    retry_wait = retry_wait - 1
-    if retry_wait <= 0 then retry_wait = CONFIG.py_retry; connect() end
-    if not sock_ok then return end
-  end
-  local ok = pcall(function() sock:write("X\n" .. encode(s)) end)
-  if not ok then sock_ok = false; return end
-  local d = sock:read(4096)
-  if d and #d > 0 then rbuf = rbuf .. d end
-  while true do
-    local nl = rbuf:find("\n")
-    if not nl then break end
-    local line = rbuf:sub(1, nl - 1); rbuf = rbuf:sub(nl + 1)
-    local wa, wv = line:match("^W%s+(%d+)%s+(%d+)")
-    if wa and CONFIG.perfect_demo then mem:write_u8(tonumber(wa), tonumber(wv)) end
-  end
+local function send_only(c, s)
+  if not ensure_conn(c) then return end
+  local ok = pcall(function() c.sock:write("X\n" .. encode(s)) end)
+  if not ok then c.ok = false; return end
+  local d = c.sock:read(4096)
+  if d and #d > 0 then c.rbuf = c.rbuf .. d end
+  read_replies(c, nil)
 end
 
 -- ---------------------------------------------------------------------------
 -- 入力の出力
 -- ---------------------------------------------------------------------------
-local JOY2 = ports[":edge:joy:JOY2"]
-local function set(field, v)
-  local f = JOY2.fields[field]
-  if f then f:set_value(v and 1 or 0) end
+local function apply(sd, a)
+  local port = ports[sd.joy]
+  local function set(field, v)
+    local f = port and port.fields[field]
+    if f then f:set_value(v and 1 or 0) end
+  end
+  set(sd.pre .. "Up", a.up); set(sd.pre .. "Down", a.down); set(sd.pre .. "Left", a.left); set(sd.pre .. "Right", a.right)
+  if sd.n == 2 then
+    set(CONFIG.btn_fire, a.fire); set(CONFIG.btn_bomb, a.bomb)
+  else
+    set(CONFIG.btn_fire1, a.fire); set(CONFIG.btn_bomb1, a.bomb)
+  end
 end
-local function apply(a)
-  set("P2 Up", a.up); set("P2 Down", a.down); set("P2 Left", a.left); set("P2 Right", a.right)
-  set(CONFIG.btn_fire, a.fire); set(CONFIG.btn_bomb, a.bomb)
-end
-local function release_all() apply({}) end
+local function release_all(sd) apply(sd, {}) end
 
 -- ---------------------------------------------------------------------------
 -- 自動スタート（1P 側）
@@ -481,50 +516,88 @@ local function randomize_round()
   was_in_round = in_round
 end
 
+-- AI が操作する側と、それぞれの Python へのつながり
+local ACTIVE = {}
+if CONFIG.side == "both" then
+  ACTIVE = { { sd = SIDES[1], conn = new_conn(CONFIG.py_port1, SIDES[1]) },
+             { sd = SIDES[2], conn = new_conn(CONFIG.py_port, SIDES[2]) } }
+elseif CONFIG.side == 1 then
+  ACTIVE = { { sd = SIDES[1], conn = new_conn(CONFIG.py_port, SIDES[1]) } }
+else
+  ACTIVE = { { sd = SIDES[2], conn = new_conn(CONFIG.py_port, SIDES[2]) } }
+end
+local p1_cpu = CONFIG.p1_cpu and CONFIG.side ~= 1 and CONFIG.side ~= "both"
+if CONFIG.p1_cpu and not p1_cpu then print("[agent] CONFIG.p1_cpu は、1P 側を AI が操作するので使いません") end
+
+-- ラウンドの結果（体力 $10C014 / $10D014 は、ラウンドの終わりに 0 になった側の負け）
+local res = { inr = false, t = 0, l1 = 0, l2 = 0, n = { ["1P"] = 0, ["2P"] = 0, draw = 0 } }
+local function track_round()
+  local inr = u8(ADR.p1_obj + OBJ.active) ~= 0 and u8(ADR.p2_obj + OBJ.active) ~= 0
+  if inr then
+    res.l1, res.l2 = u8(0x10C014), u8(0x10D014)
+    res.t = res.t + 1
+  elseif res.inr and res.t >= 600 then     -- 起動時の RAM の検査（短い）は数えない
+    local w = (res.l1 == 0 and res.l2 > 0) and "2P" or ((res.l2 == 0 and res.l1 > 0) and "1P" or "draw")
+    res.n[w] = res.n[w] + 1
+    local fr = machine.screens[":screen"]:frame_number()
+    print(string.format("[agent] round over at frame %d: 1P life %d, 2P life %d -> %s  (1P %d / 2P %d / draw %d)",
+                        fr, res.l1, res.l2, w, res.n["1P"], res.n["2P"], res.n.draw))
+    if CONFIG.result_file then
+      local f = io.open(CONFIG.result_file, "a")
+      if f then f:write(string.format("%d %d %d %s\n", fr, res.l1, res.l2, w)); f:close() end
+    end
+  end
+  if not inr then res.t = 0 end
+  res.inr = inr
+end
+
 emu.register_frame_done(function()
   local p1 = ADR.p1_obj
   local in_game = u8(p1 + OBJ.active) ~= 0
+  track_round()
   if CONFIG.randomize then randomize_round() end
   if CONFIG.autostart then autostart(in_game) end
 
   -- 1P をゲームの CPU に操作させる（起動時の RAM 検査を壊さないよう、自機が有効なときだけ書き換える）
-  if CONFIG.p1_cpu and in_game and u8(p1 + OBJ.ctrl) == 1 then
+  if p1_cpu and in_game and u8(p1 + OBJ.ctrl) == 1 then
     mem:write_u8(p1 + OBJ.ctrl, 2)
   end
 
-  local me = ADR.p2_obj
-  if CONFIG.mode == "record" then
-    -- 記録だけ: 対戦中は毎フレーム状態を送る（返事は使わない）
-    if in_game and u8(me + OBJ.active) ~= 0 then decide(read_state()) end
-    return
-  end
+  for _, act in ipairs(ACTIVE) do
+    local sd, c = act.sd, act.conn
+    local me = sd.obj
+    if CONFIG.mode == "record" then
+      -- 記録だけ: 対戦中は毎フレーム状態を送る（返事は使わない）
+      if in_game and u8(me + OBJ.active) ~= 0 then remote_decide(c, read_state(sd)) end
+    else
+      -- 起動時の RAM 検査を壊さないよう、自機が有効で CPU のときだけ書き換える
+      if u8(me + OBJ.active) ~= 0 and u8(me + OBJ.ctrl) == 2 then
+        mem:write_u8(me + OBJ.ctrl, 1)          -- CPU → 人間扱い
+        taken = taken + 1
+      end
 
-  -- 起動時の RAM 検査を壊さないよう、2P の自機が有効で CPU のときだけ書き換える
-  if u8(me + OBJ.active) ~= 0 and u8(me + OBJ.ctrl) == 2 then
-    mem:write_u8(me + OBJ.ctrl, 1)          -- CPU → 人間扱い
-    taken = taken + 1
-  end
-
-  -- 2P が人間扱い（CPU から切り替えた、または対戦モードで人が参加している）のとき AI が操作する。
-  -- 対戦モード（$10D0D1 が 0 以外）は CONFIG.versus が true のときだけ
-  if u8(me + OBJ.active) ~= 0 and u8(me + OBJ.ctrl) == 1 and (u8(ADR.p2_joined) == 0 or CONFIG.versus) then
-    local s = read_state()
-    local a = decide(s)
-    apply(a)
-    if log and s.frame % CONFIG.log_every == 0 then
-      log:write(string.format("f=%d x=%04x y=%04x slowed=%s shots=%d gauge=%04x/%04x charging=%s bombs=%d bombing=%s boss=%s bshots=%d deaths=%d objs=%d in=%s%s%s%s%s%s late=%d\n",
-        s.frame, s.x, s.y, tostring(s.slowed), s.shots, s.gauge, s.gauge_max, tostring(s.charging), s.bombs, tostring(s.bombing),
-        s.boss and string.format("%04x,%04x,hp%d", s.boss.x, s.boss.y, s.boss.hp) or "-", #s.boss_shots, #s.deaths, #s.objects,
-        a.up and "U" or "-", a.down and "D" or "-", a.left and "L" or "-", a.right and "R" or "-",
-        a.fire and "F" or "-", a.bomb and "B" or "-", stats.late))
-      log:flush()
-    end
-  else
-    release_all()
-    -- 2P を AI が操作していないとき（練習メニューの CTRL で 2P を OFF にした、2P に人が参加している など）も、
-    -- 対戦中は状態を送り続ける（記録が途切れないように。返事の入力は使わない）
-    if CONFIG.send_always and in_game then
-      send_only(read_state())
+      -- 人間扱い（CPU から切り替えた、または人が参加している）のとき AI が操作する。
+      -- 2P に人が参加している対戦モード（$10D0D1 が 0 以外）は、2P 側は CONFIG.versus が true のときだけ
+      if u8(me + OBJ.active) ~= 0 and u8(me + OBJ.ctrl) == 1 and (sd.n == 1 or u8(sd.joined) == 0 or CONFIG.versus) then
+        local s = read_state(sd)
+        local a = remote_decide(c, s)
+        apply(sd, a)
+        if log and s.frame % CONFIG.log_every == 0 then
+          log:write(string.format("%dP f=%d x=%04x y=%04x slowed=%s shots=%d gauge=%04x/%04x charging=%s bombs=%d bombing=%s boss=%s bshots=%d deaths=%d objs=%d in=%s%s%s%s%s%s late=%d\n",
+            sd.n, s.frame, s.x, s.y, tostring(s.slowed), s.shots, s.gauge, s.gauge_max, tostring(s.charging), s.bombs, tostring(s.bombing),
+            s.boss and string.format("%04x,%04x,hp%d", s.boss.x, s.boss.y, s.boss.hp) or "-", #s.boss_shots, #s.deaths, #s.objects,
+            a.up and "U" or "-", a.down and "D" or "-", a.left and "L" or "-", a.right and "R" or "-",
+            a.fire and "F" or "-", a.bomb and "B" or "-", c.stats.late))
+          log:flush()
+        end
+      else
+        release_all(sd)
+        -- AI が操作していないとき（練習メニューの CTRL で OFF にした、人が参加している など）も、
+        -- 対戦中は状態を送り続ける（記録が途切れないように。返事の入力は使わない）
+        if CONFIG.send_always and in_game then
+          send_only(c, read_state(sd))
+        end
+      end
     end
   end
 end)

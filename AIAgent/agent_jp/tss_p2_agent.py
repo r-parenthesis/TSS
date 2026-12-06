@@ -42,7 +42,9 @@ decide() を書き換えて AI を作ります。
         R 65536      (Lua の CONFIG.send_ram の条件のとき。この行の直後に RAM の 64KB が続く)
         C <d0>..<d7> <a0>..<a6> <sp> <sr> <pc>   (R と同じとき。68000 のレジスタ 18 個。先読みに使う)
         E
-        M <mode> <p1_cpu 0/1>   (つないだ最初に 1 回。Lua の CONFIG.mode と p1_cpu)
+        M <mode> <p1_cpu 0/1> <perfect_demo 0/1> <side 1/2>
+                (つないだ最初に 1 回。Lua の CONFIG.mode・p1_cpu・perfect_demo と、このつながりが操作する側。
+                 side = 1 なら、届いた RAM とレジスタの 1P と 2P を入れ替えて見る。README_side.md)
     Python -> MAME
         A <bits> <frame>   bits: 1=上 2=下 4=左 8=右 16=ショット 32=ボム。frame はどの S への返事か
 
@@ -72,6 +74,7 @@ death_speed は初期 0x60・上限 0x100。120 フレームごとに +6 / +4、
 箱（ylo..xhi）は物体の位置からの相対値。
 """
 import argparse
+from tss_side import swap_ram, swap_regs, swap_addr
 import math
 import tss_speeds as SPD
 import socket
@@ -1391,6 +1394,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
         ram = None
         regs = None
         mode, p1_cpu = "agent", False
+        side = 2                  # Lua が操作する側（M の行の 5 つ目）。1 なら RAM とレジスタの 1P と 2P を入れ替えて見る
         rec = None
         bits = 0
         skipped = decided = errors = bad = mid_skips = 0
@@ -1402,8 +1406,9 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
             from tss_record import RecordWriter, new_path
             path = new_path(record_dir)
             print(f"[agent] recording to {path}", file=sys.stderr)
+            # side = 1 のときも、記録するのは入れ替えた見え方（2P 側の形）。入れ替えは 2 回で元に戻る（tss_side.swap_ram）
             return RecordWriter(path, {"mode": mode, "p1_cpu": p1_cpu, "start": time.strftime("%Y-%m-%d %H:%M:%S"),
-                                       "agent": type(agent).__name__})
+                                       "agent": type(agent).__name__, "side": side})
         try:
             while True:
                 raw = f.readline()
@@ -1417,7 +1422,11 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                     mode = p[1]
                     p1_cpu = len(p) > 2 and p[2] == "1"
                     lua_demo = len(p) > 3 and p[3] == "1"
-                    print(f"[agent] mode={mode} p1_cpu={p1_cpu} perfect_demo(lua)={lua_demo}", file=sys.stderr)
+                    side = 1 if len(p) > 4 and p[4] == "1" else 2
+                    print(f"[agent] mode={mode} p1_cpu={p1_cpu} perfect_demo(lua)={lua_demo} side={side}P", file=sys.stderr)
+                    if side == 1 and perfect is not None and perfect.demo:
+                        print("[agent] WARNING: --perfect-demo / --perfect-menu / --practice-1p は 2P 側だけで使えます"
+                              "（1P 側では編隊を出す書き込みが合いません）", file=sys.stderr)
                     if perfect is not None and perfect.demo and not lua_demo:
                         print("[agent] WARNING: --perfect-demo / --perfect-menu / --practice-1p なのに Lua の CONFIG.perfect_demo が false です。"
                               "編隊を出す書き込みが行われません", file=sys.stderr)
@@ -1441,9 +1450,13 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                         if not more:
                             break
                         ram += more
+                    if side == 1 and len(ram) == 0x10000:
+                        ram = swap_ram(ram)       # 1P 側: 1P と 2P を入れ替えた見え方にする（エージェントは 2P のつもりで動く）
                 elif line.startswith("C "):
                     try:
                         regs = tuple(int(v) for v in line.split()[1:19])
+                        if side == 1:
+                            regs = swap_regs(regs)
                     except ValueError:
                         regs = None
                 elif line == "E":
@@ -1543,7 +1556,8 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                     if perfect is not None:
                         for addr, data in perfect.pop_writes():
                             for i, v in enumerate(data):
-                                f.write(b"W %d %d\n" % (addr + i, v))
+                                a = addr + i if side == 2 else swap_addr(addr + i)
+                                f.write(b"W %d %d\n" % (a, v))
                     if not nodecide or pipe:
                         # FBNeo の Lua は読むのを待たずに戻れないので、X の状態にも A の行を返す（Lua は A の行まで読んで入力は使わない）
                         f.write(b"A %d %d\n" % (bits, st.frame))
