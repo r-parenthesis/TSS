@@ -39,7 +39,7 @@ local CONFIG = {
                        --       コンティニューの画面でも同じ操作をくり返し、遊び続ける（無人で集めるとき）
   log_file   = nil,    -- 例 "agent_log.txt"。nil ならログを書かない
   log_every  = 60,     -- ログを書く間隔（フレーム）
-  result_file = nil,   -- 例 "results.txt"。ラウンドが終わるたびに「フレーム 1P の体力 2P の体力 勝った側（1P / 2P / draw）」を
+  result_file = nil,   -- 例 "results.txt"。ラウンドが終わるたびに「フレーム 1P の体力 2P の体力 勝った側（1P / 2P / draw） 決着の種類 経過フレーム」を
                        -- 1 行足す（エージェント同士の対戦で、版を比べるとき用）。結果は MAME の画面の出力にも出す
   -- ボタンの割り当て（ゲーム側の意味は要確認。A=ショット、B=ボム を想定）
   btn_fire   = "P2 A",
@@ -131,6 +131,34 @@ local function u8(a)  return mem:read_u8(a)  end
 local function u16(a) return mem:read_u16(a) end
 local function s16(a) local v = mem:read_u16(a); if v >= 0x8000 then v = v - 0x10000 end; return v end
 local function u32(a) return mem:read_u32(a) end
+
+-- リプレイ（MAME の -record で記録するとき）: MAME の .inp には、パッドの入力（この Lua が出した入力も）が入るが、
+-- この Lua が RAM に書いた値（CPU から人間扱いへの切り替え、乱数の位置、W の行）は入らない。それがないと再生が
+-- ずれるので、書いた値を「フレーム 番地 値」の行で、.inp と同じフォルダーの「<名前>.inp.ram」に書く。
+-- 再生は tss_replay.lua（README_replay.md）
+local replay_log = nil
+do
+  local ok, rec = pcall(function() return manager.options.entries["record"]:value() end)
+  if ok and rec and rec ~= "" then
+    local dir = manager.options.entries["input_directory"]:value()
+    local path = dir .. "/" .. rec .. ".ram"
+    replay_log = io.open(path, "w")
+    if replay_log then
+      replay_log:write("# tss_p2_agent.lua RAM writes for " .. rec .. " (frame address value)\n")
+      replay_log:flush()
+      print("[agent] replay: recording RAM writes to " .. path)
+    else
+      print("[agent] replay: WARNING: cannot open " .. path)
+    end
+  end
+end
+local function wr8(a, v)
+  mem:write_u8(a, v)
+  if replay_log then
+    replay_log:write(string.format("%d %d %d\n", machine.screens[":screen"]:frame_number(), a, v))
+    replay_log:flush()
+  end
+end
 
 -- 絵の当たり判定の箱（物体の位置からの相対値。なければ nil）
 local function hitbox(obj)
@@ -411,7 +439,7 @@ local function read_replies(c, frame)
     local line = c.rbuf:sub(1, nl - 1); c.rbuf = c.rbuf:sub(nl + 1)
     local wa, wv = line:match("^W%s+(%d+)%s+(%d+)")
     if wa and CONFIG.perfect_demo then
-      mem:write_u8(tonumber(wa), tonumber(wv))      -- パーフェクトのデモ: 編隊を出すための書き換え
+      wr8(tonumber(wa), tonumber(wv))      -- パーフェクトのデモ: 編隊を出すための書き換え
     end
     local bits, fr = line:match("^A%s+(%d+)%s*(%d*)")
     bits, fr = tonumber(bits), tonumber(fr)
@@ -508,10 +536,10 @@ local was_in_round = false
 local function randomize_round()
   local in_round = u8(ADR.p1_obj + OBJ.active) ~= 0 and u8(ADR.p2_obj + OBJ.active) ~= 0
   if in_round and not was_in_round then
-    mem:write_u8(0x10B924, math.random(0, 255))
+    wr8(0x10B924, math.random(0, 255))
     local a, b = math.random(0, 255), math.random(0, 255)
-    mem:write_u8(0x10C012, a); mem:write_u8(0x10D012, a)
-    mem:write_u8(0x10C013, b); mem:write_u8(0x10D013, b)
+    wr8(0x10C012, a); wr8(0x10D012, a)
+    wr8(0x10C013, b); wr8(0x10D013, b)
   end
   was_in_round = in_round
 end
@@ -530,24 +558,36 @@ local p1_cpu = CONFIG.p1_cpu and CONFIG.side ~= 1 and CONFIG.side ~= "both"
 if CONFIG.p1_cpu and not p1_cpu then print("[agent] CONFIG.p1_cpu は、1P 側を AI が操作するので使いません") end
 
 -- ラウンドの結果（体力 $10C014 / $10D014 は、ラウンドの終わりに 0 になった側の負け）
-local res = { inr = false, t = 0, l1 = 0, l2 = 0, n = { ["1P"] = 0, ["2P"] = 0, draw = 0 } }
+-- 決着の種類（$10BB04: 0 NORMAL / 1 REVERSE / 2 EXTRA / 3 BOSS / 4 DEATH / 6 DOUBLE K.O.。最上位ビットは、当たった物体の
+-- +$6A が 0 以外の印）。体力が 0 になったフレームに書かれ、次の決着まで残る（ラウンドの始めには戻らない）ので、
+-- ラウンドの終わりに読む。経過時間は、ラウンドの始め（両方の自機が出たとき）から体力が 0 になったときまでの、ゲーム内の時間
+-- （$10BB0A のゲームの処理の回数の差。処理落ちのフレームや、止まっている間は数えない）。秒は 60 フレーム = 1 秒
+local KO_NAMES = { [0] = "NORMAL ATTACK K.O.", [1] = "REVERSE ATTACK K.O.", [2] = "EXTRA ATTACK K.O.", [3] = "BOSS ATTACK K.O.",
+                   [4] = "DEATH K.O.", [6] = "DOUBLE K.O." }
+local res = { inr = false, t = 0, c0 = 0, tko = nil, l1 = 0, l2 = 0, n = { ["1P"] = 0, ["2P"] = 0, draw = 0 } }
 local function track_round()
   local inr = u8(ADR.p1_obj + OBJ.active) ~= 0 and u8(ADR.p2_obj + OBJ.active) ~= 0
   if inr then
     res.l1, res.l2 = u8(0x10C014), u8(0x10D014)
     res.t = res.t + 1
+    local c = u16(0x10BB0A)                  -- ゲームの処理の回数
+    if res.t == 1 then res.c0 = c end
+    if not res.tko and (res.l1 == 0 or res.l2 == 0) then res.tko = (c - res.c0) & 0xFFFF end
   elseif res.inr and res.t >= 600 then     -- 起動時の RAM の検査（短い）は数えない
     local w = (res.l1 == 0 and res.l2 > 0) and "2P" or ((res.l2 == 0 and res.l1 > 0) and "1P" or "draw")
     res.n[w] = res.n[w] + 1
     local fr = machine.screens[":screen"]:frame_number()
-    print(string.format("[agent] round over at frame %d: 1P life %d, 2P life %d -> %s  (1P %d / 2P %d / draw %d)",
-                        fr, res.l1, res.l2, w, res.n["1P"], res.n["2P"], res.n.draw))
+    local ko = u8(0x10BB04) & 0x7F
+    local kname = KO_NAMES[ko] or string.format("K.O. type %d", ko)
+    local t = res.tko or ((u16(0x10BB0A) - res.c0) & 0xFFFF)
+    print(string.format("[agent] round over at frame %d: 1P life %d, 2P life %d -> %s, %s, in-game time %d frames = %.2f s  (1P %d / 2P %d / draw %d)",
+                        fr, res.l1, res.l2, w, kname, t, t / 60, res.n["1P"], res.n["2P"], res.n.draw))
     if CONFIG.result_file then
       local f = io.open(CONFIG.result_file, "a")
-      if f then f:write(string.format("%d %d %d %s\n", fr, res.l1, res.l2, w)); f:close() end
+      if f then f:write(string.format("%d %d %d %s %d %d\n", fr, res.l1, res.l2, w, ko, t)); f:close() end
     end
   end
-  if not inr then res.t = 0 end
+  if not inr then res.t, res.tko = 0, nil end
   res.inr = inr
 end
 
@@ -560,7 +600,7 @@ emu.register_frame_done(function()
 
   -- 1P をゲームの CPU に操作させる（起動時の RAM 検査を壊さないよう、自機が有効なときだけ書き換える）
   if p1_cpu and in_game and u8(p1 + OBJ.ctrl) == 1 then
-    mem:write_u8(p1 + OBJ.ctrl, 2)
+    wr8(p1 + OBJ.ctrl, 2)
   end
 
   for _, act in ipairs(ACTIVE) do
@@ -572,7 +612,7 @@ emu.register_frame_done(function()
     else
       -- 起動時の RAM 検査を壊さないよう、自機が有効で CPU のときだけ書き換える
       if u8(me + OBJ.active) ~= 0 and u8(me + OBJ.ctrl) == 2 then
-        mem:write_u8(me + OBJ.ctrl, 1)          -- CPU → 人間扱い
+        wr8(me + OBJ.ctrl, 1)          -- CPU → 人間扱い
         taken = taken + 1
       end
 

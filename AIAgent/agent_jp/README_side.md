@@ -53,11 +53,14 @@ mame twinspri -autoboot_script tss_p2_agent.lua      # CONFIG.side = "both"
 ラウンドが終わるたびに、MAME の画面の出力に
 
 ```
-[agent] round over at frame 7735: 1P life 40, 2P life 0 -> 1P  (1P 1 / 2P 0 / draw 0)
+[agent] round over at frame 7353: 1P life 0, 2P life 40 -> 2P, NORMAL ATTACK K.O., in-game time 2639 frames = 43.98 s  (1P 0 / 2P 1 / draw 0)
 ```
 
-のように出します。`CONFIG.result_file = "results.txt"` にすると、同じ内容（フレーム、1P の体力、2P の体力、勝った側）を
-1 行ずつファイルに足します。版を比べるときは、同じ版を 1P と 2P に入れ替えた対戦もして、側の差を打ち消してください
+のように出します。決着の仕方は `$10BB04`、経過時間はゲーム内の時間（`$10BB0A` のゲームの処理の回数。処理落ちのフレームは
+数えない。60 フレーム = 1 秒）で、ラウンドの始めから体力が 0 になるまでです。`CONFIG.result_file = "results.txt"` にすると、
+「フレーム 1P の体力 2P の体力 勝った側 決着の種類（0 NORMAL / 1 REVERSE / 2 EXTRA / 3 BOSS / 4 DEATH / 6 DOUBLE） 経過フレーム」を
+1 行ずつファイルに足します。対戦をリプレイに残して見るには README_replay.md を見てください。
+版を比べるときは、同じ版を 1P と 2P に入れ替えた対戦もして、側の差を打ち消してください
 （ゲームはほぼ対称ですが、1P と 2P で乱数を引く順番などが違います）。無人で続けるときは `CONFIG.autostart = true` と、
 ラウンドごとに乱数を変える `CONFIG.randomize = true` が便利です。
 

@@ -39,7 +39,7 @@ local CONFIG = {
                        --       continue screens, to keep playing (when collecting unattended)
   log_file   = nil,    -- e.g. "agent_log.txt". nil: no log
   log_every  = 60,     -- log interval (frames)
-  result_file = nil,   -- e.g. "results.txt". At the end of every round, appends a line "frame 1P-life 2P-life winner (1P / 2P / draw)"
+  result_file = nil,   -- e.g. "results.txt". At the end of every round, appends a line "frame 1P-life 2P-life winner (1P / 2P / draw) K.O.-type elapsed-frames"
                        -- (for comparing versions in agent vs agent matches). Results are also printed to MAME's console
   -- button assignment (game-side meaning to be confirmed; assumes A=shot, B=bomb)
   btn_fire   = "P2 A",
@@ -131,6 +131,34 @@ local function u8(a)  return mem:read_u8(a)  end
 local function u16(a) return mem:read_u16(a) end
 local function s16(a) local v = mem:read_u16(a); if v >= 0x8000 then v = v - 0x10000 end; return v end
 local function u32(a) return mem:read_u32(a) end
+
+-- replay (when recording with MAME's -record): MAME's .inp holds pad input (including the input this Lua gives), but not the
+-- values this Lua writes to RAM (switching CPU to human, random positions, W lines). Without them the playback goes out of sync,
+-- so the writes are logged as "frame address value" lines to "<name>.inp.ram" in the same folder as the .inp.
+-- Playback: tss_replay.lua (README_replay.md)
+local replay_log = nil
+do
+  local ok, rec = pcall(function() return manager.options.entries["record"]:value() end)
+  if ok and rec and rec ~= "" then
+    local dir = manager.options.entries["input_directory"]:value()
+    local path = dir .. "/" .. rec .. ".ram"
+    replay_log = io.open(path, "w")
+    if replay_log then
+      replay_log:write("# tss_p2_agent.lua RAM writes for " .. rec .. " (frame address value)\n")
+      replay_log:flush()
+      print("[agent] replay: recording RAM writes to " .. path)
+    else
+      print("[agent] replay: WARNING: cannot open " .. path)
+    end
+  end
+end
+local function wr8(a, v)
+  mem:write_u8(a, v)
+  if replay_log then
+    replay_log:write(string.format("%d %d %d\n", machine.screens[":screen"]:frame_number(), a, v))
+    replay_log:flush()
+  end
+end
 
 -- hitbox of a sprite (relative to the object's position; nil if none)
 local function hitbox(obj)
@@ -411,7 +439,7 @@ local function read_replies(c, frame)
     local line = c.rbuf:sub(1, nl - 1); c.rbuf = c.rbuf:sub(nl + 1)
     local wa, wv = line:match("^W%s+(%d+)%s+(%d+)")
     if wa and CONFIG.perfect_demo then
-      mem:write_u8(tonumber(wa), tonumber(wv))      -- perfect demo: rewrites to spawn formations
+      wr8(tonumber(wa), tonumber(wv))      -- perfect demo: rewrites to spawn formations
     end
     local bits, fr = line:match("^A%s+(%d+)%s*(%d*)")
     bits, fr = tonumber(bits), tonumber(fr)
@@ -508,10 +536,10 @@ local was_in_round = false
 local function randomize_round()
   local in_round = u8(ADR.p1_obj + OBJ.active) ~= 0 and u8(ADR.p2_obj + OBJ.active) ~= 0
   if in_round and not was_in_round then
-    mem:write_u8(0x10B924, math.random(0, 255))
+    wr8(0x10B924, math.random(0, 255))
     local a, b = math.random(0, 255), math.random(0, 255)
-    mem:write_u8(0x10C012, a); mem:write_u8(0x10D012, a)
-    mem:write_u8(0x10C013, b); mem:write_u8(0x10D013, b)
+    wr8(0x10C012, a); wr8(0x10D012, a)
+    wr8(0x10C013, b); wr8(0x10D013, b)
   end
   was_in_round = in_round
 end
@@ -530,24 +558,37 @@ local p1_cpu = CONFIG.p1_cpu and CONFIG.side ~= 1 and CONFIG.side ~= "both"
 if CONFIG.p1_cpu and not p1_cpu then print("[agent] CONFIG.p1_cpu is not used because the AI controls 1P") end
 
 -- round results (life at $10C014 / $10D014: the side whose life became 0 at the end of the round lost)
-local res = { inr = false, t = 0, l1 = 0, l2 = 0, n = { ["1P"] = 0, ["2P"] = 0, draw = 0 } }
+-- K.O. type ($10BB04: 0 NORMAL / 1 REVERSE / 2 EXTRA / 3 BOSS / 4 DEATH / 6 DOUBLE K.O. The top bit marks that +$6A of the
+-- object that hit was nonzero). Written on the frame a life becomes 0 and kept until the next K.O. (not reset at round start),
+-- so it is read at the end of the round. Elapsed time is in-game time from the start of the round (both players appeared) to
+-- the moment a life became 0 (difference of the game's logic step counter $10BB0A: slowdown frames and pauses are not counted).
+-- Seconds: 60 frames = 1 second
+local KO_NAMES = { [0] = "NORMAL ATTACK K.O.", [1] = "REVERSE ATTACK K.O.", [2] = "EXTRA ATTACK K.O.", [3] = "BOSS ATTACK K.O.",
+                   [4] = "DEATH K.O.", [6] = "DOUBLE K.O." }
+local res = { inr = false, t = 0, c0 = 0, tko = nil, l1 = 0, l2 = 0, n = { ["1P"] = 0, ["2P"] = 0, draw = 0 } }
 local function track_round()
   local inr = u8(ADR.p1_obj + OBJ.active) ~= 0 and u8(ADR.p2_obj + OBJ.active) ~= 0
   if inr then
     res.l1, res.l2 = u8(0x10C014), u8(0x10D014)
     res.t = res.t + 1
+    local c = u16(0x10BB0A)                  -- the game's logic step counter
+    if res.t == 1 then res.c0 = c end
+    if not res.tko and (res.l1 == 0 or res.l2 == 0) then res.tko = (c - res.c0) & 0xFFFF end
   elseif res.inr and res.t >= 600 then     -- the RAM test at boot (short) is not counted
     local w = (res.l1 == 0 and res.l2 > 0) and "2P" or ((res.l2 == 0 and res.l1 > 0) and "1P" or "draw")
     res.n[w] = res.n[w] + 1
     local fr = machine.screens[":screen"]:frame_number()
-    print(string.format("[agent] round over at frame %d: 1P life %d, 2P life %d -> %s  (1P %d / 2P %d / draw %d)",
-                        fr, res.l1, res.l2, w, res.n["1P"], res.n["2P"], res.n.draw))
+    local ko = u8(0x10BB04) & 0x7F
+    local kname = KO_NAMES[ko] or string.format("K.O. type %d", ko)
+    local t = res.tko or ((u16(0x10BB0A) - res.c0) & 0xFFFF)
+    print(string.format("[agent] round over at frame %d: 1P life %d, 2P life %d -> %s, %s, in-game time %d frames = %.2f s  (1P %d / 2P %d / draw %d)",
+                        fr, res.l1, res.l2, w, kname, t, t / 60, res.n["1P"], res.n["2P"], res.n.draw))
     if CONFIG.result_file then
       local f = io.open(CONFIG.result_file, "a")
-      if f then f:write(string.format("%d %d %d %s\n", fr, res.l1, res.l2, w)); f:close() end
+      if f then f:write(string.format("%d %d %d %s %d %d\n", fr, res.l1, res.l2, w, ko, t)); f:close() end
     end
   end
-  if not inr then res.t = 0 end
+  if not inr then res.t, res.tko = 0, nil end
   res.inr = inr
 end
 
@@ -560,7 +601,7 @@ emu.register_frame_done(function()
 
   -- let the game's CPU control 1P (rewrite only when the player is valid, so as not to break the RAM test at boot)
   if p1_cpu and in_game and u8(p1 + OBJ.ctrl) == 1 then
-    mem:write_u8(p1 + OBJ.ctrl, 2)
+    wr8(p1 + OBJ.ctrl, 2)
   end
 
   for _, act in ipairs(ACTIVE) do
@@ -572,7 +613,7 @@ emu.register_frame_done(function()
     else
       -- rewrite only when the player is valid and CPU, so as not to break the RAM test at boot
       if u8(me + OBJ.active) ~= 0 and u8(me + OBJ.ctrl) == 2 then
-        mem:write_u8(me + OBJ.ctrl, 1)          -- CPU -> human
+        wr8(me + OBJ.ctrl, 1)          -- CPU -> human
         taken = taken + 1
       end
 

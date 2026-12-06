@@ -54,11 +54,14 @@ mame twinspri -autoboot_script tss_p2_agent.lua      # CONFIG.side = "both"
 At the end of every round, MAME's console shows a line like
 
 ```
-[agent] round over at frame 7735: 1P life 40, 2P life 0 -> 1P  (1P 1 / 2P 0 / draw 0)
+[agent] round over at frame 7353: 1P life 0, 2P life 40 -> 2P, NORMAL ATTACK K.O., in-game time 2639 frames = 43.98 s  (1P 0 / 2P 1 / draw 0)
 ```
 
-With `CONFIG.result_file = "results.txt"`, the same (frame, 1P life, 2P life, winner) is appended to the file, one line per
-round. When comparing versions, also play with the versions swapped between 1P and 2P to cancel out side differences (the game
+The K.O. type comes from `$10BB04`, and the elapsed time is in-game time (the game's logic step counter `$10BB0A`; slowdown
+frames are not counted; 60 frames = 1 second) from the start of the round until a life becomes 0. With
+`CONFIG.result_file = "results.txt"`, a line "frame 1P-life 2P-life winner K.O.-type (0 NORMAL / 1 REVERSE / 2 EXTRA / 3 BOSS /
+4 DEATH / 6 DOUBLE) elapsed-frames" is appended to the file per round. To keep matches as replays, see README_replay.md.
+When comparing versions, also play with the versions swapped between 1P and 2P to cancel out side differences (the game
 is almost symmetric, but 1P and 2P differ e.g. in the order random numbers are drawn). For unattended runs,
 `CONFIG.autostart = true` and `CONFIG.randomize = true` (changes the random numbers every round) are useful.
 
