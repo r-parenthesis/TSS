@@ -1624,6 +1624,8 @@ def main():
                          "（省略時はライブラリの並び）")
     ap.add_argument("--perfect-even", action="store_true",
                     help="デモ: 編隊を体力がそろう編隊（$x512 = 1。泡ザコが出ず、組の全員の体力がそろう）として出す")
+    ap.add_argument("--perfect-fever", action="store_true",
+                    help="デモ: 編隊をフィーバー中（$x251 = 1、タイマー $x252 = $300）に出す（泡の印のザコが普通のザコになる）")
     ap.add_argument("--perfect-menu", action="store_true",
                     help="練習 MOD の練習メニュー（C+D）で ZAKO を BLOK にし、編隊の番号・速さ・向きを選んで C を押すと、"
                          "その編隊を 2P 側へ出して手順を実演する（Lua の CONFIG.perfect_demo = true も必要）")
@@ -1773,6 +1775,7 @@ def main():
         Agent.GOAL_HOLD_FIRE = 6 * DOT if a.prep_hold_fire else -1
         PERFECT.DANGER_MODE = "path" if a.danger_path else a.danger
         PERFECT.DEMO_EVEN = a.perfect_even
+        PERFECT.DEMO_FEVER = a.perfect_fever
         PERFECT.FRAME_BUDGET = a.frame_budget if a.frame_budget > 0 else None
         PERFECT.BOSS_CHECK = not a.no_boss_check
         PerfectPlayer.PLAN_LEAD = a.plan_lead
