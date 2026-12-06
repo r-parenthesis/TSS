@@ -522,6 +522,25 @@ def _gap(ax, ay, abox, bx, by, bbox) -> int:
 STOP_ON_HIT = True
 
 
+def path_min_gap(sim, frames):
+    """From frames returned by sim.predict_run (called with kinds) and sim.last_player_path / last_boxes, the smallest gap between
+    2P's player box and the objects' boxes over all frames (same computation as score_candidate; capped at Agent.SAFE_GAP).
+    Used when looking ahead the move back to the plan (tss_perfect_play.PerfectPlayer._return_run)"""
+    path, boxes = sim.last_player_path, sim.last_boxes
+    min_gap = Agent.SAFE_GAP
+    for t, objs in enumerate(frames):
+        if t >= len(path):
+            break
+        mx, my = path[t]
+        bx = boxes[t] if t < len(boxes) else {}
+        mbox = bx.get("me") or Agent.ME_BOX
+        for slot, kind, ox, oy, hp in objs:
+            g = _gap(mx, my, mbox, ox, oy, bx.get(slot) or Agent.OBJ_BOX)
+            if g < min_gap:
+                min_gap = g
+    return min_gap
+
+
 def score_candidate(sim, ram: bytes, regs, inputs, kinds, margin, safe_gap, me_box, obj_box, value_t=None):
     """When the game is advanced with the candidate inputs inputs (2P's input sequence for t = 1..),
     (first hit frame, minimum gap, bombs increased?, coin wasted?, minimum distance to the bomb coin, value,
@@ -772,6 +791,65 @@ class Agent:
             return (gx, gy, "chase", None)
         return None
 
+    # Clear what is left of an incomplete formation (found by track_formation; decide chases the zako left
+    # before going to the next formation's waiting position)
+    CLEAR = True
+    CLEAR_GAP = 45            # after a formation zako falls (or leaves), if no other one falls for this many frames the
+                              # formation counts as incomplete (same as tss_perfect_play.PerfectPlayer.CHAIN_GAP: wait while the chain runs)
+
+    def track_formation(self, s: State, in_plan: bool):
+        """Call every frame (also while a plan runs). Checks whether the current formation is incomplete (the perfect plan
+        was given up, or some zako fell (blast, shot, left the screen) and then the chain stopped with zako left) and puts
+        the reason in self.form["broken"]. The zako left of an incomplete formation cannot give a perfect, so decide shoots
+        them instead of waiting at the waiting position. A new formation (the spawned count $10D50E went down) or being
+        outside a round starts over"""
+        r = s.ram
+        if r is None:
+            return
+        in_round = r[0x5928] != 0 and r[0x597A] == 1
+        n = r[0xD50E]
+        alive = {o.slot for o in s.objects if o.kind in (1, 2, 3)}
+        f = self.form
+        if not in_round or f is None or n < f["n"]:
+            if f is not None and f["broken"]:
+                self._clear_end(s, f, "left" if f["alive"] else "cleared")
+            self.form = None if not in_round else \
+                {"n": n, "alive": alive, "kills": 0, "last_kill": None, "plan": False, "broken": None, "since": None}
+            return
+        died = f["alive"] - alive
+        if died:
+            f["kills"] += len(died)
+            f["last_kill"] = s.frame
+        f["n"], f["alive"] = n, alive
+        if in_plan:
+            f["plan"] = True
+        if f["broken"] is None and alive and not in_plan:
+            why = None
+            if f["plan"]:
+                why = "the perfect plan was given up"
+            elif f["kills"] and s.frame - f["last_kill"] > self.CLEAR_GAP:
+                why = f"{f['kills']} zako were destroyed and no more fell for {s.frame - f['last_kill']} frames"
+            if why:
+                f["broken"], f["since"] = why, s.frame
+                self.clear_stats["formations"] += 1
+                if self.HURT_LOG:
+                    print(f"[clear] f{s.frame} formation incomplete ({why}): shoot the {len(alive)} zako left "
+                          f"before going to the next waiting position", file=sys.stderr, flush=True)
+        elif f["broken"] and not alive and r[0xD50A] != 0:
+            self._clear_end(s, f, "cleared")
+            f["broken"] = ""                      # done (count it only once)
+
+    def _clear_end(self, s: State, f, how):
+        self.clear_stats[how] += 1
+        self.clear_stats["frames"] += s.frame - f["since"]
+        if self.HURT_LOG:
+            print(f"[clear] f{s.frame} {'all zako left are gone' if how == 'cleared' else 'formation ended with zako left'} "
+                  f"({s.frame - f['since']} frames)", file=sys.stderr, flush=True)
+
+    def clearing(self) -> bool:
+        """zako of an incomplete formation are left"""
+        return bool(self.CLEAR and self.form and self.form["broken"] and self.form["alive"])
+
     # lure sent attacks (those flying in parabolas) to the screen edge (when not running a plan; see lure_goal)
     LURE = True
     LURE_IN = 10 * DOT        # wait this far inside the edge (touching the edge leaves no room to dodge)
@@ -983,7 +1061,108 @@ class Agent:
                 return (best, s.y, "away", None)
         return None
 
+    # --- Moving to a safer position (SAFE_SPOT) -------------------------------------------------------
+    # When no attack hits soon (life does not drop in the H-frame lookahead), and continuing the current movement (stay in place
+    # without a goal, or go to the goal and stop) for SAFE_LOOK frames would bring the boxes' gap to attacks etc. below SAFE_WANT,
+    # make the nearby position (within SAFE_REACH of the player, every SAFE_STEP) with the largest gap when going there and staying
+    # (on ties, more room to the edges, then closer) the goal ("safe"). Move only when the gap becomes at least SAFE_GAIN larger.
+    # Object movement comes from one simulator lookahead with no input (staying); without --rom, objects keep their current velocity.
+    # In the replay of the 2026-12-06 match against 1.2.1, the player stayed still for 18-40 frames at the luring position or where
+    # a plan was abandoned, and was hit by curving extra attacks
+    SAFE_SPOT = False
+    SAFE_LOOK = 48
+    SAFE_EVERY = 8            # check again every this many frames (right away when a new dangerous object appears)
+    SAFE_WANT = 12 * DOT
+    SAFE_GAIN = 4 * DOT
+    SAFE_CAP = 20 * DOT       # gaps at least this large count as equal
+    SAFE_STEP = 16 * DOT
+    SAFE_REACH = 48 * DOT
+    # objects checked: reapers, sent attacks, boss-related. Formation zako are excluded (zako naturally come to plan waiting positions
+    # and zako-chasing positions; contact with zako is avoided by the H-frame lookahead)
+    SAFE_KINDS = (5, 9, 10, 11, 12, 20, 21, 22, 23)
+    # however, a candidate position is not chosen if the boxes' gap to formation zako becomes this or less and closer than with
+    # the current movement (2026-12-06 MAME test: choosing positions without zako raised zako contacts from 1 to 7 in 10 rounds)
+    SAFE_ZAKO = 4 * DOT
+
+    def _safe_tracks(self, s: State):
+        """For the next SAFE_LOOK frames: dangerous objects [(x, y, box), ...] and the player's box (per frame)"""
+        L = self.SAFE_LOOK
+        if GAME_SIM is not None and s.ram is not None and s.regs is not None:
+            held1 = s.ram[0xFD96]
+            if getattr(GAME_SIM, "FAST_INPUTS", False):
+                frames = GAME_SIM.predict_run(s.ram, s.regs, L, kinds=DODGE_KINDS, p2_input=[0] * L, p1_input=held1)
+            else:
+                frames = GAME_SIM.predict_run(s.ram, s.regs, L, kinds=DODGE_KINDS, p2_input=lambda t: 0,
+                                              p1_input=lambda t: held1)
+            boxes = GAME_SIM.last_boxes
+            tracks, me_boxes = [], []
+            for t, objs in enumerate(frames):
+                bx = boxes[t] if t < len(boxes) else {}
+                me_boxes.append(bx.get("me") or self.ME_BOX)
+                tracks.append([(ox, oy, bx.get(slot) or self.OBJ_BOX, kind in self.SAFE_KINDS)
+                               for slot, kind, ox, oy, hp in objs])
+            return tracks, me_boxes
+        objs = [o for o in s.objects if o.kind in DODGE_KINDS]
+        tracks = [[(o.x + o.dx * t, o.y + o.dy * t, o.box or self.OBJ_BOX, o.kind in self.SAFE_KINDS) for o in objs]
+                  for t in range(1, L + 1)]
+        return tracks, [self.ME_BOX] * L
+
+    def _safe_gap(self, s: State, tracks, me_boxes, gx, gy):
+        """Smallest boxes' gaps over SAFE_LOOK frames when heading straight to (gx, gy) and staying there:
+        (gap to SAFE_KINDS objects, gap to formation zako) (both capped at SAFE_CAP)"""
+        x, y = s.x, s.y
+        sp = max(self.speed, DOT)
+        g_att = g_zako = self.SAFE_CAP
+        for objs, mbox in zip(tracks, me_boxes):
+            x += max(-sp, min(sp, gx - x))
+            y += max(-sp, min(sp, gy - y))
+            for ox, oy, ob, att in objs:
+                g = _gap(x, y, mbox, ox, oy, ob)
+                if att:
+                    if g < g_att:
+                        g_att = g
+                elif g < g_zako:
+                    g_zako = g
+        return g_att, g_zako
+
+    def safe_spot(self, s: State, fresh: bool):
+        """The SAFE_SPOT goal (x, y, "safe", None), or None (the current movement is fine)"""
+        if not any(o.kind in self.SAFE_KINDS for o in s.objects):
+            self.safe_cache = None
+            return None
+        c = self.safe_cache
+        if c is not None and not fresh and 0 <= s.frame - c[0] < self.SAFE_EVERY:
+            return c[1]
+        tracks, me_boxes = self._safe_tracks(s)
+        g = self.goal
+        rx, ry = (g[0], g[1]) if g is not None else (s.x, s.y)
+        ref, ref_z = self._safe_gap(s, tracks, me_boxes, rx, ry)
+        res = None
+        if ref < self.SAFE_WANT:
+            best = None
+            st = self.SAFE_STEP
+            for gx in range(max(FIELD_X[0], s.x - self.SAFE_REACH), min(FIELD_X[1], s.x + self.SAFE_REACH) + 1, st):
+                for gy in range(max(FIELD_Y[0], s.y - self.SAFE_REACH), min(FIELD_Y[1], s.y + self.SAFE_REACH) + 1, st):
+                    gap, zgap = self._safe_gap(s, tracks, me_boxes, gx, gy)
+                    if zgap <= self.SAFE_ZAKO and zgap < ref_z:
+                        continue                  # do not move where formation zako would nearly touch (closer than now)
+                    k = (gap, min(edge_room(gx, gy), self.ROOM), -max(abs(gx - s.x), abs(gy - s.y)))
+                    if best is None or k > best[0]:
+                        best = (k, gx, gy)
+            if best is not None and best[0][0] >= ref + self.SAFE_GAIN:
+                res = (best[1], best[2], "safe", None)
+                self.stats["safe_move"] = self.stats.get("safe_move", 0) + 1
+                if self.HURT_LOG and (c is None or c[1] is None or max(abs(c[1][0] - res[0]), abs(c[1][1] - res[1])) > self.SAFE_STEP):
+                    print(f"[safe] f{s.frame} {'staying' if g is None else 'going to the ' + g[2] + ' goal'} would come within "
+                          f"{ref / DOT:.1f} dots of an object in {self.SAFE_LOOK} frames: move to ({res[0]:#06x},{res[1]:#06x}) "
+                          f"(gap {best[0][0] / DOT:.1f} dots)", file=sys.stderr, flush=True)
+        self.safe_cache = (s.frame, res)
+        return res
+
     def __init__(self):
+        self.safe_cache = None    # (frame checked, result of safe_spot)
+        self.form = None          # state of the current formation (track_formation)
+        self.clear_stats = {"formations": 0, "cleared": 0, "left": 0, "frames": 0}
         self.att_track = {}
         self.death_info = []      # arrival predictions per reaper (return value of death_arrival; same order as s.deaths)
         self.death_logged = {}
@@ -1181,17 +1360,33 @@ class Agent:
             self.plan = STAY
             self.last_first_hit = 0
         self.last_frame = s.frame
-        if self.goal is None or self.goal[2] in ("chase", "lure", "away"):
+        clearing = self.clearing()
+        if self.goal is None or self.goal[2] in ("chase", "lure", "away", "safe") \
+                or (clearing and self.goal[2] in ("wait", "decoy")):
+            # while zako of an incomplete formation are left, shoot them before going to the next formation's waiting
+            # (decoy) position (if none can be shot (too low / coming down), go to the waiting position)
+            keep = self.goal if (self.goal is not None and self.goal[2] in ("wait", "decoy")) else None
             self.goal = None
             if self.LURE:
                 self.goal = self.lure_goal(s)         # position to lure sent attacks to the edge / position to leave the lured edge
-            if self.goal is None and self.CHASE:
+            if self.goal is None and (self.CHASE or clearing):
                 self.goal = self.chase_goal(s)        # position to chase and shoot remaining formation zako
+            if self.goal is None:
+                self.goal = keep
         threats = any(o.kind in DODGE_KINDS for o in s.objects)
         # new dangerous objects (non-zako) and goal changes: choose again at once (REPLAN_SAFE)
         others = [o for o in s.objects if o.kind in DODGE_KINDS and o.kind not in (1, 2)]
         cur_ids = {(o.slot, o.kind) for o in others}
         fresh = bool(cur_ids - self.prev_threat_ids)
+        if self.SAFE_SPOT and self.last_real > self.H and self.last_first_hit > self.H:
+            # no attack hits soon: if continuing the current movement gets dangerous, make a safer position the goal
+            try:
+                sg = self.safe_spot(s, fresh)
+            except Exception as e:
+                sg = None
+                print(f"[safe] failed ({e})", file=sys.stderr)
+            if sg is not None:
+                self.goal = sg
         self.prev_threat_ids = cur_ids
         # objects that launched (sudden change in movement) also trigger choosing again (e.g. a waiting sent attack launching)
         vel = {(o.slot, o.kind): (o.dx, o.dy) for o in others}
@@ -1449,6 +1644,8 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
         perfect.evaluator = ((lambda st_, plans_: agent.evaluate_plans(st_, plans_, fire=False))
                              if GAME_SIM is not None else None)
         perfect.plan_sim = GAME_SIM
+        perfect.path_gap = path_min_gap       # measures the boxes' gap to attacks etc. when looking ahead the move back to the plan
+        perfect.gap_kinds = DODGE_KINDS
         perfect.agent = agent
         perfect.death_arrival = death_arrival
     seq = None
@@ -1576,6 +1773,10 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                     except Exception:
                         pass
                     try:
+                        agent.track_formation(st, perfect is not None and getattr(perfect, "active", None) is not None)
+                    except Exception:
+                        pass
+                    try:
                         agent.observe(st)             # appearance and launch of sent attacks (every frame, also while running plans)
                     except Exception:
                         pass
@@ -1679,8 +1880,11 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
             rec.close()
         agent.end_hurt_round()                # also report the hits of a round cut off by disconnecting
         print(f"[agent] normal play: {agent.stats}", file=sys.stderr)
+        print(f"[agent] incomplete formations: {agent.clear_stats}", file=sys.stderr)
         if perfect is not None and hasattr(perfect, "aim_stats"):
             print(f"[agent] aim shift: {perfect.aim_stats}", file=sys.stderr)
+            print(f"[agent] dodges: {perfect.dodge_stats}, return check: {getattr(perfect, 'return_stats', {})}",
+                  file=sys.stderr)
             print(f"[agent] boss check before plans: checked {getattr(perfect, 'boss_checks', 0)}, "
                   f"did not start {getattr(perfect, 'boss_skips', 0)}", file=sys.stderr)
             print(f"[agent] reaper check before plans: checked {perfect.death_checks}, did not start {perfect.death_skips}",
@@ -1751,6 +1955,9 @@ def main():
                     help="disable moving to the edge when sent attacks (those flying in parabolas) launch, which diverts where they land to the edge")
     ap.add_argument("--no-chase", action="store_true",
                     help="when not running a plan, disable chasing and shooting remaining formation zako (previous version: just move below zako above)")
+    ap.add_argument("--no-clear", action="store_true",
+                    help="when a formation is incomplete (plan given up, or the chain stopped after some zako fell), do not "
+                         "shoot the zako left before going to the next waiting position")
     ap.add_argument("--prep", dest="prep", action="store_true", default=True,
                     help="move ahead to the waiting position of the next formation's plan (player position at plan start) (uses tss_formation_seq predictions). On by default. "
                          "MAME test 2026-12-02 (vs CPU, 3 runs each): median distance from the plan's starting waiting position 48 -> 21 dots, "
@@ -1917,6 +2124,7 @@ def main():
     elif a.perfect_demo:
         print("[agent] --perfect-demo needs a plan file", file=sys.stderr)
     Agent.CHASE = not a.no_chase
+    Agent.CLEAR = not a.no_clear
     if a.bomb_frames is not None:
         Agent.DANGER_BOMB = a.bomb_frames
     global STUN_MASH, MID_LOGIC_SKIP

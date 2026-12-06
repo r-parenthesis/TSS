@@ -522,6 +522,25 @@ def _gap(ax, ay, abox, bx, by, bbox) -> int:
 STOP_ON_HIT = True
 
 
+def path_min_gap(sim, frames):
+    """sim.predict_run（kinds を渡したもの）の戻り値 frames と、sim.last_player_path / last_boxes から、各フレームの
+    2P の自機と物体の箱のすき間の最小を求める（score_candidate と同じ計算。Agent.SAFE_GAP で頭打ち）。
+    手順に戻る動きの先読み（tss_perfect_play.PerfectPlayer._return_run）で使う"""
+    path, boxes = sim.last_player_path, sim.last_boxes
+    min_gap = Agent.SAFE_GAP
+    for t, objs in enumerate(frames):
+        if t >= len(path):
+            break
+        mx, my = path[t]
+        bx = boxes[t] if t < len(boxes) else {}
+        mbox = bx.get("me") or Agent.ME_BOX
+        for slot, kind, ox, oy, hp in objs:
+            g = _gap(mx, my, mbox, ox, oy, bx.get(slot) or Agent.OBJ_BOX)
+            if g < min_gap:
+                min_gap = g
+    return min_gap
+
+
 def score_candidate(sim, ram: bytes, regs, inputs, kinds, margin, safe_gap, me_box, obj_box, value_t=None):
     """候補の入力 inputs（t = 1.. の 2P の入力の並び）でゲームを進めたときの
     (最初に当たるフレーム, 最小のすき間, ボムが増えたか, コインを無駄に取ったか, ボムコインまでの最小の距離, 評価,
@@ -772,6 +791,63 @@ class Agent:
             return (gx, gy, "chase", None)
         return None
 
+    # 欠けた編隊の残りを撃って片付ける（track_formation が見つける。decide で、次の編隊の待機位置より先に残ったザコを追いかける）
+    CLEAR = True
+    CLEAR_GAP = 45            # 編隊のザコが倒れた（消えた）後、これだけのフレームの間、次のザコが倒れなければ「欠けた」とみなす
+                              # （tss_perfect_play.PerfectPlayer.CHAIN_GAP と同じ。連鎖が続いている間は待つ）
+
+    def track_formation(self, s: State, in_plan: bool):
+        """毎フレーム（手順の実行中も）呼ぶ。今の編隊が「欠けた」（パーフェクトの手順をやめた、または一部のザコが倒れた
+        （爆風・ショット・画面の外へ出た）後に連鎖が止まって、ザコが残っている）かを調べ、self.form["broken"] に理由を入れる。
+        欠けた編隊の残りのザコは、パーフェクトにならないので、待機位置で待たずに撃って片付ける（decide）。
+        新しい編隊（出たザコの数 $10D50E が減った）・ラウンドの外では、調べ直す"""
+        r = s.ram
+        if r is None:
+            return
+        in_round = r[0x5928] != 0 and r[0x597A] == 1
+        n = r[0xD50E]
+        alive = {o.slot for o in s.objects if o.kind in (1, 2, 3)}
+        f = self.form
+        if not in_round or f is None or n < f["n"]:
+            if f is not None and f["broken"]:
+                self._clear_end(s, f, "left" if f["alive"] else "cleared")
+            self.form = None if not in_round else \
+                {"n": n, "alive": alive, "kills": 0, "last_kill": None, "plan": False, "broken": None, "since": None}
+            return
+        died = f["alive"] - alive
+        if died:
+            f["kills"] += len(died)
+            f["last_kill"] = s.frame
+        f["n"], f["alive"] = n, alive
+        if in_plan:
+            f["plan"] = True
+        if f["broken"] is None and alive and not in_plan:
+            why = None
+            if f["plan"]:
+                why = "the perfect plan was given up"
+            elif f["kills"] and s.frame - f["last_kill"] > self.CLEAR_GAP:
+                why = f"{f['kills']} zako were destroyed and no more fell for {s.frame - f['last_kill']} frames"
+            if why:
+                f["broken"], f["since"] = why, s.frame
+                self.clear_stats["formations"] += 1
+                if self.HURT_LOG:
+                    print(f"[clear] f{s.frame} formation incomplete ({why}): shoot the {len(alive)} zako left "
+                          f"before going to the next waiting position", file=sys.stderr, flush=True)
+        elif f["broken"] and not alive and r[0xD50A] != 0:
+            self._clear_end(s, f, "cleared")
+            f["broken"] = ""                      # 片付いた（記録は 1 回だけ）
+
+    def _clear_end(self, s: State, f, how):
+        self.clear_stats[how] += 1
+        self.clear_stats["frames"] += s.frame - f["since"]
+        if self.HURT_LOG:
+            print(f"[clear] f{s.frame} {'all zako left are gone' if how == 'cleared' else 'formation ended with zako left'} "
+                  f"({s.frame - f['since']} frames)", file=sys.stderr, flush=True)
+
+    def clearing(self) -> bool:
+        """欠けた編隊のザコが残っている"""
+        return bool(self.CLEAR and self.form and self.form["broken"] and self.form["alive"])
+
     # 送られた攻撃（放物線で飛ぶもの）を画面の端へ誘導する（手順を実行していないとき。lure_goal を参照）
     LURE = True
     LURE_IN = 10 * DOT        # 端からこれだけ内側で待つ（端にぴったり付くと、避ける余裕がない）
@@ -981,7 +1057,108 @@ class Agent:
                 return (best, s.y, "away", None)
         return None
 
+    # --- 安全な位置へ移る（SAFE_SPOT） ---------------------------------------------------------------
+    # すぐに当たる攻撃がない（先読みの H フレームでは体力が減らない）とき、今の動き（目標がなければその場にとどまる、
+    # 目標があればそこへ向かって止まる）を SAFE_LOOK フレーム続けると、攻撃などの箱とのすき間が SAFE_WANT より小さくなるなら、
+    # 近くの位置（自機から SAFE_REACH 以内、SAFE_STEP おき）のうち、そこへ向かってとどまったときのすき間が最も大きい位置
+    # （同じくらいなら、端までの余裕が大きく、近い位置）を目標（"safe"）にする。すき間が今より SAFE_GAIN 以上大きくなる
+    # ときだけ移る。物体の動きは、何も押さずにとどまった場合をシミュレーターで 1 回先読みしたもの（--rom がなければ、
+    # 今の移動量のまま進むとする）。2026-12-06 の 1.2.1 との対戦のリプレイで、攻撃を誘う位置や手順をやめた位置で
+    # 18〜40 フレーム止まったまま、曲がって飛んでくるエキストラアタックに当たっていたため
+    SAFE_SPOT = False
+    SAFE_LOOK = 48
+    SAFE_EVERY = 8            # 何フレームおきに調べ直すか（新しい危ない物体が出たときは、すぐ調べ直す）
+    SAFE_WANT = 12 * DOT
+    SAFE_GAIN = 4 * DOT
+    SAFE_CAP = 20 * DOT       # すき間がこれ以上なら同じとみなす
+    SAFE_STEP = 16 * DOT
+    SAFE_REACH = 48 * DOT
+    # 調べる物体: 死神・送られた攻撃・ボス関係。編隊ザコは入れない（手順の待機位置やザコを追う位置にはザコが来るのが当たり前で、
+    # ザコとの接触は H フレームの先読みで避ける）
+    SAFE_KINDS = (5, 9, 10, 11, 12, 20, 21, 22, 23)
+    # ただし、移る先の候補は、編隊ザコとの箱のすき間がこれ以下になり、しかも今の動きより近づくなら選ばない
+    # （2026-12-06 の MAME の試験: ザコを数えずに移る先を選ぶと、ザコとの接触が 10 ラウンドで 1 回から 7 回に増えた）
+    SAFE_ZAKO = 4 * DOT
+
+    def _safe_tracks(self, s: State):
+        """この先 SAFE_LOOK フレームの、危ない物体の [(x, y, 箱), ...] と自機の箱（フレームごと）"""
+        L = self.SAFE_LOOK
+        if GAME_SIM is not None and s.ram is not None and s.regs is not None:
+            held1 = s.ram[0xFD96]
+            if getattr(GAME_SIM, "FAST_INPUTS", False):
+                frames = GAME_SIM.predict_run(s.ram, s.regs, L, kinds=DODGE_KINDS, p2_input=[0] * L, p1_input=held1)
+            else:
+                frames = GAME_SIM.predict_run(s.ram, s.regs, L, kinds=DODGE_KINDS, p2_input=lambda t: 0,
+                                              p1_input=lambda t: held1)
+            boxes = GAME_SIM.last_boxes
+            tracks, me_boxes = [], []
+            for t, objs in enumerate(frames):
+                bx = boxes[t] if t < len(boxes) else {}
+                me_boxes.append(bx.get("me") or self.ME_BOX)
+                tracks.append([(ox, oy, bx.get(slot) or self.OBJ_BOX, kind in self.SAFE_KINDS)
+                               for slot, kind, ox, oy, hp in objs])
+            return tracks, me_boxes
+        objs = [o for o in s.objects if o.kind in DODGE_KINDS]
+        tracks = [[(o.x + o.dx * t, o.y + o.dy * t, o.box or self.OBJ_BOX, o.kind in self.SAFE_KINDS) for o in objs]
+                  for t in range(1, L + 1)]
+        return tracks, [self.ME_BOX] * L
+
+    def _safe_gap(self, s: State, tracks, me_boxes, gx, gy):
+        """(gx, gy) へまっすぐ向かい、着いたらとどまったときの、SAFE_LOOK フレームの間の箱のすき間の最小
+        (SAFE_KINDS の物体とのすき間, 編隊ザコとのすき間)（どちらも SAFE_CAP で頭打ち）"""
+        x, y = s.x, s.y
+        sp = max(self.speed, DOT)
+        g_att = g_zako = self.SAFE_CAP
+        for objs, mbox in zip(tracks, me_boxes):
+            x += max(-sp, min(sp, gx - x))
+            y += max(-sp, min(sp, gy - y))
+            for ox, oy, ob, att in objs:
+                g = _gap(x, y, mbox, ox, oy, ob)
+                if att:
+                    if g < g_att:
+                        g_att = g
+                elif g < g_zako:
+                    g_zako = g
+        return g_att, g_zako
+
+    def safe_spot(self, s: State, fresh: bool):
+        """SAFE_SPOT の目標 (x, y, "safe", None) か None（今の動きのままでよい）"""
+        if not any(o.kind in self.SAFE_KINDS for o in s.objects):
+            self.safe_cache = None
+            return None
+        c = self.safe_cache
+        if c is not None and not fresh and 0 <= s.frame - c[0] < self.SAFE_EVERY:
+            return c[1]
+        tracks, me_boxes = self._safe_tracks(s)
+        g = self.goal
+        rx, ry = (g[0], g[1]) if g is not None else (s.x, s.y)
+        ref, ref_z = self._safe_gap(s, tracks, me_boxes, rx, ry)
+        res = None
+        if ref < self.SAFE_WANT:
+            best = None
+            st = self.SAFE_STEP
+            for gx in range(max(FIELD_X[0], s.x - self.SAFE_REACH), min(FIELD_X[1], s.x + self.SAFE_REACH) + 1, st):
+                for gy in range(max(FIELD_Y[0], s.y - self.SAFE_REACH), min(FIELD_Y[1], s.y + self.SAFE_REACH) + 1, st):
+                    gap, zgap = self._safe_gap(s, tracks, me_boxes, gx, gy)
+                    if zgap <= self.SAFE_ZAKO and zgap < ref_z:
+                        continue                  # 編隊ザコに触れそうになる位置へは移らない（今の動きより近づくとき）
+                    k = (gap, min(edge_room(gx, gy), self.ROOM), -max(abs(gx - s.x), abs(gy - s.y)))
+                    if best is None or k > best[0]:
+                        best = (k, gx, gy)
+            if best is not None and best[0][0] >= ref + self.SAFE_GAIN:
+                res = (best[1], best[2], "safe", None)
+                self.stats["safe_move"] = self.stats.get("safe_move", 0) + 1
+                if self.HURT_LOG and (c is None or c[1] is None or max(abs(c[1][0] - res[0]), abs(c[1][1] - res[1])) > self.SAFE_STEP):
+                    print(f"[safe] f{s.frame} {'staying' if g is None else 'going to the ' + g[2] + ' goal'} would come within "
+                          f"{ref / DOT:.1f} dots of an object in {self.SAFE_LOOK} frames: move to ({res[0]:#06x},{res[1]:#06x}) "
+                          f"(gap {best[0][0] / DOT:.1f} dots)", file=sys.stderr, flush=True)
+        self.safe_cache = (s.frame, res)
+        return res
+
     def __init__(self):
+        self.safe_cache = None    # (調べたフレーム, safe_spot の結果)
+        self.form = None          # 今の編隊の様子（track_formation）
+        self.clear_stats = {"formations": 0, "cleared": 0, "left": 0, "frames": 0}
         self.att_track = {}
         self.death_info = []      # 死神ごとの到達の予測（death_arrival の戻り値。s.deaths と同じ順）
         self.death_logged = {}
@@ -1179,17 +1356,33 @@ class Agent:
             self.plan = STAY
             self.last_first_hit = 0
         self.last_frame = s.frame
-        if self.goal is None or self.goal[2] in ("chase", "lure", "away"):
+        clearing = self.clearing()
+        if self.goal is None or self.goal[2] in ("chase", "lure", "away", "safe") \
+                or (clearing and self.goal[2] in ("wait", "decoy")):
+            # 欠けた編隊のザコが残っている間は、次の編隊の待機位置（おとりの位置）より先に、残ったザコを撃ちに行く
+            # （撃てるザコがいなければ（低すぎる・降りてくるザコだけ）、待機位置へ向かう）
+            keep = self.goal if (self.goal is not None and self.goal[2] in ("wait", "decoy")) else None
             self.goal = None
             if self.LURE:
                 self.goal = self.lure_goal(s)         # 送られた攻撃を端へ誘導する位置 / 誘導した端から離れる位置
-            if self.goal is None and self.CHASE:
+            if self.goal is None and (self.CHASE or clearing):
                 self.goal = self.chase_goal(s)        # 残った編隊ザコを追いかけて撃つ位置
+            if self.goal is None:
+                self.goal = keep
         threats = any(o.kind in DODGE_KINDS for o in s.objects)
         # 新しく出た危ない物体（ザコ以外）・目標の変化: すぐ選び直す（REPLAN_SAFE）
         others = [o for o in s.objects if o.kind in DODGE_KINDS and o.kind not in (1, 2)]
         cur_ids = {(o.slot, o.kind) for o in others}
         fresh = bool(cur_ids - self.prev_threat_ids)
+        if self.SAFE_SPOT and self.last_real > self.H and self.last_first_hit > self.H:
+            # すぐに当たる攻撃がない: 今の動きを続けると危なくなるなら、より安全な位置を目標にする
+            try:
+                sg = self.safe_spot(s, fresh)
+            except Exception as e:
+                sg = None
+                print(f"[safe] failed ({e})", file=sys.stderr)
+            if sg is not None:
+                self.goal = sg
         self.prev_threat_ids = cur_ids
         # 飛び出した（移動量が急に変わった）物体もすぐ選び直す（待っていた送られた攻撃が飛び出すときなど）
         vel = {(o.slot, o.kind): (o.dx, o.dy) for o in others}
@@ -1447,6 +1640,8 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
         perfect.evaluator = ((lambda st_, plans_: agent.evaluate_plans(st_, plans_, fire=False))
                              if GAME_SIM is not None else None)
         perfect.plan_sim = GAME_SIM
+        perfect.path_gap = path_min_gap       # 手順に戻る動きの先読みで、攻撃などとの箱のすき間を測る
+        perfect.gap_kinds = DODGE_KINDS
         perfect.agent = agent
         perfect.death_arrival = death_arrival
     seq = None
@@ -1574,6 +1769,10 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                     except Exception:
                         pass
                     try:
+                        agent.track_formation(st, perfect is not None and getattr(perfect, "active", None) is not None)
+                    except Exception:
+                        pass
+                    try:
                         agent.observe(st)             # 送られた攻撃の出現・飛び出し（手順の実行中も毎フレーム）
                     except Exception:
                         pass
@@ -1677,8 +1876,11 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
             rec.close()
         agent.end_hurt_round()                # 途中で切れたラウンドの被弾も出す
         print(f"[agent] normal play: {agent.stats}", file=sys.stderr)
+        print(f"[agent] incomplete formations: {agent.clear_stats}", file=sys.stderr)
         if perfect is not None and hasattr(perfect, "aim_stats"):
             print(f"[agent] aim shift: {perfect.aim_stats}", file=sys.stderr)
+            print(f"[agent] dodges: {perfect.dodge_stats}, return check: {getattr(perfect, 'return_stats', {})}",
+                  file=sys.stderr)
             print(f"[agent] boss check before plans: checked {getattr(perfect, 'boss_checks', 0)}, "
                   f"did not start {getattr(perfect, 'boss_skips', 0)}", file=sys.stderr)
             print(f"[agent] reaper check before plans: checked {perfect.death_checks}, did not start {perfect.death_skips}",
@@ -1748,6 +1950,9 @@ def main():
                     help="送られた攻撃（放物線で飛ぶもの）が飛び出すときに端へ寄って、落ちる位置を端へそらす動きを止める")
     ap.add_argument("--no-chase", action="store_true",
                     help="手順を実行していないとき、残った編隊ザコを追いかけて撃つ動きを止める（前の版: 上にいるザコの真下へ寄るだけ）")
+    ap.add_argument("--no-clear", action="store_true",
+                    help="編隊が欠けた（手順をやめた・一部のザコが倒れた後に連鎖が止まった）とき、次の編隊の待機位置より先に"
+                         "残ったザコを撃ちに行く動きを止める")
     ap.add_argument("--prep", dest="prep", action="store_true", default=True,
                     help="次の編隊の手順の待機位置（手順の始まりの自機の位置）へ先に動く（tss_formation_seq の予測を使う）。既定で有効。"
                          "2026-12-02 の MAME の試験（相手は CPU、3 回ずつ）: 手順の始まりの待機位置からの距離が中央値 48 → 21 ドット、"
@@ -1914,6 +2119,7 @@ def main():
     elif a.perfect_demo:
         print("[agent] --perfect-demo には手順のファイルが必要です", file=sys.stderr)
     Agent.CHASE = not a.no_chase
+    Agent.CLEAR = not a.no_clear
     if a.bomb_frames is not None:
         Agent.DANGER_BOMB = a.bomb_frames
     global STUN_MASH, MID_LOGIC_SKIP
