@@ -741,7 +741,7 @@ class Agent:
     # 残った編隊ザコを追いかけて撃つ（手順を実行していないとき）
     CHASE = True
     RESUME_GAP = 3            # decide がこれより長く呼ばれなかったら（手順の実行など）、動きを選び直す
-    HURT_LOG = True           # 手順を実行していない間の被弾で、直前 30 フレームの様子を表示する
+    HURT_LOG = True           # 被弾したときに、直前 30 フレーム（考えたフレーム）の様子を表示する
     CHASE_BELOW = 0x1C00      # 狙うザコのこれだけ下から撃つ（ショットの届く高さ SHOT_RANGE の内側）
     CHASE_MIN_UP = 0x0C00     # ザコが自機の動ける下端（$5000）からこれより下にいれば撃てないので狙わない
     CHASE_THREAT = 24 * DOT   # この先 40 フレームでこれより近づくザコを先に狙う
@@ -785,6 +785,96 @@ class Agent:
     LAND_WITHIN = 140         # 飛び出してからこれだけのフレームは、その攻撃の落ちる列から離れる
     AWAY_DX = 28 * DOT        # 落ちる列からこれ以上離れていれば、離れる動きはしない
     ATT_LOG = bool(__import__("os").environ.get("TSS_ATT_LOG"))
+
+    HURT_KIND = {1: "zako", 2: "bubble", 3: "orb", 5: "reaper", 9: "attack9", 10: "normal", 11: "reverse", 12: "extra",
+                 20: "boss", 21: "boss-part", 22: "boss-shot", 23: "boss-shot"}
+
+    def track_hurt(self, s: State, in_plan: bool):
+        """毎フレーム（手順の実行中も、気絶中も、考えずに返したフレームも）呼ぶ。自機の体力（$10D014）が減ったら被弾として数える。
+        以前は考えたフレーム（decide）でだけ比べていたので、気絶中に体力が減る被弾をほとんど数えていなかった。
+        数えるのは、ラウンドの始まりを見つけてから、どちらかの体力が 0 になる（決着する）までの間だけ。in_plan: 手順を実行中だったか
+
+        ラウンドの始まり: 両方の自機の枠（$102528・$105928）が使われていない状態から使われている状態になり、ゲーム内の時間
+        （$10BB0A。ラウンドの始めに 0 に戻る）が 0 に近く、両方の体力が 40（最大）のとき。起動時の RAM の検査でも自機の枠に
+        値が入って「ラウンド中」に見えるが、体力が 0 や 40 を超える値なので、始まりとはみなさない。
+        エージェントがラウンドの途中からつないだときは、そのラウンドも途中から数える（体力が 1〜40 のとき。「途中から」と出す）。
+        ラウンドが終わると、そのラウンドの被弾をまとめて出す"""
+        r = s.ram
+        if r is None:
+            self.prev_hurt_state = None
+            return
+        in_round = r[0x2528] != 0 and r[0x5928] != 0
+        life, opp = r[0xD014], r[0xC014]
+        clock = (r[0xBB0A] << 8) | r[0xBB0B]
+        p = self.prev_hurt_state
+        hr = self.hurt_round
+        fresh = in_round and life == 40 and opp == 40 and clock < 60     # ラウンドの始めの形
+        if hr is not None and (not in_round or (p is not None and not p[2]) or (fresh and clock < hr["clk"])):
+            self.end_hurt_round()                        # ラウンドが終わった（自機の枠が空いた。フレームが抜けて、もう次のラウンド）
+            hr = None
+        if hr is None and in_round and 0 < life <= 40 and 0 < opp <= 40:
+            if fresh and (p is None or not p[2] or self.hurt_rounds_n > 0):
+                hr = self.start_hurt_round(clock, partial=False)
+            elif self.hurt_seen == 0:                    # つないで最初に見たフレームが、もうラウンドの途中
+                hr = self.start_hurt_round(clock, partial=True)
+        if hr is not None:
+            hr["clk"] = clock
+        self.hurt_seen += 1
+        if (hr is not None and not hr["over"] and p is not None and p[2] and in_round
+                and life < p[0] and s.frame <= p[1] + 2):
+            t = (clock - hr["c0"]) & 0xFFFF
+            hr["hurt"] += 1
+            hr["life"] += p[0] - life
+            self.stats["hurt"] += 1
+            self.stats["hurt_life"] += p[0] - life
+            if p[3]:
+                hr["plan"] += 1
+                self.stats["hurt_plan"] += 1
+            cause = p[4] or "?"
+            self.stats["hurt_by"][cause] = self.stats["hurt_by"].get(cause, 0) + 1
+            if self.HURT_LOG:
+                print(f"[hurt] round {hr['n']} hit {hr['hurt']} at frame {s.frame} (in-game {t} = {t / 60:.2f} s) "
+                      f"life {p[0]}->{life} {'in plan' if p[3] else 'normal play'}, nearest {cause}", file=sys.stderr)
+                if not p[3]:
+                    for h in self.hist[-30:]:
+                        print("[hurt]   " + h, file=sys.stderr)
+                sys.stderr.flush()
+        if hr is not None and not hr["over"] and in_round and (life == 0 or opp == 0):
+            hr["over"] = True                            # 決着した。このあとの体力の変化は数えない
+            hr["t"] = (clock - hr["c0"]) & 0xFFFF
+            hr["result"] = "draw" if life == 0 and opp == 0 else ("lost" if life == 0 else "won")
+        # いちばん近い危ない物体（当たったものの見当。自機の位置からの距離）
+        near = None
+        bd = None
+        for o in s.objects:
+            if o.harmful:
+                d = max(abs(o.x - s.x), abs(o.y - s.y))
+                if bd is None or d < bd:
+                    bd, near = d, self.HURT_KIND.get(o.kind, f"kind{o.kind}")
+        self.prev_hurt_state = (life, s.frame, in_round, in_plan, near)
+
+    def start_hurt_round(self, clock: int, partial: bool) -> dict:
+        self.hurt_rounds_n += 1
+        # ゲーム内の時間はラウンドの始めに 0 に戻るので、途中からつないだときは 0 を起点にする（Lua の経過時間と合う）
+        self.hurt_round = {"n": self.hurt_rounds_n, "c0": 0 if partial else clock, "partial": partial, "hurt": 0, "life": 0, "plan": 0,
+                           "over": False, "t": None, "result": None}
+        if self.HURT_LOG:
+            print(f"[hurt] round {self.hurt_rounds_n} start" + (" (joined mid-round: counting from here)" if partial else ""),
+                  file=sys.stderr, flush=True)
+        return self.hurt_round
+
+    def end_hurt_round(self):
+        hr = self.hurt_round
+        self.hurt_round = None
+        if hr is None:
+            return
+        self.stats["rounds"] += 1
+        self.stats["hurt_rounds"].append(hr["hurt"])
+        if self.HURT_LOG:
+            t = f"in-game {hr['t']} = {hr['t'] / 60:.2f} s" if hr["t"] is not None else "not decided"
+            print(f"[hurt] round {hr['n']} over: {hr['result'] or '-'}, {t}, hit {hr['hurt']} times "
+                  f"(life lost {hr['life']}, in plan {hr['plan']})" + (" (counted from mid-round)" if hr["partial"] else ""),
+                  file=sys.stderr, flush=True)
 
     def observe(self, s: State):
         """毎フレーム（手順の実行中も）呼ぶ。送られた攻撃（kind 10〜12）の出現と飛び出しを記録する。
@@ -910,8 +1000,14 @@ class Agent:
         self.prev = None          # 前のフレームの (x, y, 押した方向)
         self.round_t = 0          # ラウンドの始めから何フレーム目か
         self.plan_seq = []        # これから押す方向の並び（途中で向きを変える動きのとき）
-        self.stats = {"zako_frames": 0, "zako_still": 0, "zako_fire": 0, "hurt": 0}   # 手順を実行していないときの集計
-        self.last_life = None
+        self.stats = {"zako_frames": 0, "zako_still": 0, "zako_fire": 0, "hurt": 0,   # 手順を実行していないときの集計
+                      # 被弾（track_hurt。手順の実行中も数える）: 回数・減った体力・手順の途中だったか・いちばん近かった危ない物体
+                      "hurt_plan": 0, "hurt_life": 0, "hurt_by": {},
+                      "rounds": 0, "hurt_rounds": []}   # 被弾を数えたラウンドの数と、ラウンドごとの被弾の回数
+        self.prev_hurt_state = None
+        self.hurt_round = None            # 被弾を数えているラウンド（track_hurt）
+        self.hurt_rounds_n = 0
+        self.hurt_seen = 0                # track_hurt で RAM を見たフレームの数
         self.hist = []
         self.seen_attacks = set()
         self.emergencies = 0      # 途中で向きを変える動きまで調べた回数
@@ -1202,16 +1298,6 @@ class Agent:
                 and not any(o.kind in (1, 2, 3) for o in s.objects)):
             fire = 0
         bits |= self.plan | fire
-        if s.ram is not None:
-            life = s.ram[0xD014]
-            if self.last_life is not None and life < self.last_life[0] and s.frame <= self.last_life[1] + 2:
-                self.stats["hurt"] += 1               # 手順を実行していない間に体力が減った
-                if self.HURT_LOG:
-                    print(f"[hurt] frame {s.frame} life {self.last_life[0]}->{life}", file=sys.stderr)
-                    for h in self.hist[-30:]:
-                        print("[hurt]   " + h, file=sys.stderr)
-                    sys.stderr.flush()
-            self.last_life = (life, s.frame)
         if self.HURT_LOG:
             near = sorted(s.objects, key=lambda o: max(abs(o.x - s.x), abs(o.y - s.y)))[:4]
             g = self.goal
@@ -1483,6 +1569,11 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                         except Exception:
                             pass
                     try:
+                        # 被弾を数える（毎フレーム。手順の実行中かどうかは、このフレームを考える前の状態）
+                        agent.track_hurt(st, perfect is not None and getattr(perfect, "active", None) is not None)
+                    except Exception:
+                        pass
+                    try:
                         agent.observe(st)             # 送られた攻撃の出現・飛び出し（手順の実行中も毎フレーム）
                     except Exception:
                         pass
@@ -1584,6 +1675,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
             print(f"[agent] ERROR (connection loop):\n{traceback.format_exc()}", file=sys.stderr, flush=True)
         if rec:
             rec.close()
+        agent.end_hurt_round()                # 途中で切れたラウンドの被弾も出す
         print(f"[agent] normal play: {agent.stats}", file=sys.stderr)
         if perfect is not None and hasattr(perfect, "aim_stats"):
             print(f"[agent] aim shift: {perfect.aim_stats}", file=sys.stderr)

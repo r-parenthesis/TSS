@@ -741,7 +741,7 @@ class Agent:
     # chase and shoot remaining formation zako (when not running a plan)
     CHASE = True
     RESUME_GAP = 3            # if decide was not called for longer than this (e.g. running a plan), choose the move again
-    HURT_LOG = True           # on a hit while not running a plan, show the last 30 frames
+    HURT_LOG = True           # on a hit, show the last 30 frames (frames that were thought about)
     CHASE_BELOW = 0x1C00      # fire from this far below the targeted zako (inside the shot's reach SHOT_RANGE)
     CHASE_MIN_UP = 0x0C00     # if the zako is lower than this above the player's lowest position ($5000), it cannot be shot, so do not target it
     CHASE_THREAT = 24 * DOT   # target first zako that come closer than this within the next 40 frames
@@ -785,6 +785,98 @@ class Agent:
     LAND_WITHIN = 140         # for this many frames after launch, stay away from the column where the attack lands
     AWAY_DX = 28 * DOT        # if this far or more from the landing column, no moving away
     ATT_LOG = bool(__import__("os").environ.get("TSS_ATT_LOG"))
+
+    HURT_KIND = {1: "zako", 2: "bubble", 3: "orb", 5: "reaper", 9: "attack9", 10: "normal", 11: "reverse", 12: "extra",
+                 20: "boss", 21: "boss-part", 22: "boss-shot", 23: "boss-shot"}
+
+    def track_hurt(self, s: State, in_plan: bool):
+        """Called every frame (also while running plans, while stunned, and on frames returned without thinking). Counts a hit
+        when the player's life ($10D014) drops. Previously this was compared only on frames that were thought about (decide),
+        so hits whose life drop happens while stunned were mostly not counted.
+        Hits are counted only from the detected start of a round until either life becomes 0 (the round is decided).
+        in_plan: whether a plan was running
+
+        Start of a round: both player slots ($102528, $105928) go from unused to used, the in-game time ($10BB0A, reset to 0 at
+        the start of a round) is near 0, and both lives are 40 (the maximum). The RAM test at boot also fills the player slots
+        and looks "in round", but the lives are 0 or above 40 there, so it is not taken as a start.
+        When the agent connects in the middle of a round, that round is counted from there (when lives are 1-40; shown as
+        "mid-round"). When a round ends, its hits are summarized"""
+        r = s.ram
+        if r is None:
+            self.prev_hurt_state = None
+            return
+        in_round = r[0x2528] != 0 and r[0x5928] != 0
+        life, opp = r[0xD014], r[0xC014]
+        clock = (r[0xBB0A] << 8) | r[0xBB0B]
+        p = self.prev_hurt_state
+        hr = self.hurt_round
+        fresh = in_round and life == 40 and opp == 40 and clock < 60     # the form of a round start
+        if hr is not None and (not in_round or (p is not None and not p[2]) or (fresh and clock < hr["clk"])):
+            self.end_hurt_round()                        # the round ended (player slots freed, or frames were skipped and it is already the next round)
+            hr = None
+        if hr is None and in_round and 0 < life <= 40 and 0 < opp <= 40:
+            if fresh and (p is None or not p[2] or self.hurt_rounds_n > 0):
+                hr = self.start_hurt_round(clock, partial=False)
+            elif self.hurt_seen == 0:                    # the first frame seen after connecting is already mid-round
+                hr = self.start_hurt_round(clock, partial=True)
+        if hr is not None:
+            hr["clk"] = clock
+        self.hurt_seen += 1
+        if (hr is not None and not hr["over"] and p is not None and p[2] and in_round
+                and life < p[0] and s.frame <= p[1] + 2):
+            t = (clock - hr["c0"]) & 0xFFFF
+            hr["hurt"] += 1
+            hr["life"] += p[0] - life
+            self.stats["hurt"] += 1
+            self.stats["hurt_life"] += p[0] - life
+            if p[3]:
+                hr["plan"] += 1
+                self.stats["hurt_plan"] += 1
+            cause = p[4] or "?"
+            self.stats["hurt_by"][cause] = self.stats["hurt_by"].get(cause, 0) + 1
+            if self.HURT_LOG:
+                print(f"[hurt] round {hr['n']} hit {hr['hurt']} at frame {s.frame} (in-game {t} = {t / 60:.2f} s) "
+                      f"life {p[0]}->{life} {'in plan' if p[3] else 'normal play'}, nearest {cause}", file=sys.stderr)
+                if not p[3]:
+                    for h in self.hist[-30:]:
+                        print("[hurt]   " + h, file=sys.stderr)
+                sys.stderr.flush()
+        if hr is not None and not hr["over"] and in_round and (life == 0 or opp == 0):
+            hr["over"] = True                            # decided; later life changes are not counted
+            hr["t"] = (clock - hr["c0"]) & 0xFFFF
+            hr["result"] = "draw" if life == 0 and opp == 0 else ("lost" if life == 0 else "won")
+        # nearest harmful object (a guess at what hit; distance from the player's position)
+        near = None
+        bd = None
+        for o in s.objects:
+            if o.harmful:
+                d = max(abs(o.x - s.x), abs(o.y - s.y))
+                if bd is None or d < bd:
+                    bd, near = d, self.HURT_KIND.get(o.kind, f"kind{o.kind}")
+        self.prev_hurt_state = (life, s.frame, in_round, in_plan, near)
+
+    def start_hurt_round(self, clock: int, partial: bool) -> dict:
+        self.hurt_rounds_n += 1
+        # the in-game time is reset to 0 at round start, so when joined mid-round, count from 0 (matches the Lua elapsed time)
+        self.hurt_round = {"n": self.hurt_rounds_n, "c0": 0 if partial else clock, "partial": partial, "hurt": 0, "life": 0, "plan": 0,
+                           "over": False, "t": None, "result": None}
+        if self.HURT_LOG:
+            print(f"[hurt] round {self.hurt_rounds_n} start" + (" (joined mid-round: counting from here)" if partial else ""),
+                  file=sys.stderr, flush=True)
+        return self.hurt_round
+
+    def end_hurt_round(self):
+        hr = self.hurt_round
+        self.hurt_round = None
+        if hr is None:
+            return
+        self.stats["rounds"] += 1
+        self.stats["hurt_rounds"].append(hr["hurt"])
+        if self.HURT_LOG:
+            t = f"in-game {hr['t']} = {hr['t'] / 60:.2f} s" if hr["t"] is not None else "not decided"
+            print(f"[hurt] round {hr['n']} over: {hr['result'] or '-'}, {t}, hit {hr['hurt']} times "
+                  f"(life lost {hr['life']}, in plan {hr['plan']})" + (" (counted from mid-round)" if hr["partial"] else ""),
+                  file=sys.stderr, flush=True)
 
     def observe(self, s: State):
         """Call every frame (also while running a plan). Records the appearance and launch of sent attacks (kinds 10-12).
@@ -910,8 +1002,14 @@ class Agent:
         self.prev = None          # previous frame's (x, y, direction pressed)
         self.round_t = 0          # frames since the start of the round
         self.plan_seq = []        # sequence of directions to press (for moves that change direction midway)
-        self.stats = {"zako_frames": 0, "zako_still": 0, "zako_fire": 0, "hurt": 0}   # statistics while not running a plan
-        self.last_life = None
+        self.stats = {"zako_frames": 0, "zako_still": 0, "zako_fire": 0, "hurt": 0,   # statistics while not running a plan
+                      # hits (track_hurt; also counted while running plans): count, life lost, in a plan, nearest harmful object
+                      "hurt_plan": 0, "hurt_life": 0, "hurt_by": {},
+                      "rounds": 0, "hurt_rounds": []}   # number of rounds counted, and hits per round
+        self.prev_hurt_state = None
+        self.hurt_round = None            # the round whose hits are being counted (track_hurt)
+        self.hurt_rounds_n = 0
+        self.hurt_seen = 0                # frames whose RAM track_hurt has seen
         self.hist = []
         self.seen_attacks = set()
         self.emergencies = 0      # number of times moves changing direction midway were examined
@@ -1202,16 +1300,6 @@ class Agent:
                 and not any(o.kind in (1, 2, 3) for o in s.objects)):
             fire = 0
         bits |= self.plan | fire
-        if s.ram is not None:
-            life = s.ram[0xD014]
-            if self.last_life is not None and life < self.last_life[0] and s.frame <= self.last_life[1] + 2:
-                self.stats["hurt"] += 1               # life dropped while not running a plan
-                if self.HURT_LOG:
-                    print(f"[hurt] frame {s.frame} life {self.last_life[0]}->{life}", file=sys.stderr)
-                    for h in self.hist[-30:]:
-                        print("[hurt]   " + h, file=sys.stderr)
-                    sys.stderr.flush()
-            self.last_life = (life, s.frame)
         if self.HURT_LOG:
             near = sorted(s.objects, key=lambda o: max(abs(o.x - s.x), abs(o.y - s.y)))[:4]
             g = self.goal
@@ -1483,6 +1571,11 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                         except Exception:
                             pass
                     try:
+                        # count hits (every frame; whether a plan is running is the state before thinking about this frame)
+                        agent.track_hurt(st, perfect is not None and getattr(perfect, "active", None) is not None)
+                    except Exception:
+                        pass
+                    try:
                         agent.observe(st)             # appearance and launch of sent attacks (every frame, also while running plans)
                     except Exception:
                         pass
@@ -1584,6 +1677,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
             print(f"[agent] ERROR (connection loop):\n{traceback.format_exc()}", file=sys.stderr, flush=True)
         if rec:
             rec.close()
+        agent.end_hurt_round()                # also report the hits of a round cut off by disconnecting
         print(f"[agent] normal play: {agent.stats}", file=sys.stderr)
         if perfect is not None and hasattr(perfect, "aim_stats"):
             print(f"[agent] aim shift: {perfect.aim_stats}", file=sys.stderr)
