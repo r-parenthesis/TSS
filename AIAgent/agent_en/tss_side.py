@@ -36,6 +36,12 @@ SIDE_SPAN = 0x1000              # distance between 1P's and 2P's per-player valu
 XOFS = 0x4800                   # X on 2P's field - X on 1P's field
 OBJ_X = (0x02, 0x14, 0x4A, 0x64)      # always shifted (wraps at $10000; sent attacks fly in with X of the opponent's field)
 OBJ_X_ABS = (0x8C,)                    # shifted only when it looks like an absolute coordinate (+$8C of boss debris is an offset from the boss. P ROM $034EF2)
+# Coin object slot (1P $101F00 / 2P $105300). +$64 holds the animation table index (+$65) etc., not X.
+# Shifting it broke the index, the lookahead stopped (out-of-range read) at the frame the animation advanced, and hits
+# after that were not seen (2026-12-06: why reaper hits were not predicted on the 1P side; P ROM $023808-$02381A).
+# For the coin, only X (+$02) is shifted
+COIN_SLOT = 0x1F00
+COIN_X = (0x02,)
 # range of values that look like absolute coordinates (1P). 2P: + $4800
 X_LO, X_HI = 0x2000, 0xA000
 SIDE_X = tuple(range(0xB00, 0xC00, 8)) + (0xC0C, 0xD0A, 0xD2A, 0xD4A, 0xD6A)
@@ -113,7 +119,7 @@ def swap_ram(ram: bytes) -> bytes:
             fly = _approaching(r, o)
             if fly:
                 _mirror_flight(r, o, d)
-            for f in OBJ_X:
+            for f in (COIN_X if s * 0x100 == COIN_SLOT else OBJ_X):
                 if fly and f in (0x02, 0x64):
                     continue
                 v = struct.unpack_from(">H", r, o + f)[0]

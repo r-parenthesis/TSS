@@ -29,6 +29,7 @@ SCRIPT_PTR = S2 + 0x504     # 台本の今の位置（long）
 MARK, MARK_VAL = S2 + 0xFF, 0xA5   # デモで編隊を出したときの目印（$10D0FF。ゲームは使っていない）
 BONUS = S2 + 0x22C          # 攻撃の加速の値。パーフェクトで +10
 LOGIC = 0xBB0A               # ゲームの処理の回数（word。処理落ちしたフレームでは増えない）
+LOGIC_CAP = 59999           # ゲーム内時間の上限（999.98 秒）。ここで止まった後は、フレーム数で数える（PerfectPlayer._logic）
 LIFE = S2 + 0x14
 LIFE1 = 0xC014              # 1P の体力（ラウンドの終わりの判定に使う）
 SPEED = S2 + 0x50B
@@ -393,7 +394,13 @@ class PerfectPlayer:
         self.dodge_table = None  # tss_dodge.DodgeTable（手順ごとの、かわしてよい時刻と方向）
         self.evaluator = None    # (局面, [入力の並び]) -> 先読みの結果（tss_p2_agent.Agent.evaluate_plans。--rom のとき）
         self.plan_sim = None     # 手順の続きを先読みするシミュレーター（tss_p2_agent.GAME_SIM）
-        self.dodging = None      # (押す方向, 手順に戻るフレーム)
+        # (sim, predict_run の戻り値) -> 自機と物体の箱のすき間の最小（tss_p2_agent.path_min_gap）と、その物体の種類
+        self.path_gap = None
+        self.gap_kinds = None
+        # [押す方向, かわし終わるフレーム, 手順に戻るフレーム（かわし終わった後、その場で待つ）, これまでに待ったフレーム数]
+        self.dodging = None
+        self.verified_wait = 0   # _verify_dodges が選んだかわし方の、かわした後に待つフレーム数
+        self.return_stats = {"checked": 0, "wait": 0, "unsafe": 0}
         self.n_dodges = 0
         self.safe_until = -1     # このフレームまでは「手順を続けても当たらない」と分かっている
         self.dodge_log = None
@@ -404,7 +411,7 @@ class PerfectPlayer:
         self.rescue_resume = None    # 時間切れで救済の候補を調べ切れなかったとき: (キー, 最後に調べた t, 候補の番号, 使った時間)
         self.aim_stats = {"checked": 0, "danger": 0, "shift": 0, "no_shift": 0}
         self.death_arrival = None  # tss_p2_agent.death_arrival（死神の到達の予測）
-        self.death_skips = self.death_checks = 0
+        self.death_skips = self.death_checks = self.death_aborts = 0
         self.boss_skips = self.boss_checks = 0
         try:
             from tss_plan_paths import PlanPaths
@@ -615,11 +622,22 @@ class PerfectPlayer:
             return name, (gx, gy), (wx, wy, nkey), leave
         return None
 
+    def _logic(self, ram, frame):
+        """ゲームの処理の回数（$10BB0A）。上限（LOGIC_CAP。999.98 秒）で止まった後は、止まったときからのフレーム数を足す
+        （以前は上限で手順の時刻が進まなくなり、手順が止まった）"""
+        lc = struct.unpack(">H", ram[LOGIC:LOGIC + 2])[0]
+        if lc != LOGIC_CAP:
+            self.cap_frame = None
+            return lc
+        if getattr(self, "cap_frame", None) is None:
+            self.cap_frame = frame
+        return (lc + frame - self.cap_frame) & 0xFFFF
+
     def _start(self, key, entry, frame, ram, now=None):
         ctl = make_controller(entry, self.shim, demo=self.demo, robust=True)
         self.active = [key, entry, ctl, frame, ram[BONUS], ram[LIFE]]
         # この局面が手順の何フレーム目か（now - frame。0 か 1）から、手順の 0 フレーム目のゲームの処理の回数を求める
-        lc = struct.unpack(">H", ram[LOGIC:LOGIC + 2])[0]
+        lc = self._logic(ram, now if now is not None else frame)
         self.lc0 = (lc - ((now - frame) if now is not None else 0)) & 0xFFFF
         self.prev_t, self.prev_bits = None, None
         self.last_lives = (ram[LIFE1], ram[LIFE])
@@ -682,7 +700,7 @@ class PerfectPlayer:
         if self.active:
             key, entry, ctl, f0, bonus0, life0 = self.active[:6]
             if self.LOGIC_TIME:
-                t = (struct.unpack(">H", ram[LOGIC:LOGIC + 2])[0] - self.lc0) & 0xFFFF
+                t = (self._logic(ram, s.frame) - self.lc0) & 0xFFFF
             else:
                 t = s.frame - f0
             # ラウンドの終わり: どちらかの体力が 0 になった（2 フレーム後に場面のザコが消え、操作の印 $10597A が 0 になる）、
@@ -699,6 +717,14 @@ class PerfectPlayer:
                 self.prev_ptr = ptr
                 return None
             self.last_lives = lives
+            if not self.demo and self.DEATH_RUN and s.deaths and t % self.DEATH_RUN_EVERY == 0:
+                why = self._death_run(s, key, entry, t)
+                if why:
+                    # 死神が手順の途中で近く届く: 手順をやめて、ふだんの動き（ボムで死神を壊す・死神から逃げる）に任せる
+                    self.death_aborts += 1
+                    self._finish(False, f"reaper check at t={t}: {why} — gave up the perfect, back to normal play")
+                    self.prev_ptr = ptr
+                    return None
             if ((not self.demo or self.GUARD_IN_DEMO) and t >= self.STAR_CHECK_T and self.parse_key(key, self.lib["speed"])[0] in self.STAR_FORMS
                     and not ram[S2 + 0x510]):
                 # 泡の特殊編隊（32〜39）は、編隊が出ると同時に星コインが出る（ほかのコインが出ているときなどを除く）。
@@ -801,12 +827,20 @@ class PerfectPlayer:
                 if self.lure is not None:
                     ctl = self.lure             # ここから先は端へ動く操作を手順の続きとして扱う（危険の確認・かわす処理もこれで）
                 if self.dodging is not None:
-                    # かわしている最中: 決めた方向を押し続ける（撃たない）。終わったら手順に戻る
-                    dir_, until = self.dodging
+                    # かわしている最中: 決めた方向を押し続ける（撃たない）。その後、決めたフレーム数だけその場で待つ。
+                    # 終わったら、手順に戻る動きを先読みし、攻撃に当たる・かすめるなら、もう少しその場で待ってから戻る
+                    dir_, until, back, waited = self.dodging
                     if t < until:
                         return dir_
+                    if t < back:
+                        return 0
+                    w = self._return_wait(s, key, ctl, t, waited) if self.RETURN_CHECK and not self.demo else 0
+                    if w:
+                        self.dodging = [0, t, t + w, waited + w]
+                        return 0
                     self.dodging = None
-                    self.log(f"[perfect] formation {key}: t={t} back to the plan")
+                    self.log(f"[perfect] formation {key}: t={t} back to the plan"
+                             + (f" (after waiting {waited} frames)" if waited else ""))
                 if not self.demo and self.AIM_DODGE:
                     # 手順の途中で飛び出す攻撃: 手順の位置を狙って落ちてくるなら、飛び出す直前に横へずれて狙いをそらす
                     try:
@@ -821,7 +855,7 @@ class PerfectPlayer:
                                 from tss_dodge import DIR_NAME
                                 self.log(f"[perfect] formation {key}: t={t} {why_}: shift {DIR_NAME.get(dir_, dir_)} for {k_} frames, "
                                          f"then back to the plan")
-                                self.dodging = (dir_, t + k_)
+                                self.dodging = [dir_, t + k_, t + k_, 0]
                                 self.n_dodges += 1
                                 self.aim_stats["shift"] += 1
                                 return dir_
@@ -836,7 +870,9 @@ class PerfectPlayer:
                         return None
                     if act != "continue":
                         dir_, k = act
-                        self.dodging = (dir_, t + k)
+                        w = self.verified_wait if self.verified_wait else 0
+                        self.verified_wait = 0
+                        self.dodging = [dir_, t + k, t + k + w, w]
                         self.n_dodges += 1
                         return dir_
                 if not self.demo and self._danger(s):
@@ -849,7 +885,9 @@ class PerfectPlayer:
                         return None
                     if act != "continue":
                         dir_, k = act
-                        self.dodging = (dir_, t + k)
+                        w = self.verified_wait if self.verified_wait else 0
+                        self.verified_wait = 0
+                        self.dodging = [dir_, t + k, t + k + w, w]
                         self.n_dodges += 1
                         return dir_
                 if self.bubble12 is not None and not self.demo:
@@ -1556,6 +1594,43 @@ class PerfectPlayer:
         t, slot = min(hits)
         return f"a reaper (slot {slot}) would reach the player at t={t} {how} (the formation ends at t={t_end})"
 
+    # 死神（手順の実行中）: 手順を始めるときに届かなかった死神も、手順の途中で新しく出る・かわした後で通り道がずれるなどで
+    # 届くことがある（2026-12-07 の試験: 31/1 の手順の途中、t=84 にかわした後に手順へ戻り、t=111 に死神に捕まった。
+    # 手順の実行中は、ふだんの動きの死神の判断（ボム・逃げる方向）が働かない）。
+    # DEATH_RUN_EVERY フレームごとに、今の位置から手順の残りの通り道（_death_check と同じ近づき方）を進むとして死神の到達を
+    # 予測し、DEATH_RUN_SOON フレーム以内に届くなら、手順をやめる（--no-death-run で止める）
+    DEATH_RUN = True
+    DEATH_RUN_EVERY = 4
+    DEATH_RUN_SOON = 45
+    DEATH_RUN_MARGIN = 4 * DOT
+
+    def _death_run(self, s, key, entry, t):
+        """手順の実行中: 死神が DEATH_RUN_SOON フレーム以内に届くなら、その説明の文字列。届かなければ None"""
+        if self.death_arrival is None:
+            return None
+        pp = self.plan_paths.get(key, entry, self.lib["plans"].get(key, [])) if self.plan_paths is not None else None
+        x0, y0 = s.x, s.y
+        if pp is not None:
+            at = pp[1]
+            v = self.cur_speed(s.ram)
+
+            def me_at(u, _at=at):
+                tx, ty = _at(t + u)
+                lim = v * u
+                return x0 + max(-lim, min(lim, tx - x0)), y0 + max(-lim, min(lim, ty - y0))
+            how = "along the rest of the plan's path"
+        else:
+            me_at = (lambda u: (x0, y0))
+            how = "staying here (no path)"
+        ag = self.agent
+        info = self.death_arrival(s, self.DEATH_RUN_SOON, me_path=me_at, margin=self.DEATH_RUN_MARGIN,
+                                  freeze=(ag.freeze_left if ag is not None else 0))
+        hits = [(r["hit_t"], r["slot"]) for r in info if r["hit_t"] is not None]
+        if not hits:
+            return None
+        u, slot = min(hits)
+        return f"a reaper (slot {slot}) would reach the player in {u} frames {how}"
+
     # ボス: 手順を始める前に、手順どおりに動いたときに、ボスの本体（種類 20）・ダメージを受ける部分（21）が自機に近づくかを
     # 先読みする（2026-12-04 のテストプレイ: 次の編隊の待機位置が、真下へ降りてくるボスの通り道にあり、そのまま手順を
     # 始めて、ボスに当たった）。ボスが自機のフィールドにいるときだけ調べる。自機の動きは、手順のコントローラーを
@@ -1740,7 +1815,9 @@ class PerfectPlayer:
     # （2026-12-02 の MAME の試験: --prep で手順を待つ位置の近くから始めるようになると、ずれた先でザコに触れる被弾が増えた）
     AIM_SAFE_CHECK = True
     SHIFT_CONTACT = 7 * DOT    # ずれている間〜戻った後しばらく、編隊ザコの中心とこれより近づくなら、触れるとみなす
-    SHIFT_AFTER = 12           # 戻った後も、これだけのフレームは調べる
+    # 戻った後も、これだけのフレームは調べる。12 → 24（2026-12-06 の 1.2.1 との対戦のリプレイ: ずれた・かわした後に手順へ戻り、
+    # 確かめた範囲のすぐ後で、落ちてくる攻撃の下へ入って被弾していた）
+    SHIFT_AFTER = 24
     # 返事が遅れると、横へずれる入力がそのまま数フレーム残る（2026-12-03 のテストプレイ: ザコの列の方へずれた後、
     # 返事の遅れで戻るのが遅れ、ザコに触れた）。ずれる長さを SHIFT_LAG フレーム延ばした場合も、同じ基準で確かめる
     SHIFT_LAG = 4
@@ -1803,6 +1880,7 @@ class PerfectPlayer:
 
     def _dodge_decision(self, s, key, ctl, t, why="danger"):
         """危ない物体が近いとき: "continue"（手順を続けても当たらない）/ (方向, k)（かわす）/ None（手順をやめる）"""
+        self.verified_wait = 0
         if t <= self.safe_until:
             return "continue"
         allowed = self.dodge_table.allowed(key, t, self.active[1] if self.active else None) if self.dodge_table else []
@@ -1889,51 +1967,116 @@ class PerfectPlayer:
         return (d, k)
 
     DODGE_VERIFY = True
-    DODGE_TAIL = 16            # かわした後、手順に戻ってからも、これだけのフレームは当たらないことを確かめる
+    # かわした後、手順に戻ってからも、これだけのフレームは当たらないことを確かめる。16 → 32（SHIFT_AFTER と同じ理由）。
+    # 体力が減らないことに加えて、この範囲全体で箱のすき間が CONTINUE_GAP より大きいこと（ぎりぎりかすめない）も確かめる
+    DODGE_TAIL = 32
+    # 手順に戻る前の確認（RETURN_CHECK）: かわし終わったら、手順に戻る動きを RETURN_LOOK フレーム先読みし、体力が減るか、
+    # 箱のすき間が CONTINUE_GAP 以下になる（攻撃の通り道を横切る・落ちてくる攻撃の下へ入る）なら、RETURN_WAITS の
+    # フレーム数だけその場で待ってから戻る場合を順に調べ、安全なものがあれば待つ（1 回のかわしで合わせて RETURN_WAIT_MAX まで）。
+    # 手順のコントローラーは、手順の次の位置へ最短で全速で向かい、攻撃を避けないため（2026-12-06 のリプレイ: 右へかわした後、
+    # 左へ戻るときに攻撃の 11 ドットそばを通り、戻った先で別の攻撃の真下に止まって撃ち、被弾した）。
+    # かわし方を選ぶとき（_verify_dodges）も、すぐ戻る場合で安全なものがなければ、待ってから戻る場合を調べる
+    RETURN_CHECK = True
+    RETURN_LOOK = 32
+    RETURN_WAITS = (6, 12, 18)
+    RETURN_WAIT_MAX = 24
     RESCUE_SKIP_NEAR = 6       # 手順どおりでこのフレーム数以内に当たるときは、救済の先読みをしない
 
-    def _verify_dodges(self, s, ctl, t, dodges, key):
-        """dodges（よい順）のうち、かわしてから手順に戻る動きを k + DODGE_TAIL フレーム先読みして、体力が減らず、
-        最初の DODGE_H フレームの箱のすき間も CONTINUE_GAP より大きいものを返す（(評価, (d, k)) の形。なければ None）。
-        1 フレームの持ち時間（FRAME_BUDGET）を過ぎたら、それ以上は調べない（最初の 1 つは必ず調べる）"""
+    def _return_run(self, s, ctl, t, pre, n):
+        """今（手順の t フレーム目）から、pre の入力（かわす・待つ）を与え、その後は手順に戻る動きを n フレーム先読みする。
+        (体力が減ったか, 箱のすき間の最小（path_gap がなければ None）, 与えた入力の並び)"""
         from tss_dodge import clone_controller
         sim = self.plan_sim
         life0 = s.ram[LIFE]
-        H = self.DODGE_H
-        for n_, (d, k) in enumerate(dodges):
-            if n_ > 0 and self._time_left() <= 0.003:
-                self.dodge_stats["verify_timeout"] = self.dodge_stats.get("verify_timeout", 0) + 1
-                break
-            c = clone_controller(ctl)
-            c.sim = sim
-            out = []
-            hurt = [False]
+        c = clone_controller(ctl)
+        c.sim = sim
+        out = []
+        hurt = [False]
 
-            def inp(i, d=d, k=k, c=c, out=out, hurt=hurt):
-                tt = t + i - 1
-                if i > 1 and bytes(sim.u.mem_read(0x100000 + LIFE, 1))[0] < life0:
-                    hurt[0] = True
-                    raise _LureStop()
-                if tt < t + k:
-                    b = d
-                else:
-                    b = plan_bits(c, tt)[0]
-                out.append(b)
-                return b
-            try:
-                sim.predict_run(s.ram, s.regs, k + self.DODGE_TAIL, p2_input=inp)
-                if bytes(sim.u.mem_read(0x100000 + LIFE, 1))[0] < life0:
-                    hurt[0] = True
-            except _LureStop:
-                pass
-            if hurt[0]:
-                self.dodge_stats["verify_hit"] = self.dodge_stats.get("verify_hit", 0) + 1
-                continue
-            seq = (out + [0] * H)[:H]
-            ev = self.evaluator(s, [seq])[0]
-            if ev[6] > H and ev[1] > self.CONTINUE_GAP:
-                return ((ev[0], ev[1], -k), (d, k))
-            self.dodge_stats["verify_close"] = self.dodge_stats.get("verify_close", 0) + 1
+        def inp(i):
+            tt = t + i - 1
+            if i > 1 and bytes(sim.u.mem_read(0x100000 + LIFE, 1))[0] < life0:
+                hurt[0] = True
+                raise _LureStop()
+            b = pre[i - 1] if i - 1 < len(pre) else plan_bits(c, tt)[0]
+            out.append(b)
+            return b
+        frames = None
+        try:
+            frames = sim.predict_run(s.ram, s.regs, n, kinds=self.gap_kinds, p2_input=inp)
+            if bytes(sim.u.mem_read(0x100000 + LIFE, 1))[0] < life0:
+                hurt[0] = True
+        except _LureStop:
+            pass
+        gap = None
+        if not hurt[0] and frames is not None and self.path_gap is not None:
+            gap = self.path_gap(sim, frames)
+        return hurt[0], gap, out
+
+    def _return_safe(self, hurt, gap):
+        return not hurt and (gap is None or gap > self.CONTINUE_GAP)
+
+    def _return_wait(self, s, key, ctl, t, waited):
+        """かわし終わったとき: 手順にすぐ戻ってよければ 0、その場で待つならそのフレーム数（RETURN_CHECK の説明）"""
+        if self.plan_sim is None or s.regs is None:
+            return 0
+        self.return_stats["checked"] += 1
+        try:
+            hurt, gap, _ = self._return_run(s, ctl, t, [], self.RETURN_LOOK)
+            if self._return_safe(hurt, gap):
+                return 0
+            why = "would be hit" if hurt else f"would come within {gap / DOT:.1f} dots of an object"
+            for w in self.RETURN_WAITS:
+                if waited + w > self.RETURN_WAIT_MAX or self._time_left() <= 0.003:
+                    break
+                hurt_w, gap_w, _ = self._return_run(s, ctl, t, [0] * w, w + self.RETURN_LOOK)
+                if self._return_safe(hurt_w, gap_w):
+                    self.return_stats["wait"] += 1
+                    self.log(f"[perfect] formation {key}: t={t} going back to the plan now {why}: "
+                             f"wait {w} frames here first")
+                    return w
+        except Exception as e:
+            self.log(f"[perfect] return check failed ({e})")
+            return 0
+        self.return_stats["unsafe"] += 1
+        self.log(f"[perfect] formation {key}: t={t} going back to the plan now {why}, and waiting does not help: go back")
+        return 0
+
+    def _verify_dodges(self, s, ctl, t, dodges, key):
+        """dodges（よい順）のうち、かわしてから手順に戻る動きを k + DODGE_TAIL フレーム先読みして、体力が減らず、
+        その範囲で箱のすき間が CONTINUE_GAP より大きく、最初の DODGE_H フレームの箱のすき間も CONTINUE_GAP より大きいものを
+        返す（(評価, (d, k)) の形。なければ None）。すぐ戻る場合がだめなら、かわした後に RETURN_WAITS だけ待ってから戻る場合も
+        調べ、選んだ待ち時間を self.verified_wait に入れる。
+        1 フレームの持ち時間（FRAME_BUDGET）を過ぎたら、それ以上は調べない（最初の 1 つは必ず調べる）"""
+        H = self.DODGE_H
+        self.verified_wait = 0
+        waits = (0,) + (tuple(self.RETURN_WAITS) if self.RETURN_CHECK else ())
+        n_ = 0
+        for d, k in dodges:
+            for w in waits:
+                if n_ > 0 and self._time_left() <= 0.003:
+                    self.dodge_stats["verify_timeout"] = self.dodge_stats.get("verify_timeout", 0) + 1
+                    return None
+                if w > self.RETURN_WAIT_MAX:
+                    break
+                n_ += 1
+                hurt, gap, out = self._return_run(s, ctl, t, [d] * k + [0] * w, k + w + self.DODGE_TAIL)
+                if hurt:
+                    self.dodge_stats["verify_hit"] = self.dodge_stats.get("verify_hit", 0) + 1
+                    continue
+                if not self._return_safe(hurt, gap):
+                    self.dodge_stats["verify_graze"] = self.dodge_stats.get("verify_graze", 0) + 1
+                    continue
+                seq = (out + [0] * H)[:H]
+                ev = self.evaluator(s, [seq])[0]
+                if ev[6] > H and ev[1] > self.CONTINUE_GAP:
+                    self.verified_wait = w
+                    if w:
+                        self.dodge_stats["verify_wait"] = self.dodge_stats.get("verify_wait", 0) + 1
+                        self.log(f"[perfect] formation {key}: t={t} going back right after the dodge is not safe: "
+                                 f"wait {w} frames after it")
+                    return ((ev[0], ev[1], -k), (d, k))
+                self.dodge_stats["verify_close"] = self.dodge_stats.get("verify_close", 0) + 1
         return None
 
     # 中止する前の救済: 近い先（DODGE_H フレーム）の先読みで「手順を続けると当たる・かわす表のかわし方もだめ」となったとき、

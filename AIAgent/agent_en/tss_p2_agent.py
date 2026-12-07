@@ -364,6 +364,13 @@ def player_box(s: "State"):
 
 FREEZE_LEN = 35          # number of game logic runs during which $10BB40 = 1 (whole game stopped) lasts (35 in all 14 cases in MAME records; 46-47 screen frames)
 
+# Invincibility after stun (INV_DEATH; --no-inv-death turns it off): player (2P) +$7C ($10597C, word) holds the remaining number
+# of game logic runs; $FFFF when unused. In the 2026-12-07 MAME record (tss_fdeath3.inp) it became 59 at frame 122722 when the stun
+# ended and counted down by 1 back to $FFFF around frame 122786. Neither reapers nor zako hit the player meanwhile (checked in fastsim).
+# The reaper arrival prediction (death_arrival) does not count an overlap during this time as a hit
+INV_DEATH = True
+INV_ADDR = 0x597C
+
 
 def death_arrival(s: "State", frames: int = DEATH_LOOK, me=None, me_box=None, margin: int = 0, freeze: int = 0,
                   me_path=None):
@@ -378,6 +385,8 @@ def death_arrival(s: "State", frames: int = DEATH_LOOK, me=None, me_box=None, ma
             When $10BB40 = 3 (end of round), reapers no longer move, so treated as not reaching.
     Compared with the game's routines (player not moving) on 65 states from MAME records, all 55 predicted to reach did so on the same frame
     (excluding states where it was deflected by other objects or the round ended).
+
+    Invincibility (INV_DEATH): while the player's +$7C remains (t at most that value), an overlap does not count as a hit.
 
     Returns: list in the same order as s.deaths. Each element is a dict:
         hit_t   first frame of arrival (t frames later; 1 = next frame). None if it does not reach
@@ -394,6 +403,10 @@ def death_arrival(s: "State", frames: int = DEATH_LOOK, me=None, me_box=None, ma
     if s.ram is not None and s.ram[0xBB40] == 3:
         freeze = frames
     preds = predict_deaths(s, frames, me_path=path, freeze=freeze)
+    inv = 0
+    if INV_DEATH and s.ram is not None:
+        w = (s.ram[INV_ADDR] << 8) | s.ram[INV_ADDR + 1]
+        inv = 0 if w == 0xFFFF else w
     out = []
     for d, dpath in zip(s.deaths, preds):
         box = d.box or DEATH_BOX
@@ -404,7 +417,7 @@ def death_arrival(s: "State", frames: int = DEATH_LOOK, me=None, me_box=None, ma
             g = _gap(px_, py_, mbox, x, y, box)
             if g < r["min_gap"]:
                 r["min_gap"], r["min_t"] = g, t
-            if g <= margin:
+            if g <= margin and t > inv:
                 r["hit_t"] = t
                 break
         out.append(r)
@@ -414,6 +427,9 @@ def death_arrival(s: "State", frames: int = DEATH_LOOK, me=None, me_box=None, ma
 # ---------------------------------------------------------------------------
 # Lookahead (tss_sim.py; runs the game's own routines in a 68000 emulator)
 # ---------------------------------------------------------------------------
+# cap of the in-game time (logic step counter $10BB0A). It stops here at 999.98 s and no longer increases while the game runs
+LOGIC_CAP = 59999
+LOGIC_CAP_B = LOGIC_CAP.to_bytes(2, "big")
 GAME_SIM = None          # created in main() when --rom is given
 # Mashing while stunned: while 2P's player state $105940 is 6 (stunned), press these two alternately every frame.
 # Stun time (player +$68) decreases by 4 per button newly pressed ($10D0C3) (and also by 2 every frame).
@@ -429,6 +445,48 @@ MID_LOGIC_SKIP = True
 FRAME_WAIT_PC = (0x00492A, 0x00492F)
 STUN_PATTERN = (0x15, 0x0A)     # up, left, A / down, right
 STUN_STATE = 6
+# Knocked-back stiffness ($105940 = 5) and stun (6): the player cannot move and cannot bomb. With low life (4 in the 2026-12-07
+# test), touching a zako does not reduce life but puts the player in this state. In the lookahead, entering this state counts as
+# a hit even if life does not drop (HIT_STATES_REAL; --no-stun-hit turns it off. 2026-12-07 test, round 3: at life 4 the player
+# touched zako, stayed stiff/stunned and was caught by a reaper while holding 7 bombs. From frame 123070, every direction touched
+# a zako within 8-23 frames; only a bomb prevented it)
+HIT_STATES = (5, 6)
+HIT_STATES_REAL = True
+# Bomb while stiff/stunned (STUN_BOMB; --no-stun-bomb turns it off): if B is held at the moment the stiffness/stun ends, a bomb
+# comes out. While stiff/stunned, every STUN_BOMB_EVERY frames, look ahead STUN_BOMB_LOOK frames with mashing only (no bomb) and
+# with B mixed into every other frame of the mashing; mix in B only when life drops without a bomb and not with one (or the drop
+# is delayed by STUN_BOMB_GAIN frames or more). (Same scene: mixing in B from frame 123100 made a bomb come out when the stun
+# ended around 123130 and destroyed the reaper)
+STUN_BOMB = True
+STUN_BOMB_LOOK = 120
+STUN_BOMB_EVERY = 4
+STUN_BOMB_GAIN = 60
+
+
+def stun_bomb_check(s: "State") -> Optional[bool]:
+    """While stiff/stunned: True if B should be mixed in, False if not, None if the lookahead is unavailable"""
+    if GAME_SIM is None or s.ram is None or s.regs is None or s.ram[0xD021] == 0:
+        return None
+    n, life0, held1 = STUN_BOMB_LOOK, s.ram[0xD014], s.ram[0xFD96]
+    # Keep mashing (STUN_PATTERN) during the stiffness (5) too (the stun (6) that follows ends sooner. In the frame-123100 scene,
+    # pressing only B every other frame was too late; mashing with B mixed in was in time)
+    base = [STUN_PATTERN[t % 2] for t in range(n)]
+    res = []
+    old = getattr(GAME_SIM, "record_boxes", True)
+    GAME_SIM.record_boxes = True
+    try:
+        for inp in (base, [b | (BOMB if t % 2 == 0 else 0) for t, b in enumerate(base)]):
+            if getattr(GAME_SIM, "FAST_INPUTS", False):
+                GAME_SIM.predict_run(s.ram, s.regs, n, kinds=(5,), p2_input=inp, p1_input=held1)
+            else:
+                GAME_SIM.predict_run(s.ram, s.regs, n, kinds=(5,), p2_input=lambda t, _i=inp: _i[t - 1],
+                                     p1_input=lambda t: held1)
+            lives = [bx.get("life", life0) for bx in GAME_SIM.last_boxes]
+            res.append(next((t for t, l in enumerate(lives, 1) if l < life0), n + 1))
+    finally:
+        GAME_SIM.record_boxes = old
+    no_bomb, with_bomb = res
+    return no_bomb <= n and (with_bomb > n or with_bomb - no_bomb >= STUN_BOMB_GAIN)
 
 PERFECT = None           # formation perfect plans (tss_perfect_play.PerfectPlayer). Loaded with --perfect in main()
 
@@ -522,6 +580,25 @@ def _gap(ax, ay, abox, bx, by, bbox) -> int:
 STOP_ON_HIT = True
 
 
+def path_min_gap(sim, frames):
+    """From frames returned by sim.predict_run (called with kinds) and sim.last_player_path / last_boxes, the smallest gap between
+    2P's player box and the objects' boxes over all frames (same computation as score_candidate; capped at Agent.SAFE_GAP).
+    Used when looking ahead the move back to the plan (tss_perfect_play.PerfectPlayer._return_run)"""
+    path, boxes = sim.last_player_path, sim.last_boxes
+    min_gap = Agent.SAFE_GAP
+    for t, objs in enumerate(frames):
+        if t >= len(path):
+            break
+        mx, my = path[t]
+        bx = boxes[t] if t < len(boxes) else {}
+        mbox = bx.get("me") or Agent.ME_BOX
+        for slot, kind, ox, oy, hp in objs:
+            g = _gap(mx, my, mbox, ox, oy, bx.get(slot) or Agent.OBJ_BOX)
+            if g < min_gap:
+                min_gap = g
+    return min_gap
+
+
 def score_candidate(sim, ram: bytes, regs, inputs, kinds, margin, safe_gap, me_box, obj_box, value_t=None):
     """When the game is advanced with the candidate inputs inputs (2P's input sequence for t = 1..),
     (first hit frame, minimum gap, bombs increased?, coin wasted?, minimum distance to the bomb coin, value,
@@ -585,9 +662,10 @@ def score_candidate(sim, ram: bytes, regs, inputs, kinds, margin, safe_gap, me_b
             prev_coin = c if (c and c[4] == 1) else None
         coin_dist = coin_dist or 0
     life0 = ram[0xD014]
+    st_hit = HIT_STATES_REAL and ram[0x5940] not in HIT_STATES      # if not stiff/stunned now, entering it is also a hit
     real_hit = n + 1
     for t in range(min(len(path), len(boxes))):
-        if boxes[t].get("life", life0) < life0:
+        if boxes[t].get("life", life0) < life0 or (st_hit and boxes[t].get("pstate") in HIT_STATES):
             real_hit = t + 1
             break
     room = edge_room(*path[-1]) if path else 0
@@ -748,11 +826,116 @@ class Agent:
     CHASE_DIVE = 0x40         # do not chase zako that come down toward the player faster than this
     SHOT_VY = 0x2C0           # upward shot speed per frame (substitute when there is no RAM; character 3; tss_speeds.SHOT)
 
+    def _plan_path(self, s: State, plan, then=None, frames=0):
+        """Player position f(t) after the candidate move (one direction or a per-frame sequence) (t = 0 is now; stays after H frames)
+        If then is given, keep moving in that direction after H frames (stopping at the edges))"""
+        seq = list(plan) if isinstance(plan, (list, tuple)) else [plan] * self.H
+        sp = max(self.speed, DOT)
+        x, y = s.x, s.y
+        pts = []
+        for b in seq[:self.H]:
+            if b & RIGHT:
+                x = min(x + sp, FIELD_X[1])
+            elif b & LEFT:
+                x = max(x - sp, FIELD_X[0])
+            if b & UP:
+                y = min(y + sp, FIELD_Y[1])
+            elif b & DOWN:
+                y = max(y - sp, FIELD_Y[0])
+            pts.append((x, y))
+        if then:
+            for _ in range(max(0, frames - len(pts))):
+                if then & RIGHT:
+                    x = min(x + sp, FIELD_X[1])
+                elif then & LEFT:
+                    x = max(x - sp, FIELD_X[0])
+                if then & UP:
+                    y = min(y + sp, FIELD_Y[1])
+                elif then & DOWN:
+                    y = max(y - sp, FIELD_Y[0])
+                pts.append((x, y))
+        if not pts:
+            pts = [(x, y)]
+        return lambda t: (s.x, s.y) if t <= 0 else pts[min(t, len(pts)) - 1]
+
+    def center_plan(self, s: State, target=None):
+        """A move (sequence of H frames) toward the center of the nearest reaper's turning circle, staying once there; also returns the center"""
+        if target is not None:
+            cx, cy = target
+        elif not s.deaths or not s.death_turn or not s.death_speed:
+            return None, None
+        else:
+            cx, cy = self._circle_center(s)
+        return self._seq_to(s, cx, cy), (cx, cy)
+
+    def _circle_center(self, s: State):
+        d = min(s.deaths, key=lambda o: (o.x - s.x) ** 2 + (o.y - s.y) ** 2)
+        a = d.heading * 2 * math.pi / 0x8000
+        R = s.death_speed / (s.death_turn * 2 * math.pi / 0x8000)
+        ca, sa = math.cos(a), math.sin(a)
+        side = 1 if ca * (s.y - d.y) - sa * (s.x - d.x) >= 0 else -1      # player on the left (CCW) or right of the heading
+        cx = int(d.x - sa * R * side)
+        cy = int(d.y + ca * R * side)
+        cx = max(FIELD_X[0], min(cx, FIELD_X[1]))
+        cy = max(FIELD_Y[0], min(cy, FIELD_Y[1]))
+        return cx, cy
+
+    def _seq_to(self, s: State, cx: int, cy: int):
+        sp = max(self.speed, DOT)
+        x, y, seq = s.x, s.y, []
+        for _ in range(self.H):
+            b = 0
+            if cx - x > sp // 2:
+                b |= RIGHT; x += sp
+            elif x - cx > sp // 2:
+                b |= LEFT; x -= sp
+            if cy - y > sp // 2:
+                b |= UP; y += sp
+            elif y - cy > sp // 2:
+                b |= DOWN; y -= sp
+            seq.append(b)
+        return seq
+
+    def death_first(self, s: State, plan) -> int:
+        """Frames until a reaper reaches the player if it stays after the move (stage 1 only; DEATH_ESC_LOOK + 1 if none)"""
+        L = self.DEATH_ESC_LOOK
+        res = death_arrival(s, L, me_path=self._plan_path(s, plan), freeze=self.freeze_left)
+        return min((r["hit_t"] for r in res if r["hit_t"] is not None), default=L + 1)
+
+    def death_escape(self, s: State, plan) -> int:
+        """Frames until a reaper reaches the player after the candidate move (DEATH_ESC_LOOK + 1 if none does).
+        Stage 1: staying after the candidate move. With DEATH_ESC_TWO (two-stage lookahead), if stage 1 is earlier than DEATH_ESC_CAP,
+        use the latest arrival over continuing in any of the 9 directions (staying included) after the candidate move.
+        A reaper always reaches a player that stays, so stage 1 alone picked "run straight away" and ended in corners (where there is
+        no further direction to escape). Stage 2 lets moves that keep escaping (e.g. slipping past the reaper's side) be chosen"""
+        L = self.DEATH_ESC_LOOK
+
+        def first(path):
+            res = death_arrival(s, L, me_path=path, freeze=self.freeze_left)
+            return min((r["hit_t"] for r in res if r["hit_t"] is not None), default=L + 1)
+        t1 = first(self._plan_path(s, plan))
+        if not self.DEATH_ESC_TWO or t1 >= self.DEATH_ESC_CAP:
+            return t1
+        best = t1
+        for d in MOVES:
+            if d == STAY:
+                continue
+            best = max(best, first(self._plan_path(s, plan, then=d, frames=L)))
+            if best > L:
+                break
+        self.death_two += 1
+        return best
+
     def chase_goal(self, s: State):
         """Firing position (x, y, "chase", None) or None. Target order: approaching zako -> low zako -> zako with little HP"""
+        c = next(self._chase_cands(s), None)
+        return None if c is None else c[0]
+
+    def _chase_cands(self, s: State):
+        """Yield firing position candidates ((x, y, "chase", None), target zako) in target order (see chase_goal)"""
         zs = [o for o in s.objects if o.kind in (1, 2, 3) and o.hp > 0]
         if not zs:
-            return None
+            return
 
         def threat(o):
             for t in range(0, 41, 4):
@@ -769,16 +952,171 @@ class Agent:
             k = max(1, (o.y - gy) // (self.shot_vy or self.SHOT_VY))   # frames for the shot to reach (approximate)
             gx = min(max(o.x + o.dx * k, FIELD_X[0]), FIELD_X[1])
             gy = max(FIELD_Y[0], min(o.y + o.dy * k - self.CHASE_BELOW, FIELD_Y[1]))
-            return (gx, gy, "chase", None)
-        return None
+            yield (gx, gy, "chase", None), o
+
+    # Clear what is left of an incomplete formation (found by track_formation; decide chases the zako left
+    # before going to the next formation's waiting position)
+    CLEAR = True
+    CLEAR_GAP = 45            # after a formation zako falls (or leaves), if no other one falls for this many frames the
+                              # formation counts as incomplete (same as tss_perfect_play.PerfectPlayer.CHAIN_GAP: wait while the chain runs)
+
+    def track_formation(self, s: State, in_plan: bool):
+        """Call every frame (also while a plan runs). Checks whether the current formation is incomplete (the perfect plan
+        was given up, or some zako fell (blast, shot, left the screen) and then the chain stopped with zako left) and puts
+        the reason in self.form["broken"]. The zako left of an incomplete formation cannot give a perfect, so decide shoots
+        them instead of waiting at the waiting position. A new formation (the spawned count $10D50E went down) or being
+        outside a round starts over"""
+        r = s.ram
+        if r is None:
+            return
+        in_round = r[0x5928] != 0 and r[0x597A] == 1
+        n = r[0xD50E]
+        alive = {o.slot for o in s.objects if o.kind in (1, 2, 3)}
+        f = self.form
+        if not in_round or f is None or n < f["n"]:
+            if f is not None and f["broken"]:
+                self._clear_end(s, f, "left" if f["alive"] else "cleared")
+            self.form = None if not in_round else \
+                {"n": n, "alive": alive, "kills": 0, "last_kill": None, "plan": False, "broken": None, "since": None}
+            return
+        died = f["alive"] - alive
+        if died:
+            f["kills"] += len(died)
+            f["last_kill"] = s.frame
+        f["n"], f["alive"] = n, alive
+        if in_plan:
+            f["plan"] = True
+        if f["broken"] is None and alive and not in_plan:
+            why = None
+            if f["plan"]:
+                why = "the perfect plan was given up"
+            elif f["kills"] and s.frame - f["last_kill"] > self.CLEAR_GAP:
+                why = f"{f['kills']} zako were destroyed and no more fell for {s.frame - f['last_kill']} frames"
+            if why:
+                f["broken"], f["since"] = why, s.frame
+                self.clear_stats["formations"] += 1
+                if self.HURT_LOG:
+                    print(f"[clear] f{s.frame} formation incomplete ({why}): shoot the {len(alive)} zako left "
+                          f"before going to the next waiting position", file=sys.stderr, flush=True)
+        elif f["broken"] and not alive and r[0xD50A] != 0:
+            self._clear_end(s, f, "cleared")
+            f["broken"] = ""                      # done (count it only once)
+
+    def _clear_end(self, s: State, f, how):
+        self.clear_stats[how] += 1
+        self.clear_stats["frames"] += s.frame - f["since"]
+        if self.HURT_LOG:
+            print(f"[clear] f{s.frame} {'all zako left are gone' if how == 'cleared' else 'formation ended with zako left'} "
+                  f"({s.frame - f['since']} frames)", file=sys.stderr, flush=True)
+
+    # Go to shoot the zako left only when it is safe (2026-12-06 MAME test: always chasing them, all 13 hits outside plans
+    # happened while chasing (6 zako contacts, 6 attacks)). Predict going straight to the firing position and staying
+    # there for SAFE_LOOK frames (_safe_tracks, _safe_gap); if the gap to attacks or zako is too small, do not go there
+    CLEAR_ATT = 10 * DOT      # gap to attacks (reaper, sent attacks, boss parts) must be at least this
+    CLEAR_ZAKO = 6 * DOT      # gap to formation zako must be at least this
+    CLEAR_NEAR = 16 * DOT     # do not chase zako closer than this to the player (leave them to dodging)
+    CLEAR_TRIES = 3           # number of firing position candidates to check
+    CLEAR_EVERY = 6           # check again every this many frames
+
+    def clear_goal(self, s: State):
+        """Firing position (x, y, "chase", None) for the zako left of an incomplete formation, or None (no safe one)"""
+        c = self.clear_cache
+        if c is not None and 0 <= s.frame - c[0] < self.CLEAR_EVERY:
+            return self._chase_lead(s, c[1])
+        tracks = None
+        res = None
+        tried = 0
+        for g, z in self._chase_cands(s):
+            if max(abs(z.x - s.x), abs(z.y - s.y)) < self.CLEAR_NEAR:
+                continue
+            if tracks is None:
+                tracks = self._safe_tracks(s)
+            ga, gz = self._safe_gap(s, tracks[0], tracks[1], g[0], g[1])
+            tried += 1
+            if ga >= self.CLEAR_ATT and gz >= self.CLEAR_ZAKO:
+                res = (g, z.slot)
+                break
+            if tried >= self.CLEAR_TRIES:
+                break
+        if res is None:
+            self.clear_stats["unsafe"] += 1
+        self.clear_cache = (s.frame, res)
+        return None if res is None else res[0]
+
+    def _chase_lead(self, s: State, res):
+        """Current firing position for the remembered target zako (slot)"""
+        if res is None:
+            return None
+        g, slot = res
+        o = next((o for o in s.objects if o.slot == slot and o.kind in (1, 2, 3)), None)
+        if o is None or max(abs(o.x - s.x), abs(o.y - s.y)) < self.CLEAR_NEAR:
+            self.clear_cache = None               # the target is gone or came close: check again next frame
+            return None
+        k = max(1, self.CHASE_BELOW // (self.shot_vy or self.SHOT_VY))
+        gx = min(max(o.x + o.dx * k, FIELD_X[0]), FIELD_X[1])
+        gy = max(FIELD_Y[0], min(o.y + o.dy * k - self.CHASE_BELOW, FIELD_Y[1]))
+        return (gx, gy, "chase", None)
+
+    def clearing(self) -> bool:
+        """zako of an incomplete formation are left"""
+        return bool(self.CLEAR and self.form and self.form["broken"] and self.form["alive"])
 
     # lure sent attacks (those flying in parabolas) to the screen edge (when not running a plan; see lure_goal)
     LURE = True
     LURE_IN = 10 * DOT        # wait this far inside the edge (touching the edge leaves no room to dodge)
     LURE_LOW = 0x1800         # upper limit of the waiting height (up to this far above the bottom)
+    # With a reaper present (DEATH_LURE_IN; --death-lure-in 0 turns it off): keep the position for luring attacks and the position
+    # away from the landing columns this far inside the left/right and top/bottom edges (in a corner there is no room to escape
+    # the reaper. 2026-12-07 test, round 2: with no bombs, the away goal was right next to the bottom-left corner ($9D00, $5000);
+    # the player stayed there and was caught by a reaper)
+    DEATH_LURE_IN = 24 * DOT
     ATTACK_KINDS = (9, 10, 11, 12)
     DEATH_LOOK = DEATH_LOOK   # how many frames ahead to check reaper arrival (death_arrival)
     DEATH_LOG = False         # --death-log: show reaper arrival predictions
+    # How to pick the direction to flee from reapers (DEATH_ESCAPE; --no-death-escape turns it off): while a reaper is on the field,
+    # assume the player stays after the candidate move (H frames) and compare how many frames until a reaper reaches it
+    # (death_arrival); later is better. Choosing only by hits within 24 frames drove the player into corners and edges while
+    # fleeing, and without bombs it got caught (2026-12-06 MAME test: every 2P loss was a reaper catch with no bombs left).
+    # Room to the edges (up to DEATH_ROOM) is also compared before the gap
+    DEATH_ESCAPE = True
+    DEATH_ESC_LOOK = 180      # how many frames ahead to check for a reaper reaching the player
+    DEATH_ESC_STEP = 15       # compare the frames until it reaches in steps of this size (close values are decided by the gap etc.)
+    # Upper limit on the frames until a reaper reaches the player (DEATH_ESC_CAP; change with --death-esc-cap): at or beyond this,
+    # every move counts as equal. Without the cap, the place farthest from the reaper (the opposite corner) always looked best, and
+    # "run into the corner" won over the corner-avoidance item (NOBOMB_CORNER) (2026-12-07 test: with no bombs the player ran into
+    # the bottom-right corner, stayed there and was caught by a reaper coming from the top left)
+    DEATH_ESC_CAP = 60
+    # Two-stage lookahead (DEATH_ESC_TWO; --no-death-esc-two turns it off): see death_escape (2026-12-07 test: when a reaper came
+    # close the player ran into the bottom-right corner and was caught)
+    DEATH_ESC_TWO = True
+    # Move toward the reaper's turning-circle center (DEATH_CENTER; --no-death-center turns it off): a reaper can only turn a limited
+    # angle per frame, so it cannot get inside the circle of radius = speed / turn angle per frame (confirmed in the simulator on
+    # 2026-12-07: a player standing at the center of the turning circle, or inside it, was not reached in 600 frames at the initial,
+    # middle and maximum speeds). With a reaper present, add a candidate that heads for the center of the nearest reaper's current
+    # turning circle (the circle turning toward the player's side) and stays there (compared by the lookahead like the others)
+    DEATH_CENTER = True
+    # Keep heading for the center (CENTER_HOLD; --center-hold 0 turns it off): once chosen, keep heading for that center until
+    # reaching it (at most CENTER_HOLD frames). Re-choosing every frame swapped it with other moves, the player jittered in place
+    # and a reaper caught it (2026-12-07 test, round 3). Another candidate is chosen only if its real hit comes later
+    CENTER_HOLD = 40
+    # Bomb against reapers (DEATH_BOMB; --death-bomb-frames 0 turns it off): if a reaper is present and reaches the player within
+    # DEATH_BOMB frames whatever candidate move is taken (death_escape), bomb without waiting for the real-hit prediction (DANGER_BOMB).
+    # A reaper is destroyed about 17 frames after the bomb is pressed, and pressing at least 2 frames before contact prevents the hit,
+    # but replies can also lag 2-3 frames (2026-12-07 test, rounds 1 and 3: against fast-turning reapers the DANGER_BOMB = 5 decision
+    # came 1 frame before the hit, and the player was caught while holding 2-3 bombs)
+    DEATH_BOMB = 12
+    # Also bomb on the arrival predicted for the chosen move (DEATH_BOMB_CHOSEN; --no-death-bomb-chosen turns it off) (2026-12-07 test,
+    # round 3: some candidate was predicted "never reached", so no bomb was used; the player did not keep to that candidate and was
+    # caught while holding 3 bombs)
+    DEATH_BOMB_CHOSEN = True
+    # Avoid corners with no bombs (NOBOMB_CORNER; --nobomb-corner 0 turns it off): with no bombs, even without a reaper (a reaper can
+    # appear at any time from the opponent's chains), the farther the position after the candidate move is from a corner, the better.
+    # Distance from a corner = the larger of the distance to the nearer left/right edge and to the nearer top/bottom edge (merely
+    # running along an edge is not a corner). NOBOMB_CORNER or more counts as equal; compared after the real-hit and reaper items and
+    # before the box-hit time (2026-12-07 test, round 5: with no bombs the player stayed in the bottom-left corner while dodging sent
+    # attacks, and could not escape when a reaper came)
+    NOBOMB_CORNER = 32 * DOT
+    DEATH_ROOM = 32 * DOT     # while a reaper is on the field, this much room to the edges counts as enough
     AIM_KINDS = (10, 11, 12)  # attacks that fly in a parabola aimed at the player's X at the frame of launch
     LAUNCH_WAIT = 27          # game logic runs from appearing to launching (297 of 366 in MAME were 27)
     LURE_LEAD = 6             # start heading out this many frames earlier than needed to reach the edge
@@ -886,7 +1224,7 @@ class Agent:
         if s.ram is not None:
             lc = (s.ram[0xBB0A] << 8) | s.ram[0xBB0B]
             if self.logic_prev is not None:
-                self.logic_t += (lc - self.logic_prev) & 0xFFFF
+                self.logic_t += (lc - self.logic_prev) & 0xFFFF if lc != LOGIC_CAP else 1
             self.logic_prev = lc
         else:
             self.logic_t += 1
@@ -962,14 +1300,19 @@ class Agent:
         mid = (FIELD_X[0] + FIELD_X[1]) // 2
         speed = max(self.speed, DOT)
         side = self.lure_side if self.lure_side is not None else (-1 if s.x < mid else 1)
-        lx = FIELD_X[0] + self.LURE_IN if side < 0 else FIELD_X[1] - self.LURE_IN
+        inner = self.LURE_IN
+        ylo, yhi = FIELD_Y
+        if self.DEATH_LURE_IN and s.deaths:
+            inner = max(inner, self.DEATH_LURE_IN)
+            ylo, yhi = FIELD_Y[0] + self.DEATH_LURE_IN, FIELD_Y[1] - self.DEATH_LURE_IN
+        lx = FIELD_X[0] + inner if side < 0 else FIELD_X[1] - inner
         pend = [a["appear"] + self.LAUNCH_WAIT - self.logic_t for a in self.att_track.values()
                 if a["launch"] is None and a["appear"] is not None]
         pend = [t for t in pend if t >= -2]
         need = abs(s.x - lx) // speed + self.LURE_LEAD
         if pend and min(pend) <= need:
             self.lure_side = side
-            y = max(FIELD_Y[0], min(s.y, FIELD_Y[0] + self.LURE_LOW))
+            y = max(ylo, min(s.y, FIELD_Y[0] + self.LURE_LOW, yhi))
             return (lx, y, "lure", None)
         if not pend:
             self.lure_side = None
@@ -977,13 +1320,116 @@ class Agent:
         cols = [a["land_x"] for a in self.att_track.values() if a["land_x"] is not None
                 and self.logic_t - a["launch"] <= self.LAND_WITHIN]
         if cols:
-            best = max(range(FIELD_X[0] + self.LURE_IN, FIELD_X[1] - self.LURE_IN + 1, 2 * DOT),
+            best = max(range(FIELD_X[0] + inner, FIELD_X[1] - inner + 1, 2 * DOT),
                        key=lambda x: (min(abs(x - c) for c in cols), -abs(x - s.x)))
-            if min(abs(s.x - c) for c in cols) < self.AWAY_DX or abs(best - s.x) > 4 * DOT:
-                return (best, s.y, "away", None)
+            y = max(ylo, min(s.y, yhi))
+            if min(abs(s.x - c) for c in cols) < self.AWAY_DX or abs(best - s.x) > 4 * DOT or y != s.y:
+                return (best, y, "away", None)
         return None
 
+    # --- Moving to a safer position (SAFE_SPOT) -------------------------------------------------------
+    # When no attack hits soon (life does not drop in the H-frame lookahead), and continuing the current movement (stay in place
+    # without a goal, or go to the goal and stop) for SAFE_LOOK frames would bring the boxes' gap to attacks etc. below SAFE_WANT,
+    # make the nearby position (within SAFE_REACH of the player, every SAFE_STEP) with the largest gap when going there and staying
+    # (on ties, more room to the edges, then closer) the goal ("safe"). Move only when the gap becomes at least SAFE_GAIN larger.
+    # Object movement comes from one simulator lookahead with no input (staying); without --rom, objects keep their current velocity.
+    # In the replay of the 2026-12-06 match against 1.2.1, the player stayed still for 18-40 frames at the luring position or where
+    # a plan was abandoned, and was hit by curving extra attacks
+    SAFE_SPOT = False
+    SAFE_LOOK = 48
+    SAFE_EVERY = 8            # check again every this many frames (right away when a new dangerous object appears)
+    SAFE_WANT = 12 * DOT
+    SAFE_GAIN = 4 * DOT
+    SAFE_CAP = 20 * DOT       # gaps at least this large count as equal
+    SAFE_STEP = 16 * DOT
+    SAFE_REACH = 48 * DOT
+    # objects checked: reapers, sent attacks, boss-related. Formation zako are excluded (zako naturally come to plan waiting positions
+    # and zako-chasing positions; contact with zako is avoided by the H-frame lookahead)
+    SAFE_KINDS = (5, 9, 10, 11, 12, 20, 21, 22, 23)
+    # however, a candidate position is not chosen if the boxes' gap to formation zako becomes this or less and closer than with
+    # the current movement (2026-12-06 MAME test: choosing positions without zako raised zako contacts from 1 to 7 in 10 rounds)
+    SAFE_ZAKO = 4 * DOT
+
+    def _safe_tracks(self, s: State):
+        """For the next SAFE_LOOK frames: dangerous objects [(x, y, box), ...] and the player's box (per frame)"""
+        L = self.SAFE_LOOK
+        if GAME_SIM is not None and s.ram is not None and s.regs is not None:
+            held1 = s.ram[0xFD96]
+            if getattr(GAME_SIM, "FAST_INPUTS", False):
+                frames = GAME_SIM.predict_run(s.ram, s.regs, L, kinds=DODGE_KINDS, p2_input=[0] * L, p1_input=held1)
+            else:
+                frames = GAME_SIM.predict_run(s.ram, s.regs, L, kinds=DODGE_KINDS, p2_input=lambda t: 0,
+                                              p1_input=lambda t: held1)
+            boxes = GAME_SIM.last_boxes
+            tracks, me_boxes = [], []
+            for t, objs in enumerate(frames):
+                bx = boxes[t] if t < len(boxes) else {}
+                me_boxes.append(bx.get("me") or self.ME_BOX)
+                tracks.append([(ox, oy, bx.get(slot) or self.OBJ_BOX, kind in self.SAFE_KINDS)
+                               for slot, kind, ox, oy, hp in objs])
+            return tracks, me_boxes
+        objs = [o for o in s.objects if o.kind in DODGE_KINDS]
+        tracks = [[(o.x + o.dx * t, o.y + o.dy * t, o.box or self.OBJ_BOX, o.kind in self.SAFE_KINDS) for o in objs]
+                  for t in range(1, L + 1)]
+        return tracks, [self.ME_BOX] * L
+
+    def _safe_gap(self, s: State, tracks, me_boxes, gx, gy):
+        """Smallest boxes' gaps over SAFE_LOOK frames when heading straight to (gx, gy) and staying there:
+        (gap to SAFE_KINDS objects, gap to formation zako) (both capped at SAFE_CAP)"""
+        x, y = s.x, s.y
+        sp = max(self.speed, DOT)
+        g_att = g_zako = self.SAFE_CAP
+        for objs, mbox in zip(tracks, me_boxes):
+            x += max(-sp, min(sp, gx - x))
+            y += max(-sp, min(sp, gy - y))
+            for ox, oy, ob, att in objs:
+                g = _gap(x, y, mbox, ox, oy, ob)
+                if att:
+                    if g < g_att:
+                        g_att = g
+                elif g < g_zako:
+                    g_zako = g
+        return g_att, g_zako
+
+    def safe_spot(self, s: State, fresh: bool):
+        """The SAFE_SPOT goal (x, y, "safe", None), or None (the current movement is fine)"""
+        if not any(o.kind in self.SAFE_KINDS for o in s.objects):
+            self.safe_cache = None
+            return None
+        c = self.safe_cache
+        if c is not None and not fresh and 0 <= s.frame - c[0] < self.SAFE_EVERY:
+            return c[1]
+        tracks, me_boxes = self._safe_tracks(s)
+        g = self.goal
+        rx, ry = (g[0], g[1]) if g is not None else (s.x, s.y)
+        ref, ref_z = self._safe_gap(s, tracks, me_boxes, rx, ry)
+        res = None
+        if ref < self.SAFE_WANT:
+            best = None
+            st = self.SAFE_STEP
+            for gx in range(max(FIELD_X[0], s.x - self.SAFE_REACH), min(FIELD_X[1], s.x + self.SAFE_REACH) + 1, st):
+                for gy in range(max(FIELD_Y[0], s.y - self.SAFE_REACH), min(FIELD_Y[1], s.y + self.SAFE_REACH) + 1, st):
+                    gap, zgap = self._safe_gap(s, tracks, me_boxes, gx, gy)
+                    if zgap <= self.SAFE_ZAKO and zgap < ref_z:
+                        continue                  # do not move where formation zako would nearly touch (closer than now)
+                    k = (gap, min(edge_room(gx, gy), self.ROOM), -max(abs(gx - s.x), abs(gy - s.y)))
+                    if best is None or k > best[0]:
+                        best = (k, gx, gy)
+            if best is not None and best[0][0] >= ref + self.SAFE_GAIN:
+                res = (best[1], best[2], "safe", None)
+                self.stats["safe_move"] = self.stats.get("safe_move", 0) + 1
+                if self.HURT_LOG and (c is None or c[1] is None or max(abs(c[1][0] - res[0]), abs(c[1][1] - res[1])) > self.SAFE_STEP):
+                    print(f"[safe] f{s.frame} {'staying' if g is None else 'going to the ' + g[2] + ' goal'} would come within "
+                          f"{ref / DOT:.1f} dots of an object in {self.SAFE_LOOK} frames: move to ({res[0]:#06x},{res[1]:#06x}) "
+                          f"(gap {best[0][0] / DOT:.1f} dots)", file=sys.stderr, flush=True)
+        self.safe_cache = (s.frame, res)
+        return res
+
     def __init__(self):
+        self.safe_cache = None    # (frame checked, result of safe_spot)
+        self.form = None          # state of the current formation (track_formation)
+        self.clear_stats = {"formations": 0, "cleared": 0, "left": 0, "frames": 0, "unsafe": 0}
+        self.clear_cache = None   # (frame checked, (firing position, target zako slot) or None)
         self.att_track = {}
         self.death_info = []      # arrival predictions per reaper (return value of death_arrival; same order as s.deaths)
         self.death_logged = {}
@@ -1013,6 +1459,12 @@ class Agent:
         self.hist = []
         self.seen_attacks = set()
         self.emergencies = 0      # number of times moves changing direction midway were examined
+        self.death_bombs = 0      # DEATH_BOMB: reaper bombs used before the real-hit prediction
+        self.death_two = 0        # DEATH_ESC_TWO: two-stage escape lookaheads
+        self.death_center_n = 0   # DEATH_CENTER: frames the center move was chosen
+        self.death_center_on = False
+        self.center_lock = None     # CENTER_HOLD: (x, y, until frame)
+        self.center_holds = 0
         self.prev_threat_ids = set()
         self.prev_sig = None      # positions of the player and objects in the previous frame (to judge whether the field is stopped)
         self.frozen = 0           # number of frames the field has been stopped
@@ -1145,6 +1597,8 @@ class Agent:
         # how many game logic runs ($10BB0A) since the last decision (one lookahead frame is one game logic run.
         # 0 on slowed-down frames, 2 or more if replies were late and frames were skipped). The chosen move sequence is advanced by this many
         lc = int.from_bytes(s.ram[0xBB0A:0xBB0C], "big") if s.ram is not None else None
+        if lc == LOGIC_CAP:
+            lc = None                                      # stuck at the cap: count one step per frame
         ticks = 1
         if lc is not None and self.prev_lc is not None:
             ticks = (lc - self.prev_lc) & 0xFFFF
@@ -1181,17 +1635,35 @@ class Agent:
             self.plan = STAY
             self.last_first_hit = 0
         self.last_frame = s.frame
-        if self.goal is None or self.goal[2] in ("chase", "lure", "away"):
+        clearing = self.clearing()
+        if self.goal is None or self.goal[2] in ("chase", "lure", "away", "safe") \
+                or (clearing and self.goal[2] in ("wait", "decoy")):
+            # while zako of an incomplete formation are left, shoot them before going to the next formation's waiting
+            # (decoy) position (if none can be shot (too low / coming down), go to the waiting position)
+            keep = self.goal if (self.goal is not None and self.goal[2] in ("wait", "decoy")) else None
             self.goal = None
             if self.LURE:
                 self.goal = self.lure_goal(s)         # position to lure sent attacks to the edge / position to leave the lured edge
-            if self.goal is None and self.CHASE:
+            if self.goal is None and clearing:
+                self.goal = self.clear_goal(s)        # position to shoot the zako left of an incomplete formation (only when safe)
+            elif self.goal is None and self.CHASE:
                 self.goal = self.chase_goal(s)        # position to chase and shoot remaining formation zako
+            if self.goal is None:
+                self.goal = keep
         threats = any(o.kind in DODGE_KINDS for o in s.objects)
         # new dangerous objects (non-zako) and goal changes: choose again at once (REPLAN_SAFE)
         others = [o for o in s.objects if o.kind in DODGE_KINDS and o.kind not in (1, 2)]
         cur_ids = {(o.slot, o.kind) for o in others}
         fresh = bool(cur_ids - self.prev_threat_ids)
+        if self.SAFE_SPOT and self.last_real > self.H and self.last_first_hit > self.H:
+            # no attack hits soon: if continuing the current movement gets dangerous, make a safer position the goal
+            try:
+                sg = self.safe_spot(s, fresh)
+            except Exception as e:
+                sg = None
+                print(f"[safe] failed ({e})", file=sys.stderr)
+            if sg is not None:
+                self.goal = sg
         self.prev_threat_ids = cur_ids
         # objects that launched (sudden change in movement) also trigger choosing again (e.g. a waiting sent attack launching)
         vel = {(o.slot, o.kind): (o.dx, o.dy) for o in others}
@@ -1227,11 +1699,40 @@ class Agent:
             self.replans += 1
             use_sim = GAME_SIM is not None and s.ram is not None
 
+            death_cache = {}
+            reaper = bool(self.DEATH_ESCAPE and s.deaths)
+
+            def death_key(plan, room):
+                """While a reaper is on the field: (frames until it reaches (in DEATH_ESC_STEP steps), room to the edges (up to DEATH_ROOM))"""
+                if not reaper:
+                    return (0, 0)
+                k = tuple(plan) if isinstance(plan, (list, tuple)) else plan
+                if k not in death_cache:
+                    death_cache[k] = self.death_escape(s, plan)
+                return (min(death_cache[k], self.DEATH_ESC_CAP) // self.DEATH_ESC_STEP, min(room, self.DEATH_ROOM))
+
+            def corner_key(plan):
+                """With no bombs: distance of the position after the move from a corner (up to NOBOMB_CORNER)"""
+                if not (self.NOBOMB_CORNER and s.bombs == 0):
+                    return 0
+                x, y = self._plan_path(s, plan)(self.H)
+                cr = max(min(x - FIELD_X[0], FIELD_X[1] - x), min(y - FIELD_Y[0], FIELD_Y[1] - y))
+                return min(cr, self.NOBOMB_CORNER)
+
             def key(plan, ev):
                 first_hit, gap, bomb_gain, wasted, coin_dist, value, real_hit, room = ev
                 first = plan[0] if isinstance(plan, (list, tuple)) else plan
+                dk = death_key(plan, room)
+                ck = corner_key(plan)
+                # with no bombs (a reaper catch cannot be prevented), compare the reaper terms before "boxes get close later"
+                # (2026-12-07 MAME test: comparing the box check first kept the player in a corner while dodging a nearby attack,
+                # and a reaper caught it)
+                dk_first = dk if s.bombs == 0 else (0, 0)
                 # 1) the later life really drops the better (not dropping is best)
+                # 1.5) with no bombs: the farther (up to NOBOMB_CORNER) the position after the move is from a corner, the better
                 # 2) the later the boxes get close (hit with the margin judgement) the better
+                # 2.5) while a reaper is on the field: the later it reaches the player after the move the better, and DEATH_ROOM or more
+                #      room to the edges (DEATH_ESCAPE)
                 # 3) gaps of COIN_GAP or more count as equal (within that, prefer the coin)
                 # 4) bombs increase 5) do not collect the coin on the points face 6) approach the bomb coin
                 # 7) ROOM or more room to the edges (not cornered at edges or corners)
@@ -1242,16 +1743,28 @@ class Agent:
                     # directions toward the goal stop at the goal, so compare the goal's room, not the room after holding 24 frames (at the wall)
                     room_cap = max(0, min(self.ROOM, edge_room(self.goal[0], self.goal[1])))
                     r_ = room_cap if first == want else min(room, room_cap)
-                    return (real_hit, first_hit, min(gap, self.GOAL_SAFE), bomb_gain, not wasted, -coin_dist,
+                    return (real_hit, dk_first, ck, first_hit, dk, min(gap, self.GOAL_SAFE), bomb_gain, not wasted, -coin_dist,
                             r_, round(value / self.VALUE_STEP), min(gap, self.GOAL_GAP),
                             first == want, gap, first == self.plan)
-                return (real_hit, first_hit, min(gap, self.COIN_GAP), bomb_gain, not wasted, -coin_dist,
+                return (real_hit, dk_first, ck, first_hit, dk, min(gap, self.COIN_GAP), bomb_gain, not wasted, -coin_dist,
                         min(room, self.ROOM), round(value / self.VALUE_STEP), gap, first == want, first == self.plan)
 
             plans = list(MOVES)
             if use_sim and self.plan_seq and len(set(self.plan_seq)) > 1:
                 # continuation of a move that changes direction midway (keep it if still good after choosing again)
                 plans.append(self.plan_seq + [self.plan_seq[-1]] * (self.H - len(self.plan_seq)))
+            center = cseq = calias = None
+            lock = self.center_lock
+            if lock is not None and (not s.deaths or s.frame > lock[2]
+                                     or max(abs(s.x - lock[0]), abs(s.y - lock[1])) <= max(self.speed, DOT)):
+                lock = self.center_lock = None
+            if use_sim and self.DEATH_CENTER and s.deaths:
+                # keeping on toward the center (CENTER_HOLD)
+                cseq, center = self.center_plan(s, target=(lock[:2] if lock is not None else None))
+                if cseq and cseq == [cseq[0]] * self.H:
+                    calias = cseq[0]          # same as one of the 9 directions
+                elif cseq and cseq not in plans:
+                    plans.append(cseq)
             evs = self.evaluate_all(s) if len(plans) == len(MOVES) else (
                 self.evaluate_plans(s, plans) if use_sim else self.evaluate_all(s))
             scored = [(key(m, ev), m, ev) for m, ev in zip(plans, evs)]
@@ -1271,7 +1784,27 @@ class Agent:
                 scored += [(key(p, ev), p, ev) for p, ev in zip(plans, self.evaluate_plans(s, plans))]
                 scored.sort(key=lambda x: x[0], reverse=True)
                 self.emergencies += 1
+            is_center = (lambda m: center is not None and ((isinstance(m, list) and m == cseq) or
+                                                           (calias is not None and m == calias)))
+            if lock is not None and self.CENTER_HOLD and not is_center(scored[0][1]):
+                # while keeping on toward the center, head for it unless another candidate's real hit comes later
+                ce = next((e for e in scored if is_center(e[1])), None)
+                if ce is not None and ce[0][0] >= scored[0][0][0]:
+                    scored.remove(ce)
+                    scored.insert(0, ce)
+                    self.center_holds += 1
             _, plan, ev = scored[0]
+            if is_center(plan):
+                if lock is None and self.CENTER_HOLD and calias != STAY:
+                    self.center_lock = (center[0], center[1], s.frame + self.CENTER_HOLD)
+            if center is not None and is_center(plan) and calias != STAY:
+                self.death_center_n += 1
+                if not self.death_center_on:
+                    print(f"[center] f{s.frame}: head for the reaper's turning-circle center ({center[0]:#06x},{center[1]:#06x})",
+                          file=sys.stderr, flush=True)
+                self.death_center_on = True
+            else:
+                self.death_center_on = False
             if self.ATT_LOG and self.goal is not None and self.goal[2] == "lure":
                 wk = next((k for k, m, _ in scored if m == want), None)
                 print(f"[lure] f{s.frame} me {s.x:04x},{s.y:04x} goal {self.goal[0]:04x},{self.goal[1]:04x} want {want} chose "
@@ -1286,7 +1819,19 @@ class Agent:
             # bomb: use only when every candidate really loses life within DANGER_BOMB frames (bombs are kept for unavoidable hits).
             # without --rom, decide by the box judgement (with margin)
             danger = ev[6] if (use_sim and self.BOMB_REAL) else ev[0]
-            if danger <= self.DANGER_BOMB and s.bombs > 0 and not s.bomb_lock and not s.bombing:
+            # reaper: if a reaper reaches the player within DEATH_BOMB frames for every candidate, bomb early
+            reaper_bomb = False
+            if self.DEATH_BOMB and s.deaths and s.bombs > 0 and not s.bomb_lock and not s.bombing:
+                best = max(death_cache.values()) if death_cache else max(self.death_escape(s, m) for m in MOVES)
+                # also bomb when the chosen move itself (then staying) is reached within DEATH_BOMB frames (the chosen move lasts H frames, so a hit within it does not depend on the second stage)
+                if best > self.DEATH_BOMB and self.DEATH_BOMB_CHOSEN:
+                    best = min(best, self.death_first(s, plan))
+                if best <= self.DEATH_BOMB:
+                    reaper_bomb = True
+                    if danger > self.DANGER_BOMB:
+                        self.death_bombs += 1
+                        print(f"[bomb] f{s.frame}: a reaper reaches the player within {best} frames for the chosen move or whatever the move — bomb early", file=sys.stderr, flush=True)
+            if (danger <= self.DANGER_BOMB or reaper_bomb) and s.bombs > 0 and not s.bomb_lock and not s.bombing:
                 bits |= BOMB
         # advance the chosen move sequence by the number of game logic runs (from its start if chosen again this frame)
         n_pop = 1 if self.plan_age == 0 else ticks
@@ -1449,6 +1994,8 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
         perfect.evaluator = ((lambda st_, plans_: agent.evaluate_plans(st_, plans_, fire=False))
                              if GAME_SIM is not None else None)
         perfect.plan_sim = GAME_SIM
+        perfect.path_gap = path_min_gap       # measures the boxes' gap to attacks etc. when looking ahead the move back to the plan
+        perfect.gap_kinds = DODGE_KINDS
         perfect.agent = agent
         perfect.death_arrival = death_arrival
     seq = None
@@ -1486,6 +2033,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
         rec = None
         bits = 0
         skipped = decided = errors = bad = mid_skips = 0
+        stun_bomb_on, stun_bomb_at, stun_bombs = False, None, 0
         last_lc = None
         still = last_bits = 0
         nodecide = False
@@ -1576,6 +2124,10 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                     except Exception:
                         pass
                     try:
+                        agent.track_formation(st, perfect is not None and getattr(perfect, "active", None) is not None)
+                    except Exception:
+                        pass
+                    try:
                         agent.observe(st)             # appearance and launch of sent attacks (every frame, also while running plans)
                     except Exception:
                         pass
@@ -1623,7 +2175,8 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                             # when the game is stopped (e.g. the practice menu is open; the game logic count $10BB0A does not increase),
                             # return at once without lookahead (lookahead in a stopped state is slow, and late replies would overflow MAME's send queue)
                             lc = ram[0xBB0A:0xBB0C] if ram is not None else None
-                            still = still + 1 if (lc is not None and lc == last_lc) else 0
+                            # once the in-game time reaches its cap (59999 = 999.98 s) it no longer increases while the game runs: not a stop
+                            still = still + 1 if (lc is not None and lc == last_lc and lc != LOGIC_CAP_B) else 0
                             last_lc = lc
                             if pb is not None:
                                 bits = pb
@@ -1644,8 +2197,26 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                     if (STUN_MASH and mode != "record" and not nodecide and ram is not None
                             and ram[0x5940] == STUN_STATE):
                         # stunned: only mash (alternate press/release even across frames skipped due to delay)
-                        bits = STUN_PATTERN[0] if last_bits != STUN_PATTERN[0] else STUN_PATTERN[1]
+                        bits = STUN_PATTERN[0] if (last_bits & ~BOMB) != STUN_PATTERN[0] else STUN_PATTERN[1]
                         last_bits = bits
+                    if STUN_BOMB and mode != "record" and not nodecide and ram is not None and ram[0x5940] in HIT_STATES:
+                        # stiff/stunned: if a hit follows when it ends, mix B into the mashing so a bomb comes out at that moment
+                        if stun_bomb_at is None or st.frame - stun_bomb_at >= STUN_BOMB_EVERY or st.frame < stun_bomb_at:
+                            try:
+                                sb = stun_bomb_check(st)
+                            except Exception:
+                                sb = None
+                            if sb and not stun_bomb_on:
+                                print(f"[stun] f{st.frame} state {ram[0x5940]}: a hit is predicted after it ends — "
+                                      f"mix B in to bomb at the moment it ends", file=sys.stderr, flush=True)
+                                stun_bombs += 1
+                            stun_bomb_on, stun_bomb_at = bool(sb), st.frame
+                        if stun_bomb_on:
+                            # mash with B mixed in (B on the STUN_PATTERN[0] frames, as in stun_bomb_check)
+                            bits = STUN_PATTERN[0] | BOMB if (last_bits & ~BOMB) != STUN_PATTERN[0] else STUN_PATTERN[1]
+                            last_bits = bits
+                    else:
+                        stun_bomb_on, stun_bomb_at = False, None
                     if perfect is not None:
                         for addr, data in perfect.pop_writes():
                             for i, v in enumerate(data):
@@ -1679,13 +2250,16 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
             rec.close()
         agent.end_hurt_round()                # also report the hits of a round cut off by disconnecting
         print(f"[agent] normal play: {agent.stats}", file=sys.stderr)
+        print(f"[agent] incomplete formations: {agent.clear_stats}", file=sys.stderr)
         if perfect is not None and hasattr(perfect, "aim_stats"):
             print(f"[agent] aim shift: {perfect.aim_stats}", file=sys.stderr)
+            print(f"[agent] dodges: {perfect.dodge_stats}, return check: {getattr(perfect, 'return_stats', {})}",
+                  file=sys.stderr)
             print(f"[agent] boss check before plans: checked {getattr(perfect, 'boss_checks', 0)}, "
                   f"did not start {getattr(perfect, 'boss_skips', 0)}", file=sys.stderr)
-            print(f"[agent] reaper check before plans: checked {perfect.death_checks}, did not start {perfect.death_skips}",
-                  file=sys.stderr)
-        print(f"[agent] MAME disconnected (decided {decided}, skipped {skipped}, mid-logic {mid_skips}, errors {errors}, broken {bad})", file=sys.stderr)
+            print(f"[agent] reaper check before plans: checked {perfect.death_checks}, did not start {perfect.death_skips}; "
+                  f"gave up during plans {getattr(perfect, 'death_aborts', 0)}", file=sys.stderr)
+        print(f"[agent] MAME disconnected (decided {decided}, skipped {skipped}, mid-logic {mid_skips}, errors {errors}, broken {bad}, stun bombs {stun_bombs}, early reaper bombs {agent.death_bombs}, two-stage escapes {agent.death_two}, reaper-center moves {agent.death_center_n}, center holds {agent.center_holds})", file=sys.stderr)
         conn.close()
 
 
@@ -1751,6 +2325,12 @@ def main():
                     help="disable moving to the edge when sent attacks (those flying in parabolas) launch, which diverts where they land to the edge")
     ap.add_argument("--no-chase", action="store_true",
                     help="when not running a plan, disable chasing and shooting remaining formation zako (previous version: just move below zako above)")
+    ap.add_argument("--no-death-escape", action="store_true",
+                    help="while a reaper is on the field, do not pick the direction to flee by the time until it reaches the player "
+                         "after the move and the room to the edges (pick only by hits within 24 frames)")
+    ap.add_argument("--no-clear", action="store_true",
+                    help="when a formation is incomplete (plan given up, or the chain stopped after some zako fell), do not "
+                         "shoot the zako left before going to the next waiting position")
     ap.add_argument("--prep", dest="prep", action="store_true", default=True,
                     help="move ahead to the waiting position of the next formation's plan (player position at plan start) (uses tss_formation_seq predictions). On by default. "
                          "MAME test 2026-12-02 (vs CPU, 3 runs each): median distance from the plan's starting waiting position 48 -> 21 dots, "
@@ -1761,6 +2341,8 @@ def main():
                     help="stop firing once at the waiting position (if there are no zako on your field)")
     ap.add_argument("--no-bubble12", action="store_true",
                     help="formation 12: do not check for giving up the perfect when the red bubble remains")
+    ap.add_argument("--no-death-run", action="store_true",
+                    help="during a perfect plan, do not give up the plan even if a reaper is predicted to reach the player soon")
     ap.add_argument("--no-death-check", action="store_true",
                     help="before starting a perfect plan, do not check whether a reaper reaches the player during the plan (if it does, the plan is not started)")
     ap.add_argument("--death-log", action="store_true",
@@ -1804,6 +2386,28 @@ def main():
                     help="before starting a perfect plan, do not check whether the boss comes into the plan's path (if it does, the plan is not started)")
     ap.add_argument("--no-mid-logic-skip", action="store_true",
                     help="also think on states that arrive in the middle of the game's logic (during slowdown; the behaviour up to 2026-12-04)")
+    ap.add_argument("--center-hold", type=int, default=40,
+                    help="once the move toward the reaper's turning-circle center is chosen, keep it until reaching the center, at most this many frames (0 turns it off; default 40)")
+    ap.add_argument("--no-death-bomb-chosen", action="store_true",
+                    help="do not bomb just because a reaper is predicted to reach the player soon on the chosen move")
+    ap.add_argument("--no-death-center", action="store_true",
+                    help="do not add the move toward the reaper's turning-circle center to the candidates")
+    ap.add_argument("--no-death-esc-two", action="store_true",
+                    help="when choosing the direction to escape a reaper, do not check whether the player can keep escaping after the move (two-stage lookahead)")
+    ap.add_argument("--death-esc-cap", type=int, default=60,
+                    help="with a reaper present, treat every move as equal once the frames until it reaches the player are at least this (default 60)")
+    ap.add_argument("--nobomb-corner", type=int, default=32,
+                    help="with no bombs, prefer positions up to this many dots away from the corners (0 turns it off; default 32)")
+    ap.add_argument("--death-lure-in", type=int, default=24,
+                    help="with a reaper present, keep the lure / away positions this many dots inside the edges (0 turns it off; default 24)")
+    ap.add_argument("--death-bomb-frames", type=int, default=12,
+                    help="bomb when a reaper is predicted to reach the player within this many frames whatever the move (0 turns it off; default 12)")
+    ap.add_argument("--no-stun-hit", action="store_true",
+                    help="in the lookahead, do not count entering knock-back stiffness / stun ($105940 = 5, 6) as a hit (only life loss)")
+    ap.add_argument("--no-inv-death", action="store_true",
+                    help="do not reflect the invincibility after stun ($10597C) in the reaper arrival prediction")
+    ap.add_argument("--no-stun-bomb", action="store_true",
+                    help="while stiff/stunned, do not mix in B to prevent a hit after it ends")
     ap.add_argument("--no-stun-mash", action="store_true",
                     help="while stunned (player state 6), disable alternately pressing up/left/A and down/right every frame to recover faster")
     ap.add_argument("--prep-gap", type=float, default=None, metavar="DOTS",
@@ -1895,6 +2499,7 @@ def main():
         PERFECT.AIM_DODGE = not a.no_aim_dodge
         PERFECT.AIM_DRY = a.aim_dry
         PERFECT.DEATH_CHECK = not a.no_death_check
+        PERFECT.DEATH_RUN = not a.no_death_run
         PERFECT.BUBBLE12 = not a.no_bubble12
         PERFECT.GUARD_IN_DEMO = a.guard_in_demo
         PERFECT.SIDE_RULE = set() if a.side_rule in ("none", "") else {int(x) for x in a.side_rule.split(",")}
@@ -1917,10 +2522,23 @@ def main():
     elif a.perfect_demo:
         print("[agent] --perfect-demo needs a plan file", file=sys.stderr)
     Agent.CHASE = not a.no_chase
+    Agent.CLEAR = not a.no_clear
+    Agent.DEATH_ESCAPE = not a.no_death_escape
+    Agent.DEATH_BOMB = a.death_bomb_frames
+    Agent.DEATH_LURE_IN = a.death_lure_in * DOT
+    Agent.NOBOMB_CORNER = a.nobomb_corner * DOT
+    Agent.DEATH_ESC_CAP = a.death_esc_cap
+    Agent.DEATH_ESC_TWO = not a.no_death_esc_two
+    Agent.DEATH_CENTER = not a.no_death_center
+    Agent.CENTER_HOLD = a.center_hold
+    Agent.DEATH_BOMB_CHOSEN = not a.no_death_bomb_chosen
     if a.bomb_frames is not None:
         Agent.DANGER_BOMB = a.bomb_frames
-    global STUN_MASH, MID_LOGIC_SKIP
+    global STUN_MASH, MID_LOGIC_SKIP, HIT_STATES_REAL, STUN_BOMB, INV_DEATH
+    INV_DEATH = not a.no_inv_death
     STUN_MASH = not a.no_stun_mash
+    HIT_STATES_REAL = not a.no_stun_hit
+    STUN_BOMB = not a.no_stun_bomb
     MID_LOGIC_SKIP = not a.no_mid_logic_skip
     Agent.LURE = not a.no_lure
     Agent.DEATH_LOG = a.death_log
