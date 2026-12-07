@@ -364,6 +364,13 @@ def player_box(s: "State"):
 
 FREEZE_LEN = 35          # $10BB40 = 1（ゲーム全体が止まる）が続く、ゲームの処理の回数（MAME の記録で 14 回とも 35。画面のフレームでは 46〜47）
 
+# 気絶が解けた後の無敵時間（INV_DEATH。--no-inv-death で止める）: 自機（2P）の +$7C（$10597C、ワード）が残りのゲームの処理の回数。
+# 使っていないときは $FFFF。2026-12-07 の MAME の記録（tss_fdeath3.inp）では、気絶が解けた 122722 フレームに 59 になり、
+# 1 ずつ減って 122786 フレームごろに $FFFF に戻った。この間は死神にもザコにも当たらない（fastsim で確認）。
+# 死神の到達予測（death_arrival）では、この間に重なっても届いたことにしない
+INV_DEATH = True
+INV_ADDR = 0x597C
+
 
 def death_arrival(s: "State", frames: int = DEATH_LOOK, me=None, me_box=None, margin: int = 0, freeze: int = 0,
                   me_path=None):
@@ -378,6 +385,8 @@ def death_arrival(s: "State", frames: int = DEATH_LOOK, me=None, me_box=None, ma
             $10BB40 = 3（ラウンドの終わり）のときは、死神はもう動かないので、届かない扱いにする。
     MAME の記録の局面 65 個で、ゲームの処理（自機は動かない）と比べ、届くと予測した 55 個はすべて同じフレームに届いた
     （ほかの物体に当たってはじかれた・ラウンドが終わった局面は除く）。
+
+    無敵時間（INV_DEATH）: 自機の +$7C が残っている間（t がその値以下）は、重なっても届いたことにしない。
 
     戻り値: s.deaths と同じ順の一覧。各要素は dict:
         hit_t   届く最初のフレーム（t フレーム後。1 = 次のフレーム）。届かなければ None
@@ -394,6 +403,10 @@ def death_arrival(s: "State", frames: int = DEATH_LOOK, me=None, me_box=None, ma
     if s.ram is not None and s.ram[0xBB40] == 3:
         freeze = frames
     preds = predict_deaths(s, frames, me_path=path, freeze=freeze)
+    inv = 0
+    if INV_DEATH and s.ram is not None:
+        w = (s.ram[INV_ADDR] << 8) | s.ram[INV_ADDR + 1]
+        inv = 0 if w == 0xFFFF else w
     out = []
     for d, dpath in zip(s.deaths, preds):
         box = d.box or DEATH_BOX
@@ -404,7 +417,7 @@ def death_arrival(s: "State", frames: int = DEATH_LOOK, me=None, me_box=None, ma
             g = _gap(px_, py_, mbox, x, y, box)
             if g < r["min_gap"]:
                 r["min_gap"], r["min_t"] = g, t
-            if g <= margin:
+            if g <= margin and t > inv:
                 r["hit_t"] = t
                 break
         out.append(r)
@@ -414,6 +427,9 @@ def death_arrival(s: "State", frames: int = DEATH_LOOK, me=None, me_box=None, ma
 # ---------------------------------------------------------------------------
 # 先読み（tss_sim.py。ゲーム本来の処理を 68000 エミュレーターで実行する）
 # ---------------------------------------------------------------------------
+# ゲーム内時間（ゲームの処理の回数 $10BB0A）の上限。999.98 秒でここに止まり、その後はゲームが進んでも増えない
+LOGIC_CAP = 59999
+LOGIC_CAP_B = LOGIC_CAP.to_bytes(2, "big")
 GAME_SIM = None          # main() で --rom を指定すると作られる
 # 気絶中の連打: 自機（2P）の状態 $105940 が 6（気絶）の間、この 2 つを 1 フレームごとに交互に押す。
 # 気絶の時間（自機の +$68）は、押した瞬間のボタン（$10D0C3）1 つにつき 4 減る（毎フレーム 2 ずつも減る）。
@@ -429,6 +445,12 @@ MID_LOGIC_SKIP = True
 FRAME_WAIT_PC = (0x00492A, 0x00492F)
 STUN_PATTERN = (0x15, 0x0A)     # 上・左・A / 下・右
 STUN_STATE = 6
+# はじかれた硬直（$105940 = 5）と気絶（6）: この間は動けず、ボムも出せない。体力が少ないとき（2026-12-07 の試験では 4）は、
+# ザコに触れても体力は減らずに、この状態になる。先読みで体力が減らなくても、この状態に入るなら被弾とみなす
+# （HIT_STATES_REAL。--no-stun-hit で止める。2026-12-07 の試験のラウンド 3: 体力 4 でザコに触れて硬直・気絶が続き、
+# ボムを 7 個持ったまま死神に捕まった。123070 フレームの局面では、どの方向でも 8〜23 フレームでザコに触れ、ボムだけが防げた）
+HIT_STATES = (5, 6)
+HIT_STATES_REAL = True
 
 PERFECT = None           # 編隊のパーフェクトの手順（tss_perfect_play.PerfectPlayer）。main() の --perfect で読み込む
 
@@ -585,9 +607,10 @@ def score_candidate(sim, ram: bytes, regs, inputs, kinds, margin, safe_gap, me_b
             prev_coin = c if (c and c[4] == 1) else None
         coin_dist = coin_dist or 0
     life0 = ram[0xD014]
+    st_hit = HIT_STATES_REAL and ram[0x5940] not in HIT_STATES      # 今が硬直・気絶でなければ、それに入るのも被弾
     real_hit = n + 1
     for t in range(min(len(path), len(boxes))):
-        if boxes[t].get("life", life0) < life0:
+        if boxes[t].get("life", life0) < life0 or (st_hit and boxes[t].get("pstate") in HIT_STATES):
             real_hit = t + 1
             break
     room = edge_room(*path[-1]) if path else 0
@@ -884,7 +907,7 @@ class Agent:
         if s.ram is not None:
             lc = (s.ram[0xBB0A] << 8) | s.ram[0xBB0B]
             if self.logic_prev is not None:
-                self.logic_t += (lc - self.logic_prev) & 0xFFFF
+                self.logic_t += (lc - self.logic_prev) & 0xFFFF if lc != LOGIC_CAP else 1
             self.logic_prev = lc
         else:
             self.logic_t += 1
@@ -1143,6 +1166,8 @@ class Agent:
         # 前に考えたときから、ゲームの処理（$10BB0A）が何回進んだか（先読みの 1 フレームはゲームの処理 1 回。
         # 処理落ちのフレームでは 0、返事が遅れて考えなかったフレームがあれば 2 以上）。選んだ動きの並びはこの数だけ進める
         lc = int.from_bytes(s.ram[0xBB0A:0xBB0C], "big") if s.ram is not None else None
+        if lc == LOGIC_CAP:
+            lc = None                                      # 上限で止まっている: 1 フレームに 1 回進むとみなす
         ticks = 1
         if lc is not None and self.prev_lc is not None:
             ticks = (lc - self.prev_lc) & 0xFFFF
@@ -1621,7 +1646,8 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                             # ゲームが止まっている（練習メニューを開いている間など。$10BB0A のゲームの処理の回数が増えない）ときは、
                             # 先読みをせずにすぐ返す（止まった局面の先読みは遅く、返事が遅れて MAME 側の送り待ちがあふれるのを防ぐ）
                             lc = ram[0xBB0A:0xBB0C] if ram is not None else None
-                            still = still + 1 if (lc is not None and lc == last_lc) else 0
+                            # ゲーム内時間が上限（59999 = 999.98 秒）で止まった後は、ゲームが進んでいても増えないので、止まったとはみなさない
+                            still = still + 1 if (lc is not None and lc == last_lc and lc != LOGIC_CAP_B) else 0
                             last_lc = lc
                             if pb is not None:
                                 bits = pb
@@ -1801,6 +1827,10 @@ def main():
                     help="パーフェクトの手順を始める前に、ボスが手順の通り道に来るかを確かめるのをやめる（来るなら手順を始めない）")
     ap.add_argument("--no-mid-logic-skip", action="store_true",
                     help="ゲームの処理の途中で届いた局面（処理落ちのとき）でも考える（2026-12-04 までの動き。MID_LOGIC_SKIP を止める）")
+    ap.add_argument("--no-stun-hit", action="store_true",
+                    help="先読みで、はじかれた硬直・気絶（$105940 = 5・6）に入るのを被弾とみなさない（体力が減るときだけ被弾）")
+    ap.add_argument("--no-inv-death", action="store_true",
+                    help="気絶が解けた後の無敵時間（$10597C）を、死神の到達予測に反映しない")
     ap.add_argument("--no-stun-mash", action="store_true",
                     help="気絶中（自機の状態 6）に、上・左・A と下・右を 1 フレームごとに交互に押して早く回復する動きを止める")
     ap.add_argument("--prep-gap", type=float, default=None, metavar="DOTS",
@@ -1916,8 +1946,10 @@ def main():
     Agent.CHASE = not a.no_chase
     if a.bomb_frames is not None:
         Agent.DANGER_BOMB = a.bomb_frames
-    global STUN_MASH, MID_LOGIC_SKIP
+    global STUN_MASH, MID_LOGIC_SKIP, HIT_STATES_REAL, INV_DEATH
+    INV_DEATH = not a.no_inv_death
     STUN_MASH = not a.no_stun_mash
+    HIT_STATES_REAL = not a.no_stun_hit
     MID_LOGIC_SKIP = not a.no_mid_logic_skip
     Agent.LURE = not a.no_lure
     Agent.DEATH_LOG = a.death_log

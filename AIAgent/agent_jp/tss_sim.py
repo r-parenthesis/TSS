@@ -233,7 +233,7 @@ class GameSim:
         self.record_boxes = False     # True にすると、先読みの各フレームの当たり判定の箱を last_boxes に残す
         self._boxes = []
         self.last_boxes = []          # [{slot: (ylo, yhi, xlo, xhi) or None, ..., "me": 2P の自機の箱,
-                                      #   "coin": コイン（coin() と同じ）, "bombs": 2P のボムの数, "life": 2P の体力}, ...]
+                                      #   "coin": コイン（coin() と同じ）, "bombs": 2P のボムの数, "life": 2P の体力, "pstate": 2P の自機の状態 $105940（5 = はじかれた硬直、6 = 気絶）}, ...]
         self.last_player_path = []    # 先読みの各フレームの後の 2P の自機の位置 [(x, y), ...]
         # 「次のフレームを待つ」処理（$0048EA）に入ったら止める（場面の切り替わりなどで呼ばれる。
         # エミュレーターの中では次のフレームが来ないので、そのままだと回り続ける）
@@ -346,6 +346,7 @@ class GameSim:
         d["coin"] = self.coin()
         d["bombs"] = bytes(self.u.mem_read(0x10D021, 1))[0]
         d["life"] = bytes(self.u.mem_read(0x10D014, 1))[0]
+        d["pstate"] = bytes(self.u.mem_read(0x105940, 1))[0]
         self._boxes.append(d)
 
     def coin(self):

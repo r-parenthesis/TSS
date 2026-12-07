@@ -225,6 +225,7 @@ class FastSim:
         d["coin"] = c.coin()
         d["bombs"] = c.mem_read(0x10D021, 1)[0]
         d["life"] = c.mem_read(0x10D014, 1)[0]
+        d["pstate"] = c.mem_read(0x105940, 1)[0]
         boxes.append(d)
 
     def predict_field(self, ram: bytes, frames: int, kinds=None,
