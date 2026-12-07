@@ -196,6 +196,7 @@ static int record_frame(void) {
             set_item_str(d, "coin", coin_obj(g_mem)) < 0 ||
             set_item_str(d, "bombs", PyLong_FromLong(g_mem[0x10D021])) < 0 ||
             set_item_str(d, "life", PyLong_FromLong(g_mem[0x10D014])) < 0 ||
+            set_item_str(d, "pstate", PyLong_FromLong(g_mem[0x105940])) < 0 ||
             PyList_Append(r_boxes, d) < 0) { Py_DECREF(d); Py_DECREF(objs); return -1; }
         Py_DECREF(d);
     }

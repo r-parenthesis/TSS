@@ -414,6 +414,9 @@ def death_arrival(s: "State", frames: int = DEATH_LOOK, me=None, me_box=None, ma
 # ---------------------------------------------------------------------------
 # Lookahead (tss_sim.py; runs the game's own routines in a 68000 emulator)
 # ---------------------------------------------------------------------------
+# cap of the in-game time (logic step counter $10BB0A). It stops here at 999.98 s and no longer increases while the game runs
+LOGIC_CAP = 59999
+LOGIC_CAP_B = LOGIC_CAP.to_bytes(2, "big")
 GAME_SIM = None          # created in main() when --rom is given
 # Mashing while stunned: while 2P's player state $105940 is 6 (stunned), press these two alternately every frame.
 # Stun time (player +$68) decreases by 4 per button newly pressed ($10D0C3) (and also by 2 every frame).
@@ -429,6 +432,13 @@ MID_LOGIC_SKIP = True
 FRAME_WAIT_PC = (0x00492A, 0x00492F)
 STUN_PATTERN = (0x15, 0x0A)     # up, left, A / down, right
 STUN_STATE = 6
+# Knocked-back stiffness ($105940 = 5) and stun (6): the player cannot move and cannot bomb. With low life (4 in the 2026-12-07
+# test), touching a zako does not reduce life but puts the player in this state. In the lookahead, entering this state counts as
+# a hit even if life does not drop (HIT_STATES_REAL; --no-stun-hit turns it off. 2026-12-07 test, round 3: at life 4 the player
+# touched zako, stayed stiff/stunned and was caught by a reaper while holding 7 bombs. From frame 123070, every direction touched
+# a zako within 8-23 frames; only a bomb prevented it)
+HIT_STATES = (5, 6)
+HIT_STATES_REAL = True
 
 PERFECT = None           # formation perfect plans (tss_perfect_play.PerfectPlayer). Loaded with --perfect in main()
 
@@ -585,9 +595,10 @@ def score_candidate(sim, ram: bytes, regs, inputs, kinds, margin, safe_gap, me_b
             prev_coin = c if (c and c[4] == 1) else None
         coin_dist = coin_dist or 0
     life0 = ram[0xD014]
+    st_hit = HIT_STATES_REAL and ram[0x5940] not in HIT_STATES      # if not stiff/stunned now, entering it is also a hit
     real_hit = n + 1
     for t in range(min(len(path), len(boxes))):
-        if boxes[t].get("life", life0) < life0:
+        if boxes[t].get("life", life0) < life0 or (st_hit and boxes[t].get("pstate") in HIT_STATES):
             real_hit = t + 1
             break
     room = edge_room(*path[-1]) if path else 0
@@ -886,7 +897,7 @@ class Agent:
         if s.ram is not None:
             lc = (s.ram[0xBB0A] << 8) | s.ram[0xBB0B]
             if self.logic_prev is not None:
-                self.logic_t += (lc - self.logic_prev) & 0xFFFF
+                self.logic_t += (lc - self.logic_prev) & 0xFFFF if lc != LOGIC_CAP else 1
             self.logic_prev = lc
         else:
             self.logic_t += 1
@@ -1145,6 +1156,8 @@ class Agent:
         # how many game logic runs ($10BB0A) since the last decision (one lookahead frame is one game logic run.
         # 0 on slowed-down frames, 2 or more if replies were late and frames were skipped). The chosen move sequence is advanced by this many
         lc = int.from_bytes(s.ram[0xBB0A:0xBB0C], "big") if s.ram is not None else None
+        if lc == LOGIC_CAP:
+            lc = None                                      # stuck at the cap: count one step per frame
         ticks = 1
         if lc is not None and self.prev_lc is not None:
             ticks = (lc - self.prev_lc) & 0xFFFF
@@ -1623,7 +1636,8 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                             # when the game is stopped (e.g. the practice menu is open; the game logic count $10BB0A does not increase),
                             # return at once without lookahead (lookahead in a stopped state is slow, and late replies would overflow MAME's send queue)
                             lc = ram[0xBB0A:0xBB0C] if ram is not None else None
-                            still = still + 1 if (lc is not None and lc == last_lc) else 0
+                            # once the in-game time reaches its cap (59999 = 999.98 s) it no longer increases while the game runs: not a stop
+                            still = still + 1 if (lc is not None and lc == last_lc and lc != LOGIC_CAP_B) else 0
                             last_lc = lc
                             if pb is not None:
                                 bits = pb
@@ -1804,6 +1818,8 @@ def main():
                     help="before starting a perfect plan, do not check whether the boss comes into the plan's path (if it does, the plan is not started)")
     ap.add_argument("--no-mid-logic-skip", action="store_true",
                     help="also think on states that arrive in the middle of the game's logic (during slowdown; the behaviour up to 2026-12-04)")
+    ap.add_argument("--no-stun-hit", action="store_true",
+                    help="in the lookahead, do not count entering knock-back stiffness / stun ($105940 = 5, 6) as a hit (only life loss)")
     ap.add_argument("--no-stun-mash", action="store_true",
                     help="while stunned (player state 6), disable alternately pressing up/left/A and down/right every frame to recover faster")
     ap.add_argument("--prep-gap", type=float, default=None, metavar="DOTS",
@@ -1919,8 +1935,9 @@ def main():
     Agent.CHASE = not a.no_chase
     if a.bomb_frames is not None:
         Agent.DANGER_BOMB = a.bomb_frames
-    global STUN_MASH, MID_LOGIC_SKIP
+    global STUN_MASH, MID_LOGIC_SKIP, HIT_STATES_REAL
     STUN_MASH = not a.no_stun_mash
+    HIT_STATES_REAL = not a.no_stun_hit
     MID_LOGIC_SKIP = not a.no_mid_logic_skip
     Agent.LURE = not a.no_lure
     Agent.DEATH_LOG = a.death_log

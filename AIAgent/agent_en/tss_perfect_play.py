@@ -29,6 +29,7 @@ SCRIPT_PTR = S2 + 0x504     # current script position (long)
 MARK, MARK_VAL = S2 + 0xFF, 0xA5   # marker for formations spawned in the demo ($10D0FF; unused by the game)
 BONUS = S2 + 0x22C          # attack acceleration value. +10 on a perfect
 LOGIC = 0xBB0A               # number of game logic runs (word; does not increase on slowed-down frames)
+LOGIC_CAP = 59999           # cap of the in-game time (999.98 s). After it stops there, count frames instead (PerfectPlayer._logic)
 LIFE = S2 + 0x14
 LIFE1 = 0xC014              # 1P's life (used to judge the end of a round)
 SPEED = S2 + 0x50B
@@ -615,11 +616,22 @@ class PerfectPlayer:
             return name, (gx, gy), (wx, wy, nkey), leave
         return None
 
+    def _logic(self, ram, frame):
+        """Logic step counter ($10BB0A). After it stops at the cap (LOGIC_CAP, 999.98 s), add the frames since it stopped
+        (before, plan time stopped advancing at the cap and the plan froze)"""
+        lc = struct.unpack(">H", ram[LOGIC:LOGIC + 2])[0]
+        if lc != LOGIC_CAP:
+            self.cap_frame = None
+            return lc
+        if getattr(self, "cap_frame", None) is None:
+            self.cap_frame = frame
+        return (lc + frame - self.cap_frame) & 0xFFFF
+
     def _start(self, key, entry, frame, ram, now=None):
         ctl = make_controller(entry, self.shim, demo=self.demo, robust=True)
         self.active = [key, entry, ctl, frame, ram[BONUS], ram[LIFE]]
         # from which plan frame this state is (now - frame; 0 or 1), compute the game logic count at plan frame 0
-        lc = struct.unpack(">H", ram[LOGIC:LOGIC + 2])[0]
+        lc = self._logic(ram, now if now is not None else frame)
         self.lc0 = (lc - ((now - frame) if now is not None else 0)) & 0xFFFF
         self.prev_t, self.prev_bits = None, None
         self.last_lives = (ram[LIFE1], ram[LIFE])
@@ -682,7 +694,7 @@ class PerfectPlayer:
         if self.active:
             key, entry, ctl, f0, bonus0, life0 = self.active[:6]
             if self.LOGIC_TIME:
-                t = (struct.unpack(">H", ram[LOGIC:LOGIC + 2])[0] - self.lc0) & 0xFFFF
+                t = (self._logic(ram, s.frame) - self.lc0) & 0xFFFF
             else:
                 t = s.frame - f0
             # End of round: either life reached 0 (2 frames later the zako in the scene disappear and the control flag $10597A becomes 0),

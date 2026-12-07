@@ -36,6 +36,11 @@ SIDE_SPAN = 0x1000              # プレイヤーごとの値の、1P と 2P の
 XOFS = 0x4800                   # 2P のフィールドの X − 1P のフィールドの X
 OBJ_X = (0x02, 0x14, 0x4A, 0x64)      # いつも動かす（$10000 で回る。送られた攻撃は相手のフィールドの X を持って飛んでくる）
 OBJ_X_ABS = (0x8C,)                    # 絶対の座標に見える値だけ動かす（ボスの破片の +$8C はボスからのずれ。P ROM $034EF2）
+# コインの物体の枠（1P $101F00 / 2P $105300）。+$64 はアニメーションの表の番号（+$65）などで X ではない。
+# ずらすと表の番号が壊れ、先読みがアニメーションの進むフレームで止まって（範囲外の読み出し）、その先の被弾が見えなくなっていた
+# （2026-12-06: 1P 側で死神に当たる予測が出なかった原因。P ROM $023808〜$02381A）。コインは X（+$02）だけをずらす
+COIN_SLOT = 0x1F00
+COIN_X = (0x02,)
 # 絶対の座標に見える値の範囲（1P 側）。2P 側は + $4800
 X_LO, X_HI = 0x2000, 0xA000
 SIDE_X = tuple(range(0xB00, 0xC00, 8)) + (0xC0C, 0xD0A, 0xD2A, 0xD4A, 0xD6A)
@@ -111,7 +116,7 @@ def swap_ram(ram: bytes) -> bytes:
             fly = _approaching(r, o)
             if fly:
                 _mirror_flight(r, o, d)
-            for f in OBJ_X:
+            for f in (COIN_X if s * 0x100 == COIN_SLOT else OBJ_X):
                 if fly and f in (0x02, 0x64):
                     continue
                 v = struct.unpack_from(">H", r, o + f)[0]

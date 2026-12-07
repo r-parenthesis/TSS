@@ -233,7 +233,7 @@ class GameSim:
         self.record_boxes = False     # if True, keep the hitboxes of each lookahead frame in last_boxes
         self._boxes = []
         self.last_boxes = []          # [{slot: (ylo, yhi, xlo, xhi) or None, ..., "me": 2P player's box,
-                                      #   "coin": coin (same as coin()), "bombs": 2P's bombs, "life": 2P's life}, ...]
+                                      #   "coin": coin (same as coin()), "bombs": 2P's bombs, "life": 2P's life, "pstate": 2P player state $105940 (5 = knocked back, 6 = stunned)}, ...]
         self.last_player_path = []    # 2P player's position after each lookahead frame [(x, y), ...]
         # Stop on entering the "wait for the next frame" routine ($0048EA) (called e.g. at scene changes.
         # Inside the emulator the next frame never comes, so it would loop forever)
@@ -346,6 +346,7 @@ class GameSim:
         d["coin"] = self.coin()
         d["bombs"] = bytes(self.u.mem_read(0x10D021, 1))[0]
         d["life"] = bytes(self.u.mem_read(0x10D014, 1))[0]
+        d["pstate"] = bytes(self.u.mem_read(0x105940, 1))[0]
         self._boxes.append(d)
 
     def coin(self):
