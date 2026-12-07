@@ -364,6 +364,13 @@ def player_box(s: "State"):
 
 FREEZE_LEN = 35          # number of game logic runs during which $10BB40 = 1 (whole game stopped) lasts (35 in all 14 cases in MAME records; 46-47 screen frames)
 
+# Invincibility after stun (INV_DEATH; --no-inv-death turns it off): player (2P) +$7C ($10597C, word) holds the remaining number
+# of game logic runs; $FFFF when unused. In the 2026-12-07 MAME record (tss_fdeath3.inp) it became 59 at frame 122722 when the stun
+# ended and counted down by 1 back to $FFFF around frame 122786. Neither reapers nor zako hit the player meanwhile (checked in fastsim).
+# The reaper arrival prediction (death_arrival) does not count an overlap during this time as a hit
+INV_DEATH = True
+INV_ADDR = 0x597C
+
 
 def death_arrival(s: "State", frames: int = DEATH_LOOK, me=None, me_box=None, margin: int = 0, freeze: int = 0,
                   me_path=None):
@@ -378,6 +385,8 @@ def death_arrival(s: "State", frames: int = DEATH_LOOK, me=None, me_box=None, ma
             When $10BB40 = 3 (end of round), reapers no longer move, so treated as not reaching.
     Compared with the game's routines (player not moving) on 65 states from MAME records, all 55 predicted to reach did so on the same frame
     (excluding states where it was deflected by other objects or the round ended).
+
+    Invincibility (INV_DEATH): while the player's +$7C remains (t at most that value), an overlap does not count as a hit.
 
     Returns: list in the same order as s.deaths. Each element is a dict:
         hit_t   first frame of arrival (t frames later; 1 = next frame). None if it does not reach
@@ -394,6 +403,10 @@ def death_arrival(s: "State", frames: int = DEATH_LOOK, me=None, me_box=None, ma
     if s.ram is not None and s.ram[0xBB40] == 3:
         freeze = frames
     preds = predict_deaths(s, frames, me_path=path, freeze=freeze)
+    inv = 0
+    if INV_DEATH and s.ram is not None:
+        w = (s.ram[INV_ADDR] << 8) | s.ram[INV_ADDR + 1]
+        inv = 0 if w == 0xFFFF else w
     out = []
     for d, dpath in zip(s.deaths, preds):
         box = d.box or DEATH_BOX
@@ -404,7 +417,7 @@ def death_arrival(s: "State", frames: int = DEATH_LOOK, me=None, me_box=None, ma
             g = _gap(px_, py_, mbox, x, y, box)
             if g < r["min_gap"]:
                 r["min_gap"], r["min_t"] = g, t
-            if g <= margin:
+            if g <= margin and t > inv:
                 r["hit_t"] = t
                 break
         out.append(r)
@@ -1820,6 +1833,8 @@ def main():
                     help="also think on states that arrive in the middle of the game's logic (during slowdown; the behaviour up to 2026-12-04)")
     ap.add_argument("--no-stun-hit", action="store_true",
                     help="in the lookahead, do not count entering knock-back stiffness / stun ($105940 = 5, 6) as a hit (only life loss)")
+    ap.add_argument("--no-inv-death", action="store_true",
+                    help="do not reflect the invincibility after stun ($10597C) in the reaper arrival prediction")
     ap.add_argument("--no-stun-mash", action="store_true",
                     help="while stunned (player state 6), disable alternately pressing up/left/A and down/right every frame to recover faster")
     ap.add_argument("--prep-gap", type=float, default=None, metavar="DOTS",
@@ -1935,7 +1950,8 @@ def main():
     Agent.CHASE = not a.no_chase
     if a.bomb_frames is not None:
         Agent.DANGER_BOMB = a.bomb_frames
-    global STUN_MASH, MID_LOGIC_SKIP, HIT_STATES_REAL
+    global STUN_MASH, MID_LOGIC_SKIP, HIT_STATES_REAL, INV_DEATH
+    INV_DEATH = not a.no_inv_death
     STUN_MASH = not a.no_stun_mash
     HIT_STATES_REAL = not a.no_stun_hit
     MID_LOGIC_SKIP = not a.no_mid_logic_skip

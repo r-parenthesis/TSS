@@ -364,6 +364,13 @@ def player_box(s: "State"):
 
 FREEZE_LEN = 35          # $10BB40 = 1（ゲーム全体が止まる）が続く、ゲームの処理の回数（MAME の記録で 14 回とも 35。画面のフレームでは 46〜47）
 
+# 気絶が解けた後の無敵時間（INV_DEATH。--no-inv-death で止める）: 自機（2P）の +$7C（$10597C、ワード）が残りのゲームの処理の回数。
+# 使っていないときは $FFFF。2026-12-07 の MAME の記録（tss_fdeath3.inp）では、気絶が解けた 122722 フレームに 59 になり、
+# 1 ずつ減って 122786 フレームごろに $FFFF に戻った。この間は死神にもザコにも当たらない（fastsim で確認）。
+# 死神の到達予測（death_arrival）では、この間に重なっても届いたことにしない
+INV_DEATH = True
+INV_ADDR = 0x597C
+
 
 def death_arrival(s: "State", frames: int = DEATH_LOOK, me=None, me_box=None, margin: int = 0, freeze: int = 0,
                   me_path=None):
@@ -378,6 +385,8 @@ def death_arrival(s: "State", frames: int = DEATH_LOOK, me=None, me_box=None, ma
             $10BB40 = 3（ラウンドの終わり）のときは、死神はもう動かないので、届かない扱いにする。
     MAME の記録の局面 65 個で、ゲームの処理（自機は動かない）と比べ、届くと予測した 55 個はすべて同じフレームに届いた
     （ほかの物体に当たってはじかれた・ラウンドが終わった局面は除く）。
+
+    無敵時間（INV_DEATH）: 自機の +$7C が残っている間（t がその値以下）は、重なっても届いたことにしない。
 
     戻り値: s.deaths と同じ順の一覧。各要素は dict:
         hit_t   届く最初のフレーム（t フレーム後。1 = 次のフレーム）。届かなければ None
@@ -394,6 +403,10 @@ def death_arrival(s: "State", frames: int = DEATH_LOOK, me=None, me_box=None, ma
     if s.ram is not None and s.ram[0xBB40] == 3:
         freeze = frames
     preds = predict_deaths(s, frames, me_path=path, freeze=freeze)
+    inv = 0
+    if INV_DEATH and s.ram is not None:
+        w = (s.ram[INV_ADDR] << 8) | s.ram[INV_ADDR + 1]
+        inv = 0 if w == 0xFFFF else w
     out = []
     for d, dpath in zip(s.deaths, preds):
         box = d.box or DEATH_BOX
@@ -404,7 +417,7 @@ def death_arrival(s: "State", frames: int = DEATH_LOOK, me=None, me_box=None, ma
             g = _gap(px_, py_, mbox, x, y, box)
             if g < r["min_gap"]:
                 r["min_gap"], r["min_t"] = g, t
-            if g <= margin:
+            if g <= margin and t > inv:
                 r["hit_t"] = t
                 break
         out.append(r)
@@ -1816,6 +1829,8 @@ def main():
                     help="ゲームの処理の途中で届いた局面（処理落ちのとき）でも考える（2026-12-04 までの動き。MID_LOGIC_SKIP を止める）")
     ap.add_argument("--no-stun-hit", action="store_true",
                     help="先読みで、はじかれた硬直・気絶（$105940 = 5・6）に入るのを被弾とみなさない（体力が減るときだけ被弾）")
+    ap.add_argument("--no-inv-death", action="store_true",
+                    help="気絶が解けた後の無敵時間（$10597C）を、死神の到達予測に反映しない")
     ap.add_argument("--no-stun-mash", action="store_true",
                     help="気絶中（自機の状態 6）に、上・左・A と下・右を 1 フレームごとに交互に押して早く回復する動きを止める")
     ap.add_argument("--prep-gap", type=float, default=None, metavar="DOTS",
@@ -1931,7 +1946,8 @@ def main():
     Agent.CHASE = not a.no_chase
     if a.bomb_frames is not None:
         Agent.DANGER_BOMB = a.bomb_frames
-    global STUN_MASH, MID_LOGIC_SKIP, HIT_STATES_REAL
+    global STUN_MASH, MID_LOGIC_SKIP, HIT_STATES_REAL, INV_DEATH
+    INV_DEATH = not a.no_inv_death
     STUN_MASH = not a.no_stun_mash
     HIT_STATES_REAL = not a.no_stun_hit
     MID_LOGIC_SKIP = not a.no_mid_logic_skip
