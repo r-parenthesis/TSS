@@ -35,7 +35,9 @@ Protocol (one line at a time, newline separated, numbers in decimal):
     MAME -> Python
         S <frame> <x> <y> <slowed 0/1> <shots> <number of objects> <gauge> <gauge_max> <charging 0/1>
           <bombs> <bombing 0/1> <bomb_lock 0/1> <boss 0/1> <boss_x> <boss_y> <boss_hp> <boss_state>
-          <death_next_hp> <death_turn> <death_speed>
+          <death_next_hp> <death_turn> <death_speed> <ticks>
+                (ticks: the game logic run count. The Lua's total count of writes to $10BB0A; does not stop at the
+                 999.98 s cap. Not sent by Lua before 2026-12-08)
         O <kind> <x> <y> <dx> <dy> <hp> <harmful 0/1> <ylo> <yhi> <xlo> <xhi> <heading> <dtimer>
                 (one per object. "-" if there is no box. heading / dtimer are the reaper's heading and 120-frame clock, 0 otherwise)
                 <slot> also comes last (slot number on 2P's field, 0-29)
@@ -149,6 +151,7 @@ class State:
     death_turn: int = 0
     death_speed: int = 0
     ram: Optional[bytes] = None     # RAM $100000-$10FFFF (arrives when Lua's CONFIG.send_ram condition holds)
+    ticks: Optional[int] = None     # the game logic run count (TICK.n of the Lua; total; unlike $10BB0A it does not stop at 999.98 s; None with old Lua)
     regs: Optional[Tuple[int, ...]] = None   # the 18 68000 registers (d0..d7, a0..a6, sp, sr, pc; arrive with the RAM)
     objects: List[Obj] = field(default_factory=list)
     coin: Optional[Coin] = None     # 2P-side coin (None if absent)
@@ -187,6 +190,8 @@ def parse_state(lines: List[str]) -> State:
         st.death_next_hp = int(h[18])
     if len(h) >= 21:
         st.death_turn, st.death_speed = int(h[19]), int(h[20])
+    if len(h) >= 22:
+        st.ticks = int(h[21])
     for ln in lines[1:]:
         p = ln.split()
         if p and p[0] == "K" and len(p) >= 9:
@@ -1243,7 +1248,12 @@ class Agent:
         att_track[slot] = {"appear": frame it appeared, "launch": frame it launched, "land_x": X aimed at (player X at launch)}"""
         live = set()
         # time is counted in game logic runs ($10BB0A) (slowdown and effects make it drift from MAME frames)
-        if s.ram is not None:
+        # Use the count from the Lua (s.ticks; does not stop at the 999.98 s cap) when it is sent
+        if s.ticks is not None:
+            if self.logic_prev is not None:
+                self.logic_t += (s.ticks - self.logic_prev) & 0xFFFFFFFF
+            self.logic_prev = s.ticks
+        elif s.ram is not None:
             lc = (s.ram[0xBB0A] << 8) | s.ram[0xBB0B]
             if self.logic_prev is not None:
                 self.logic_t += (lc - self.logic_prev) & 0xFFFF if lc != LOGIC_CAP else 1
@@ -1641,12 +1651,16 @@ class Agent:
         sig = (s.x, s.y, tuple(sorted((o.slot, o.kind, o.x, o.y) for o in s.objects)))
         # how many game logic runs ($10BB0A) since the last decision (one lookahead frame is one game logic run.
         # 0 on slowed-down frames, 2 or more if replies were late and frames were skipped). The chosen move sequence is advanced by this many
-        lc = int.from_bytes(s.ram[0xBB0A:0xBB0C], "big") if s.ram is not None else None
-        if lc == LOGIC_CAP:
-            lc = None                                      # stuck at the cap: count one step per frame
+        # when the count from the Lua (s.ticks) is sent, use it, also after the 999.98 s cap
+        if s.ticks is not None:
+            lc, wrap = s.ticks, 0xFFFFFFFF
+        else:
+            lc, wrap = (int.from_bytes(s.ram[0xBB0A:0xBB0C], "big") if s.ram is not None else None), 0xFFFF
+            if lc == LOGIC_CAP:
+                lc = None                                      # stuck at the cap: count one step per frame
         ticks = 1
         if lc is not None and self.prev_lc is not None:
-            ticks = (lc - self.prev_lc) & 0xFFFF
+            ticks = (lc - self.prev_lc) & wrap
             if ticks > self.RESUME_GAP + 2:
                 ticks = 1                                  # e.g. the round changed
         self.prev_lc = lc
@@ -2250,7 +2264,8 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                             pb = perfect.step(st) if perfect is not None else None
                             # when the game is stopped (e.g. the practice menu is open; the game logic count $10BB0A does not increase),
                             # return at once without lookahead (lookahead in a stopped state is slow, and late replies would overflow MAME's send queue)
-                            lc = ram[0xBB0A:0xBB0C] if ram is not None else None
+                            # when the count from the Lua (st.ticks) is sent, use it (tells whether the game is stopped even after the 999.98 s cap)
+                            lc = st.ticks if st.ticks is not None else (ram[0xBB0A:0xBB0C] if ram is not None else None)
                             # once the in-game time reaches its cap (59999 = 999.98 s) it no longer increases while the game runs: not a stop
                             still = still + 1 if (lc is not None and lc == last_lc and lc != LOGIC_CAP_B) else 0
                             last_lc = lc
@@ -2287,7 +2302,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                     if record_dir:
                         if rec is None:
                             rec = open_rec()
-                        rec.write(st.frame, bits, st.regs, st.ram)
+                        rec.write(st.frame, bits, st.regs, st.ram, st.ticks)
                         if rec.frames >= record_rotate:
                             rec.close(); rec = open_rec()
                     if log and st.frame % 60 == 0:

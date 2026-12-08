@@ -65,3 +65,36 @@ with `tss_replay.lua` the K.O. type and elapsed time of each round are shown.
 - Recorded and played back 2P AI vs CPU (`randomize = true`, which rewrites random positions at round start):
   - 1st test: for all 3 rounds, the end frame, winner, K.O. type and in-game time matched the recording.
   - 2nd test: all 27 RAM checksums (every 600 frames) and the RAM (64KB) at frames 3000, 9000 and 15000 matched between recording and playback.
+
+
+## Counting in-game time beyond 999.98 s (2026-12-08)
+
+The game's clock (`$10BB0A`, the number of game logic runs) increases by 1 every logic run during a match (P ROM `$017912`
+`addq.w`), but is set back to 59999 (999.98 s) when it goes over (`$01791E`). So before, rounds longer than 1000 s were reported as
+999.98 s.
+
+After the cap, the writes "60000, then back to 59999" continue every logic run. So `tss_p2_agent.lua` and `tss_replay.lua` watch
+writes to `$10BB0A` (MAME's `install_write_tap`) and count the writes whose value is "previous value + 1" (`TICK.n`). The clear to 0
+at the start of a round and the writes back to 59999 are not counted. Slowdown frames and stopped periods have no writes and are
+not counted.
+
+- The elapsed time in round results is the difference of this count. Rounds that went past the cap end the line with
+  `[the game's clock stopped at 999.98 s]`.
+- On frames before the cap, the count is checked against the difference of `$10BB0A`. If any frame differs, the result line shows
+  `[tick check: ...]`.
+- On a MAME that cannot watch writes, frames are counted after the cap (approximate; announced at the start, and the result line
+  says `approx.`).
+- It is sent to Python as the last field of the S line (`<ticks>`). The agent uses it instead of `$10BB0A` for plan time, the timing
+  of sent attacks, and telling whether the game is stopped (before, after the cap, slowdown frames were counted too). With an old Lua,
+  `$10BB0A` is used as before.
+- It is also kept in match records (`.tssrec`). The format is now `TSSREC2`, and flag 4 of each frame adds this count
+  (`tss_record.py`; `r.ticks`. Old `TSSREC1` records are read as before).
+- The FBNeo version (`tss_p2_agent_fbneo.lua`) sends the same count (README_fbneo.md). Not yet checked on FBNeo.
+
+What was checked:
+
+- The comparison-test recordings (rvs5 and rvs6, 5 rounds each) were played back with the new `tss_replay.lua`. For the 7 rounds that
+  did not reach the cap, the elapsed time was the same as when recorded, and no frame differed in the check. The 3 rounds that reached
+  the cap took 1096.45 s (rvs5 round 3), 1339.00 s (rvs6 round 3) and 1058.95 s (rvs6 round 4) (all 999.98 s before).
+- A short agent-vs-agent match (about 10,500 frames) was recorded with `--record`; the difference of the record's logic run count
+  equaled the difference of `$10BB0A` on all 7,942 frames before the cap.

@@ -626,7 +626,10 @@ class PerfectPlayer:
 
     def _logic(self, ram, frame):
         """ゲームの処理の回数（$10BB0A）。上限（LOGIC_CAP。999.98 秒）で止まった後は、止まったときからのフレーム数を足す
-        （以前は上限で手順の時刻が進まなくなり、手順が止まった）"""
+        （以前は上限で手順の時刻が進まなくなり、手順が止まった）。
+        Lua が数えた回数（State.ticks。上限で止まらない）が届いていれば、それを使う（step が cur_ticks に入れる）"""
+        if getattr(self, "cur_ticks", None) is not None:
+            return self.cur_ticks & 0xFFFF
         lc = struct.unpack(">H", ram[LOGIC:LOGIC + 2])[0]
         if lc != LOGIC_CAP:
             self.cap_frame = None
@@ -692,6 +695,7 @@ class PerfectPlayer:
         if ram is None:
             return None
         self.frame_deadline = (time.time() + self.FRAME_BUDGET) if self.FRAME_BUDGET else None
+        self.cur_ticks = getattr(s, "ticks", None)
         self.shim.ram = ram
         in_round = ram[0x5928] != 0 and ram[0x597A] == 1
         ptr = struct.unpack(">I", ram[SCRIPT_PTR:SCRIPT_PTR + 4])[0]

@@ -35,7 +35,9 @@ decide() を書き換えて AI を作ります。
     MAME -> Python
         S <frame> <x> <y> <slowed 0/1> <shots> <物体の数> <gauge> <gauge_max> <charging 0/1>
           <bombs> <bombing 0/1> <bomb_lock 0/1> <boss 0/1> <boss_x> <boss_y> <boss_hp> <boss_state>
-          <death_next_hp> <death_turn> <death_speed>
+          <death_next_hp> <death_turn> <death_speed> <ticks>
+                (ticks: ゲームの処理の回数。Lua が $10BB0A への書き込みを数えた通算で、999.98 秒の上限で止まらない。
+                 2026-12-08 より前の Lua にはない)
         O <kind> <x> <y> <dx> <dy> <hp> <harmful 0/1> <ylo> <yhi> <xlo> <xhi> <heading> <dtimer>
                 (物体の数だけ。箱がなければ "-"。heading / dtimer は死神の向きと 120 フレームの時計、他は 0)
                 <slot> も最後に付く（2P 側のフィールドの枠の番号 0〜29）
@@ -149,6 +151,7 @@ class State:
     death_turn: int = 0
     death_speed: int = 0
     ram: Optional[bytes] = None     # RAM $100000-$10FFFF（Lua の CONFIG.send_ram の条件のとき届く）
+    ticks: Optional[int] = None     # ゲームの処理の回数（Lua の TICK.n。通算。$10BB0A と違い 999.98 秒の上限で止まらない。古い Lua は None）
     regs: Optional[Tuple[int, ...]] = None   # 68000 のレジスタ 18 個（d0..d7, a0..a6, sp, sr, pc。RAM と一緒に届く）
     objects: List[Obj] = field(default_factory=list)
     coin: Optional[Coin] = None     # 2P 側のコイン（なければ None）
@@ -187,6 +190,8 @@ def parse_state(lines: List[str]) -> State:
         st.death_next_hp = int(h[18])
     if len(h) >= 21:
         st.death_turn, st.death_speed = int(h[19]), int(h[20])
+    if len(h) >= 22:
+        st.ticks = int(h[21])
     for ln in lines[1:]:
         p = ln.split()
         if p and p[0] == "K" and len(p) >= 9:
@@ -1228,8 +1233,13 @@ class Agent:
         """毎フレーム（手順の実行中も）呼ぶ。送られた攻撃（kind 10〜12）の出現と飛び出しを記録する。
         att_track[枠] = {"appear": 出たフレーム, "launch": 飛び出したフレーム, "land_x": 狙われた X（飛び出した瞬間の自機の X）}"""
         live = set()
-        # 時刻はゲームの処理の回数（$10BB0A）で数える（処理落ちや演出で MAME のフレームと進み方がずれるため）
-        if s.ram is not None:
+        # 時刻はゲームの処理の回数（$10BB0A）で数える（処理落ちや演出で MAME のフレームと進み方がずれるため）。
+        # Lua が数えた回数（s.ticks。999.98 秒の上限で止まらない）が届いていれば、それを使う
+        if s.ticks is not None:
+            if self.logic_prev is not None:
+                self.logic_t += (s.ticks - self.logic_prev) & 0xFFFFFFFF
+            self.logic_prev = s.ticks
+        elif s.ram is not None:
             lc = (s.ram[0xBB0A] << 8) | s.ram[0xBB0B]
             if self.logic_prev is not None:
                 self.logic_t += (lc - self.logic_prev) & 0xFFFF if lc != LOGIC_CAP else 1
@@ -1627,12 +1637,16 @@ class Agent:
         sig = (s.x, s.y, tuple(sorted((o.slot, o.kind, o.x, o.y) for o in s.objects)))
         # 前に考えたときから、ゲームの処理（$10BB0A）が何回進んだか（先読みの 1 フレームはゲームの処理 1 回。
         # 処理落ちのフレームでは 0、返事が遅れて考えなかったフレームがあれば 2 以上）。選んだ動きの並びはこの数だけ進める
-        lc = int.from_bytes(s.ram[0xBB0A:0xBB0C], "big") if s.ram is not None else None
-        if lc == LOGIC_CAP:
-            lc = None                                      # 上限で止まっている: 1 フレームに 1 回進むとみなす
+        # Lua が数えた回数（s.ticks）が届いていれば、999.98 秒の上限の後もそれで数える
+        if s.ticks is not None:
+            lc, wrap = s.ticks, 0xFFFFFFFF
+        else:
+            lc, wrap = (int.from_bytes(s.ram[0xBB0A:0xBB0C], "big") if s.ram is not None else None), 0xFFFF
+            if lc == LOGIC_CAP:
+                lc = None                                  # 上限で止まっている: 1 フレームに 1 回進むとみなす
         ticks = 1
         if lc is not None and self.prev_lc is not None:
-            ticks = (lc - self.prev_lc) & 0xFFFF
+            ticks = (lc - self.prev_lc) & wrap
             if ticks > self.RESUME_GAP + 2:
                 ticks = 1                                  # ラウンドが変わったなど
         self.prev_lc = lc
@@ -2237,7 +2251,8 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                             pb = perfect.step(st) if perfect is not None else None
                             # ゲームが止まっている（練習メニューを開いている間など。$10BB0A のゲームの処理の回数が増えない）ときは、
                             # 先読みをせずにすぐ返す（止まった局面の先読みは遅く、返事が遅れて MAME 側の送り待ちがあふれるのを防ぐ）
-                            lc = ram[0xBB0A:0xBB0C] if ram is not None else None
+                            # Lua が数えた回数（st.ticks）が届いていれば、それで見る（999.98 秒の上限の後も、止まっているかが分かる）
+                            lc = st.ticks if st.ticks is not None else (ram[0xBB0A:0xBB0C] if ram is not None else None)
                             # ゲーム内時間が上限（59999 = 999.98 秒）で止まった後は、ゲームが進んでいても増えないので、止まったとはみなさない
                             still = still + 1 if (lc is not None and lc == last_lc and lc != LOGIC_CAP_B) else 0
                             last_lc = lc
@@ -2274,7 +2289,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                     if record_dir:
                         if rec is None:
                             rec = open_rec()
-                        rec.write(st.frame, bits, st.regs, st.ram)
+                        rec.write(st.frame, bits, st.regs, st.ram, st.ticks)
                         if rec.frames >= record_rotate:
                             rec.close(); rec = open_rec()
                     if log and st.frame % 60 == 0:

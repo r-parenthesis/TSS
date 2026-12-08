@@ -7,19 +7,22 @@ and the input the AI returned. The RAM holds everything (both players, all objec
 (1P $10FD96 / 2P $10FD9C) and so on), so anything can be extracted later.
 
 File format (*.tssrec):
-    line 1: b"TSSREC1\\n"
+    line 1: b"TSSREC2\\n" (records before 2026-12-08 have b"TSSREC1\\n": the same without flag 4, read the same way)
     line 2: one JSON line (mode, p1_cpu, start time, etc.)
     then, for each frame:
-        <I frame> <I bits> <B flags>          flags: 1 = has registers, 2 = has RAM
+        <I frame> <I bits> <B flags>          flags: 1 = has registers, 2 = has RAM, 4 = has the logic run count
         [<18I regs>]                          flags & 1
         [<I n> <n bytes>]                     if flags & 2: XOR with the previous frame's RAM, compressed with zlib
                                               (the first RAM in a file is XOR with 0, i.e. as is)
+        [<I ticks>]                           flags & 4: the game logic run count counted by the Lua (total; keeps increasing
+                                              beyond 999.98 s; TICK.n in tss_p2_agent.lua)
     Numbers are little-endian.
 
 Reading:
     from tss_record import read_records
     for r in read_records("rec/20261123_150000.tssrec"):
         r.frame, r.bits, r.regs, r.ram     # ram is 64KB of bytes (None for frames where it did not arrive)
+        r.ticks                            # the game logic run count (TICK.n of the Lua; None in old records or when not sent)
 
     python3 tss_record.py rec/*.tssrec     # print a summary of the contents
 """
@@ -31,7 +34,8 @@ import zlib
 from dataclasses import dataclass
 from typing import Iterator, Optional, Tuple
 
-MAGIC = b"TSSREC1\n"
+MAGIC = b"TSSREC2\n"
+MAGICS = (b"TSSREC1\n", MAGIC)        # formats that can be read
 RAM_SIZE = 0x10000
 
 
@@ -47,8 +51,8 @@ class RecordWriter:
         self.prev = bytes(RAM_SIZE)
         self.frames = 0
 
-    def write(self, frame: int, bits: int, regs: Optional[Tuple[int, ...]], ram: Optional[bytes]):
-        flags = (1 if regs is not None else 0) | (2 if ram is not None else 0)
+    def write(self, frame: int, bits: int, regs: Optional[Tuple[int, ...]], ram: Optional[bytes], ticks: Optional[int] = None):
+        flags = (1 if regs is not None else 0) | (2 if ram is not None else 0) | (4 if ticks is not None else 0)
         out = [struct.pack("<IIB", frame & 0xFFFFFFFF, bits & 0xFFFFFFFF, flags)]
         if regs is not None:
             out.append(struct.pack("<18I", *[v & 0xFFFFFFFF for v in regs]))
@@ -57,6 +61,8 @@ class RecordWriter:
             out.append(struct.pack("<I", len(z)))
             out.append(z)
             self.prev = ram
+        if ticks is not None:
+            out.append(struct.pack("<I", ticks & 0xFFFFFFFF))
         self.f.write(b"".join(out))
         self.frames += 1
         if self.frames % 60 == 0:
@@ -72,18 +78,19 @@ class Record:
     bits: int
     regs: Optional[Tuple[int, ...]]
     ram: Optional[bytes]
+    ticks: Optional[int] = None
 
 
 def read_meta(path: str) -> dict:
     with open(path, "rb") as f:
-        if f.readline() != MAGIC:
+        if f.readline() not in MAGICS:
             raise ValueError(f"{path}: not a tssrec file")
         return json.loads(f.readline().decode("utf-8"))
 
 
 def read_records(path: str) -> Iterator[Record]:
     with open(path, "rb") as f:
-        if f.readline() != MAGIC:
+        if f.readline() not in MAGICS:
             raise ValueError(f"{path}: not a tssrec file")
         f.readline()
         prev = bytes(RAM_SIZE)
@@ -108,7 +115,13 @@ def read_records(path: str) -> Iterator[Record]:
                     return            # file ended in the middle of writing
                 ram = _xor(zlib.decompress(z), prev)
                 prev = ram
-            yield Record(frame, bits, regs, ram)
+            ticks = None
+            if flags & 4:
+                b = f.read(4)
+                if len(b) < 4:
+                    return
+                ticks, = struct.unpack("<I", b)
+            yield Record(frame, bits, regs, ram, ticks)
 
 
 def new_path(directory: str) -> str:

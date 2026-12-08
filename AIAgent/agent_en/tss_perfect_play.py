@@ -627,7 +627,10 @@ class PerfectPlayer:
 
     def _logic(self, ram, frame):
         """Logic step counter ($10BB0A). After it stops at the cap (LOGIC_CAP, 999.98 s), add the frames since it stopped
-        (before, plan time stopped advancing at the cap and the plan froze)"""
+        (before, plan time stopped advancing at the cap and the plan froze).
+        Uses the count from the Lua (State.ticks; does not stop at the cap) when it is sent (step puts it in cur_ticks)"""
+        if getattr(self, "cur_ticks", None) is not None:
+            return self.cur_ticks & 0xFFFF
         lc = struct.unpack(">H", ram[LOGIC:LOGIC + 2])[0]
         if lc != LOGIC_CAP:
             self.cap_frame = None
@@ -693,6 +696,7 @@ class PerfectPlayer:
         if ram is None:
             return None
         self.frame_deadline = (time.time() + self.FRAME_BUDGET) if self.FRAME_BUDGET else None
+        self.cur_ticks = getattr(s, "ticks", None)
         self.shim.ram = ram
         in_round = ram[0x5928] != 0 and ram[0x597A] == 1
         ptr = struct.unpack(">I", ram[SCRIPT_PTR:SCRIPT_PTR + 4])[0]

@@ -57,8 +57,10 @@ At the end of every round, MAME's console shows a line like
 [agent] round over at frame 7353: 1P life 0, 2P life 40 -> 2P, NORMAL ATTACK K.O., in-game time 2639 frames = 43.98 s  (1P 0 / 2P 1 / draw 0)
 ```
 
-The K.O. type comes from `$10BB04`, and the elapsed time is in-game time (the game's logic step counter `$10BB0A`; slowdown
-frames are not counted; 60 frames = 1 second) from the start of the round until a life becomes 0. With
+The K.O. type comes from `$10BB04`, and the elapsed time is in-game time (the number of game logic runs; slowdown
+frames are not counted; 60 frames = 1 second) from the start of the round until a life becomes 0. The game's clock (`$10BB0A`)
+stops at 999.98 s, but the Lua counts the writes to `$10BB0A`, so time beyond that is counted too (the line then ends with
+`[the game's clock stopped at 999.98 s]`; see "Counting in-game time beyond 999.98 s" in README_replay.md). With
 `CONFIG.result_file = "results.txt"`, a line "frame 1P-life 2P-life winner K.O.-type (0 NORMAL / 1 REVERSE / 2 EXTRA / 3 BOSS /
 4 DEATH / 6 DOUBLE) elapsed-frames" is appended to the file per round. To keep matches as replays, see README_replay.md.
 When comparing versions, also play with the versions swapped between 1P and 2P to cancel out side differences (the game
