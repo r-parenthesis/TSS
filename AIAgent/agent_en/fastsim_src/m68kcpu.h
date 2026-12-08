@@ -39,6 +39,15 @@ extern "C" {
 
 #include "m68k.h"
 
+/* tss_fastsim: memory reads and writes inside the CPU code use fs_mem.h (avoids out-of-line calls and pointer loads) */
+#include "fs_mem.h"
+#define m68k_read_memory_8(A)      fs_read_8(A)
+#define m68k_read_memory_16(A)     fs_read_16(A)
+#define m68k_read_memory_32(A)     fs_read_32(A)
+#define m68k_write_memory_8(A, V)  fs_write_8(A, V)
+#define m68k_write_memory_16(A, V) fs_write_16(A, V)
+#define m68k_write_memory_32(A, V) fs_write_32(A, V)
+
 #include <assert.h>
 #include <limits.h>
 
@@ -280,7 +289,7 @@ typedef uint32 uint64;
 #endif /* M68K_INT_GT_32_BIT || M68K_USE_64_BIT */
 
 /* Simulate address lines of 68k family */
-#define ADDRESS_68K(A) ((A)&CPU_ADDRESS_MASK)
+#define ADDRESS_68K(A) ((A)&0x00ffffff)   /* tss_fastsim: 68000 only, so a constant (CPU_ADDRESS_MASK is 0x00ffffff) */
 
 
 /* Shift & Rotate Macros. */

@@ -46,10 +46,10 @@ typedef struct {
 } Core;
 
 /* ---- state while running (used from Musashi callbacks) ---- */
-static uint8_t *g_mem = NULL;
+uint8_t *g_mem = NULL;
 static const uint8_t *g_mapped = NULL;
-static const uint8_t *g_readonly = NULL;
-static long long *g_rom_writes = NULL;
+const uint8_t *g_readonly = NULL;
+long long *g_rom_writes = NULL;
 static int g_fault = 0;
 static int g_mode = MODE_IDLE;
 static int g_stop = 0;
@@ -74,8 +74,10 @@ static int r_stop_life;               /* if 0 or more, stop after recording the 
 typedef struct { PyObject *fn; int kind; int konst; int n; int *seq; } Input;   /* kind: 0 none, 1 function, 2 sequence, 3 constant */
 static Input r_in[3];
 
-static inline int mapped(unsigned int a) { return g_mapped[(a & 0xFFFFFF) >> PAGE_SHIFT]; }
+uint8_t g_mapped_tab[NPAGES];            /* copy of the current Core's mapped (used by the reads and writes in fs_mem.h) */
+static inline int mapped(unsigned int a) { return g_mapped_tab[(a & 0xFFFFFF) >> PAGE_SHIFT]; }
 static inline void fault(void) { g_fault = 1; g_stop = 1; m68k_end_timeslice(); }
+void fs_fault(void) { fault(); }   /* from fs_mem.h (reads and writes inside the CPU code) */
 /* Writes to ROM areas are discarded (as on real hardware). Returns 1 if discarded */
 static inline int rom_write(unsigned int a) {
     if (!g_readonly[(a & 0xFFFFFF) >> PAGE_SHIFT]) return 0;
@@ -335,6 +337,7 @@ static void activate(Core *self) {
     if (g_cur == self) return;
     if (g_cur) m68k_get_context(g_cur->ctx);
     g_mem = self->mem; g_mapped = self->mapped; g_readonly = self->readonly; g_rom_writes = &self->rom_writes;
+    memcpy(g_mapped_tab, self->mapped, NPAGES);
     m68k_set_context(self->ctx);
     g_cur = self;
 }
@@ -369,6 +372,7 @@ static PyObject *Core_map(Core *self, PyObject *args) {
     unsigned int addr, size;
     if (!PyArg_ParseTuple(args, "II", &addr, &size)) return NULL;
     for (unsigned a = addr; a < addr + size && a < MEM_SIZE; a += (1u << PAGE_SHIFT)) self->mapped[a >> PAGE_SHIFT] = 1;
+    if (g_cur == self) memcpy(g_mapped_tab, self->mapped, NPAGES);
     Py_RETURN_NONE;
 }
 

@@ -97,5 +97,10 @@ does not give a working agent (`tss_speeds.py` and others are missing).
     In the ROM, `$108290`-`$10829D` is read only by the display routines and debug display.
   - `check_fastsim.py` compares the version without skipping against the reference file (which includes the whole RAM), and checks that the skipping version
     gives the same lookahead results as the non-skipping one (`skip display: 96/96 same results`).
+- **Inlined memory access** (2026-12-08): memory reads and writes inside the CPU code use `fastsim_src/fs_mem.h`
+  (the mapping table is a fixed array, 2 / 4 bytes are read and written at once, and the address mask is a constant).
+  Host instructions dropped by about 11% and one lookahead got about 7% faster (Linux gcc; median of 30 alternating runs each,
+  because timings vary a lot). The results are unchanged (969 checks: 9 directions x 24 frames from 67 states, 400 frames of
+  random input, the per-frame call mode and lookahead from a broken state, including the whole RAM, registers and fault counts).
 - Musashi has one CPU per process. Several `FastSim` objects can be created in one process, but they do not run in parallel
   (to run in parallel, use separate processes with `--workers` as before).
