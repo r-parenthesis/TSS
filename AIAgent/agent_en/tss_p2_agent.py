@@ -2309,7 +2309,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
         agent.end_hurt_round()                # also report the hits of a round cut off by disconnecting
         print(f"[agent] normal play: {agent.stats}", file=sys.stderr)
         if perfect is not None and hasattr(perfect, "aim_stats"):
-            print(f"[agent] aim shift: {perfect.aim_stats}", file=sys.stderr)
+            print(f"[agent] aim shift: {perfect.aim_stats}, move recheck: {getattr(perfect, 'move_stats', {})}", file=sys.stderr)
             print(f"[agent] dodges: {perfect.dodge_stats}, return check: {getattr(perfect, 'return_stats', {})}",
                   file=sys.stderr)
             print(f"[agent] boss check before plans: checked {getattr(perfect, 'boss_checks', 0)}, "
@@ -2403,6 +2403,8 @@ def main():
     ap.add_argument("--aim-dry", action="store_true", help=argparse.SUPPRESS)   # for testing: only predict, do not side-step
     ap.add_argument("--no-aim-dodge", action="store_true",
                     help="disable side-stepping just before launch to divert the aim when attacks launching midway through a plan aim at the plan position")
+    ap.add_argument("--no-move-recheck", action="store_true",
+                    help="do not recheck dodges / side-steps / waits during a plan while they run (nor side-steps at the state where they start). When rechecking, the rest of the move is looked ahead every MOVE_RECHECK frames and chosen again if life drops")
     ap.add_argument("--no-dodge", action="store_true",
                     help="disable dodging and returning to the plan. On by default with --rom: when a dangerous object "
                          "approaches midway through a plan, look ahead whether continuing the plan gets hit; if so, dodge in a direction and length allowed by "
@@ -2558,6 +2560,8 @@ def main():
         PERFECT.LURE = not a.no_lure_after_trigger
         PERFECT.LURE_NEXT = not a.lure_fixed
         PERFECT.AIM_DODGE = not a.no_aim_dodge
+        if a.no_move_recheck:
+            PERFECT.MOVE_RECHECK = 0
         PERFECT.AIM_DRY = a.aim_dry
         PERFECT.DEATH_CHECK = not a.no_death_check
         PERFECT.DEATH_RUN = not a.no_death_run

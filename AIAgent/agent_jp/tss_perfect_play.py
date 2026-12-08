@@ -409,7 +409,9 @@ class PerfectPlayer:
                              "out_of_time": 0, "carried": 0}
         self.frame_deadline = None   # このフレームの返事の締め切り（time.time()。FRAME_BUDGET が None なら無し）
         self.rescue_resume = None    # 時間切れで救済の候補を調べ切れなかったとき: (キー, 最後に調べた t, 候補の番号, 使った時間)
-        self.aim_stats = {"checked": 0, "danger": 0, "shift": 0, "no_shift": 0}
+        self.aim_stats = {"checked": 0, "danger": 0, "shift": 0, "no_shift": 0, "cancelled": 0, "deferred": 0}
+        self.move_stats = {"checked": 0, "stopped": 0}
+        self.move_check_next = -1
         self.death_arrival = None  # tss_p2_agent.death_arrival（死神の到達の予測）
         self.death_skips = self.death_checks = self.death_aborts = 0
         self.boss_skips = self.boss_checks = 0
@@ -645,6 +647,7 @@ class PerfectPlayer:
         self.lure_wait, self.lure_wait_plan = None, None
         self.dodging, self.n_dodges, self.safe_until, self.dodge_log = None, 0, -1, None
         self.aim_checked, self.pre_dodge = set(), None
+        self.move_check_next = -1
         # 編隊 12: 泡の外し漏らしで分ける（tss_bubble12.Bubble12）。体力がそろう編隊には泡がないので使わない
         self.bubble12 = None
         self.cur_even = self.EVEN_PLANS and bool(ram[S2 + 0x512])
@@ -826,6 +829,25 @@ class PerfectPlayer:
                                     if nw else ""))
                 if self.lure is not None:
                     ctl = self.lure             # ここから先は端へ動く操作を手順の続きとして扱う（危険の確認・かわす処理もこれで）
+                if (self.dodging is not None and self.MOVE_RECHECK and not self.demo
+                        and t < self.dodging[2] and t >= self.move_check_next):
+                    # かわしている・ずれている・待っている最中も、MOVE_RECHECK フレームごとに、今の局面から残りの動きを先読みし、
+                    # 体力が減るなら、その動きをやめて選び直す（2026-12-08 のテストプレイ 20261208_224930 の 4536 フレーム目の被弾:
+                    # 攻撃の狙いをそらすために左へ 20 フレームずれている間に、別の送られた攻撃に当たった。ずれている間は確かめ直して
+                    # いなかった。ずれ始めた局面では、止まる・右なら当たらなかった）
+                    act = self._move_recheck(s, key, ctl, t)
+                    if act == "stop":
+                        self._finish(False, f"the side-step would be hit at t={t}, and the plan cannot go on safely: back to dodging"
+                                            + (f" (after {self.n_dodges} dodges)" if self.n_dodges else ""))
+                        self.prev_ptr = ptr
+                        return None
+                    if act is not None and act != "continue":
+                        dir_, k = act
+                        w = self.verified_wait if self.verified_wait else 0
+                        self.verified_wait = 0
+                        self.dodging = [dir_, t + k, t + k + w, w]
+                        self.n_dodges += 1
+                        return dir_
                 if self.dodging is not None:
                     # かわしている最中: 決めた方向を押し続ける（撃たない）。その後、決めたフレーム数だけその場で待つ。
                     # 終わったら、手順に戻る動きを先読みし、攻撃に当たる・かすめるなら、もう少しその場で待ってから戻る
@@ -853,12 +875,21 @@ class PerfectPlayer:
                             self.pre_dodge = None
                             if t <= a_ + 2:
                                 from tss_dodge import DIR_NAME
-                                self.log(f"[perfect] formation {key}: t={t} {why_}: shift {DIR_NAME.get(dir_, dir_)} for {k_} frames, "
-                                         f"then back to the plan")
-                                self.dodging = [dir_, t + k_, t + k_, 0]
-                                self.n_dodges += 1
-                                self.aim_stats["shift"] += 1
-                                return dir_
+                                if self.MOVE_RECHECK and self._shift_hits_now(s, ctl, t, dir_, k_):
+                                    # ずれ始める局面で、今の位置から確かめ直す。ずれると体力が減るなら、ずれずに手順を続ける
+                                    # （ずれる動きを決めたときの確認は、その局面の予定どおりに動く場合だけ。返事が遅れて位置が
+                                    # 予定からずれると、安全だったずれ方が当たることがある。2026-12-08 の被弾）
+                                    self.aim_stats["cancelled"] += 1
+                                    self.log(f"[perfect] formation {key}: t={t} {why_}: shifting {DIR_NAME.get(dir_, dir_)} now "
+                                             f"would be hit: keep the plan")
+                                else:
+                                    self.log(f"[perfect] formation {key}: t={t} {why_}: shift {DIR_NAME.get(dir_, dir_)} for {k_} frames, "
+                                             f"then back to the plan")
+                                    self.dodging = [dir_, t + k_, t + k_, 0]
+                                    self.move_check_next = t + self.MOVE_RECHECK
+                                    self.n_dodges += 1
+                                    self.aim_stats["shift"] += 1
+                                    return dir_
                 if (not self.demo or self.GUARD_IN_DEMO) and self.ZAKO_GUARD and self.parse_key(key, self.lib["speed"])[0] in self.ZAKO_GUARD \
                         and self._zako_near(s):
                     # 編隊ザコとの接触が起こりやすい編隊: ザコが近いときは、手順を続けて当たらないかを先読みし、
@@ -1708,18 +1739,82 @@ class PerfectPlayer:
     AIM_GAIN = 6 * DOT         # そらしたときに、少なくともこれだけ離れるものだけ使う
     AIM_DIRS = (4, 8, 5, 9)    # 左・右・左上・右上
 
+    # かわす・ずれる・待つ動きの最中の確かめ直し（MOVE_RECHECK フレームごと。0 で止める。--no-move-recheck）:
+    # 今の局面から、残りの動き + MOVE_RECHECK_TAIL フレームを先読みし、体力が減るなら、その動きをやめて
+    # _dodge_decision で選び直す（手順を続ける・別のかわし方・手順をやめてふだんの避け方）。
+    # 攻撃の狙いをそらすずれ（AIM_DODGE）は、ずれ始める局面でも確かめ直す。今すぐずれる場合と、返事が MOVE_START_LAG フレーム
+    # 遅れてずれ始める場合のどちらかで体力が減るなら、ずれない。
+    # 毎フレーム確かめる（2026-12-08 の被弾の局面で、3 フレームごとでは当たると分かった次のフレームに当たり、間に合わなかった）
+    MOVE_RECHECK = 1
+    MOVE_RECHECK_TAIL = 4
+    MOVE_START_LAG = 2
+    # 攻撃の狙いをそらす検討（_aim_plan）は、1 フレームに AIM_PER_FRAME 個まで。このフレームの持ち時間（FRAME_BUDGET）の
+    # 残りが AIM_MIN_LEFT 秒より少ないときは、次のフレームに回す（2026-12-08 の被弾: かわし終わりの確認・攻撃 2 つの検討・
+    # 手順の確認が同じフレームに重なり、返事が 2 フレーム遅れた）
+    AIM_PER_FRAME = 1
+    AIM_MIN_LEFT = 0.015
+
+    def _shift_hits_now(self, s, ctl, t, d, k):
+        """今（手順の t フレーム目）から d を k フレーム押して手順に戻る動きで、体力が減るか（返事が MOVE_START_LAG フレーム
+        遅れて、その間は手順どおりに動く場合も調べる）"""
+        if self.plan_sim is None or s.regs is None:
+            return False
+        try:
+            lead = self._plan_inputs(s, ctl, t, self.MOVE_START_LAG) if self.MOVE_START_LAG else []
+            for pre in ([d] * k, list(lead) + [d] * k):
+                if self._return_run(s, ctl, t, pre, len(pre) + self.MOVE_RECHECK_TAIL)[0]:
+                    return True
+                if not self.MOVE_START_LAG:
+                    break
+        except Exception as e:
+            self.log(f"[perfect] shift check failed ({e})")
+        return False
+
+    def _move_recheck(self, s, key, ctl, t):
+        """かわしている・ずれている・待っている最中の確かめ直し。続けてよければ None。体力が減るなら、その動きをやめて
+        _dodge_decision の答え（"continue" / (方向, k)）か、手順をやめるなら "stop" を返す"""
+        if self.plan_sim is None or s.regs is None:
+            return None
+        self.move_check_next = t + self.MOVE_RECHECK
+        dir_, until, back, waited = self.dodging
+        pre = [dir_] * max(0, until - t) + [0] * max(0, back - max(t, until))
+        self.move_stats["checked"] += 1
+        try:
+            hurt = self._return_run(s, ctl, t, pre, len(pre) + self.MOVE_RECHECK_TAIL)[0]
+        except Exception as e:
+            self.log(f"[perfect] move check failed ({e})")
+            return None
+        if not hurt:
+            return None
+        from tss_dodge import DIR_NAME
+        self.move_stats["stopped"] += 1
+        what = f"{DIR_NAME.get(dir_, dir_)} for {until - t} more frames" if t < until else f"waiting {back - t} more frames"
+        self.log(f"[perfect] formation {key}: t={t} the current move ({what}) would be hit: stop it and choose again")
+        self.dodging = None
+        self.safe_until = -1
+        act = self._dodge_decision(s, key, ctl, t, why="a hit ahead on the current move")
+        return "stop" if act is None else act
+
     def _aim_check(self, s, key, ctl, t):
         ag = self.agent
         if ag is None or self.plan_sim is None or s.regs is None or self.dodge_table is None or self.pre_dodge is not None:
             return
+        if self.AIM_PER_FRAME and self._time_left() < self.AIM_MIN_LEFT:
+            self.aim_stats["deferred"] += 1
+            return
+        n_checked = 0
         for slot, a in list(ag.att_track.items()):
             if slot in self.aim_checked or a["launch"] is not None or a["appear"] is None:
                 continue
+            if self.AIM_PER_FRAME and n_checked >= self.AIM_PER_FRAME:
+                self.aim_stats["deferred"] += 1
+                return
             self.aim_checked.add(slot)
             lin = a["appear"] + ag.LAUNCH_WAIT - ag.logic_t          # 飛び出すまで（ゲームの処理の回数）
             if lin < 11:
                 continue                                              # ずれる時間がない
             self.aim_stats["checked"] += 1
+            n_checked += 1
             r = self._aim_plan(s, key, ctl, t, slot, lin)
             if r is not None:
                 a["aim"] = "dry" if self.AIM_DRY else "shifted"

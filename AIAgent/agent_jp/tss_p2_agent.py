@@ -2296,7 +2296,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
         agent.end_hurt_round()                # 途中で切れたラウンドの被弾も出す
         print(f"[agent] normal play: {agent.stats}", file=sys.stderr)
         if perfect is not None and hasattr(perfect, "aim_stats"):
-            print(f"[agent] aim shift: {perfect.aim_stats}", file=sys.stderr)
+            print(f"[agent] aim shift: {perfect.aim_stats}, move recheck: {getattr(perfect, 'move_stats', {})}", file=sys.stderr)
             print(f"[agent] dodges: {perfect.dodge_stats}, return check: {getattr(perfect, 'return_stats', {})}",
                   file=sys.stderr)
             print(f"[agent] boss check before plans: checked {getattr(perfect, 'boss_checks', 0)}, "
@@ -2389,6 +2389,8 @@ def main():
     ap.add_argument("--aim-dry", action="store_true", help=argparse.SUPPRESS)   # 試験用: 予測だけして、ずれない
     ap.add_argument("--no-aim-dodge", action="store_true",
                     help="手順の途中で飛び出す攻撃が手順の位置を狙うとき、飛び出す直前に横へずれて狙いをそらす動きを止める")
+    ap.add_argument("--no-move-recheck", action="store_true",
+                    help="手順の途中でかわす・ずれる・待つ動きを、実行中に確かめ直さない（ずれ始める局面での確かめ直しもしない）。確かめ直す場合は、MOVE_RECHECK フレームごとに残りの動きを先読みし、体力が減るなら選び直す")
     ap.add_argument("--no-dodge", action="store_true",
                     help="かわしてから手順に戻る仕組みを止める。この仕組みは --rom があるときに既定で動く: 手順の途中で危ない物体が"
                          "近づいたら、手順を続けて当たらないかを先読みし、当たるなら perfect/tss_dodge_profiles.json の表で"
@@ -2543,6 +2545,8 @@ def main():
         PERFECT.LURE = not a.no_lure_after_trigger
         PERFECT.LURE_NEXT = not a.lure_fixed
         PERFECT.AIM_DODGE = not a.no_aim_dodge
+        if a.no_move_recheck:
+            PERFECT.MOVE_RECHECK = 0
         PERFECT.AIM_DRY = a.aim_dry
         PERFECT.DEATH_CHECK = not a.no_death_check
         PERFECT.DEATH_RUN = not a.no_death_run

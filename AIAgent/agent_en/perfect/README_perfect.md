@@ -1944,3 +1944,47 @@ without thinking; 67 states x 400 frames):
 
 In a closed loop with a fixed 3-frame delay (regardless of thinking time), the 10 ms limit went from 13 to 17 hits (the benefit
 of shorter delays does not show, and only the cost of unevaluated candidates does). Not yet checked in MAME.
+
+
+## Rechecking side-steps and dodges during a plan while they run (2026-12-08)
+
+The hit at frame 4536 of the test play `20261208_224930` (human vs agent; life 40 -> 16, the only hit in this record) was reproduced
+by feeding the recorded states to the version of that time, and its cause was examined.
+
+1. In the plan for formation 14 (frame 4519), an attack launching 20 frames later was predicted to come down on the plan's path,
+   and the agent decided to "side-step left for 20 frames from frame 4526 to divert its aim" (the check then found no hit).
+2. In that frame, the end-of-dodge check, aim checks for two attacks and the check whether the plan can continue came together and
+   took 52 ms. The reply was late, and the previous input (right) stayed for 2 frames.
+3. From the state of frame 4519, if right stays even 1 extra frame, the left side-step is hit by another sent attack 17 frames
+   later (following the plan is not hit).
+4. The side-step was not rechecked during its 20 frames, so it was hit at frame 4536. At the state where the side-step started
+   (4526), left was hit 10 frames later, while staying or going right was safe.
+
+Fixes (`tss_perfect_play.PerfectPlayer`):
+
+- **Recheck at the state where a side-step starts** (`_shift_hits_now`): look ahead side-stepping right now, and the case where the
+  reply is `MOVE_START_LAG` (2) frames late and the ship follows the plan meanwhile, to the end of the side-step +
+  `MOVE_RECHECK_TAIL` (4) frames; if either loses life, do not side-step and continue the plan (`cancelled` in the `aim shift` stats).
+- **Recheck dodges / side-steps / waits every frame while they run** (`_move_recheck`, `MOVE_RECHECK = 1`): look ahead the rest of
+  the move + 4 frames from the current state, and if life drops, stop the move and choose again with `_dodge_decision` (continue the
+  plan / another dodge / give up the plan for normal dodging). Stats: `move recheck` at the end. Checking every 3 frames found the
+  hit only one frame before it, too late.
+- **At most one aim check per frame** (`AIM_PER_FRAME = 1`); when less than `AIM_MIN_LEFT` (15 ms) of the frame's time
+  (`--frame-budget`) remains, it is left for the next frame (`deferred` in the stats).
+- `--no-move-recheck` disables the two rechecks above.
+
+Tests continuing from this state in the simulator instead of the record (100 frames from frame 4519; the reply delay is 2 frames as
+in the record, or 1 frame):
+
+| | 2-frame delay | 1-frame delay |
+|---|---|---|
+| before (no recheck) | hit at frame 4529 | hit at frame 4536 |
+| recheck at the start only | no hit (continues the plan without side-stepping) | no hit |
+| recheck while running only (every frame) | no hit (stops going left at 4526 and returns to the plan) | no hit |
+| recheck while running only (every 3 frames) | hit at 4529 (noticed at 4528, too late) | - |
+| this version (all) | no hit | - |
+
+In this version, since only one aim check runs per frame, the check of the slot-12 attack moved to the next frame, and from the
+position after the delay it found that "every side-step that helps would touch a zako", so it did not side-step. In the 2-frame-delay
+tests, the perfect of this formation was not taken in any case (before, it was lost to the hit as well). In the 1-frame-delay tests,
+the formation did not end within the 100 frames.
