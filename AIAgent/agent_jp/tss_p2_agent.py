@@ -768,6 +768,15 @@ class Agent:
     SHOT_LOOK = 12            # 何フレーム先の位置まで見て、ショットの通り道に入るか
     SHOT_HALF = 6 * DOT       # ショットの通り道の幅の半分（物体の箱が分からないときの物体の半幅を含む）
 
+    def fire_ok(self, s: State) -> bool:
+        """撃ってよいか: 撃つ目標がある（has_target）か、自分のフィールドの自機より上に送られた攻撃がある。
+        先読み（_cand_args）も同じ条件で撃つものとする（2026-12-08 の対戦モードの試験のラウンド 3: 先読みはいつも撃つものと
+        して、落ちてくる送られた攻撃（体力 1）をショットで消せるので左下へ動いても安全と見たが、実際は撃つ目標がない
+        （攻撃はまだショットの通り道の外）ので撃たず、その攻撃に当たった）"""
+        if self.has_target(s):
+            return True
+        return any(o.kind in self.ATTACK_KINDS and o.y > s.y and FIELD_X[0] <= o.x <= FIELD_X[1] for o in s.objects)
+
     def has_target(self, s: State) -> bool:
         """自機の真上（ショットの届く高さまで）に、撃てる物体がある（SHOT_LOOK フレーム先までに入ってくる）か"""
         for o in s.objects:
@@ -999,7 +1008,10 @@ class Agent:
     # 届くまでのフレーム数の上限（DEATH_ESC_CAP。--death-esc-cap で変える）: これ以上かかるなら、どこも同じとみなす。
     # 上限がないと、死神からいちばん遠い場所（反対側の隅）がいつも最も良く見え、隅へ逃げ込んで捕まっていた
     # （2026-12-07 の試験: ボムがないときに右下の隅へ逃げてとどまり、左上から来た死神に捕まった）
-    DEATH_ESC_CAP = 60
+    # 上限を 60 から 30 に下げた（2026-12-08 の対戦モードの試験: ボムがないときに、右上から来る死神から左下へ逃げ続け、
+    # 左下の隅で捕まった。上限 60 では、隅へ向かう動きの届くまでのフレーム数がほかより大きく見えていた。過去の試験で死神に
+    # 捕まった場面 32 個から始めたシミュレーターの試験で、上限 60 は 1 個で捕まり、30 と 20 は 0 個）
+    DEATH_ESC_CAP = 30
     # 死神の旋回円の中心へ向かう動き（DEATH_CENTER。--no-death-center で止める）: 死神は 1 フレームに曲がれる角度に上限があり、
     # 半径 = 移動速度 ÷ 1 フレームの旋回角 の円より内側には入れない（2026-12-07 にシミュレーターで確認: 旋回円の中心や内側に
     # 止まった自機には、初期・中間・上限のどの速さでも 600 フレーム届かなかった）。死神がいるときは、いちばん近い死神の
@@ -1403,6 +1415,7 @@ class Agent:
         """plan: 方向（全フレーム同じ）か、フレームごとの方向の並び（長さ H）。
         fire: ふだんの撃ち方（押して離す）を足す（False: plan の入力そのまま。手順の続きの先読み用）"""
         seq = plan if isinstance(plan, (list, tuple)) else [plan] * self.H
+        fire = fire and self.fire_ok(s)     # 実際に撃つときと同じ条件（fire_ok）
         inputs = [seq[t - 1] | (self.fire_at(t) if fire else 0) for t in range(1, self.H + 1)]
         return (s.ram, s.regs, inputs, DODGE_KINDS, self.MARGIN, self.SAFE_GAP, self.ME_BOX, self.OBJ_BOX,
                 self.round_t + self.H)
@@ -1745,7 +1758,7 @@ class Agent:
             if self.plan_seq:
                 self.plan = self.plan_seq.pop(0)
             self.plan_age += 1
-        fire = self.fire_at(1) if self.has_target(s) else 0
+        fire = self.fire_at(1) if self.fire_ok(s) else 0
         if (self.goal is not None and self.goal[2] == "wait"
                 and max(abs(s.x - self.goal[0]), abs(s.y - self.goal[1])) <= self.GOAL_HOLD_FIRE
                 and not any(o.kind in (1, 2, 3) for o in s.objects)):
@@ -2265,8 +2278,8 @@ def main():
                     help="ゲームの処理の途中で届いた局面（処理落ちのとき）でも考える（2026-12-04 までの動き。MID_LOGIC_SKIP を止める）")
     ap.add_argument("--no-death-escape", action="store_true",
                     help="死神がいるとき、動いた後に死神が届くまでの長さと端までの余裕で逃げる方向を選ぶのをやめる（24 フレーム先までの被弾だけで選ぶ）")
-    ap.add_argument("--death-esc-cap", type=int, default=60,
-                    help="死神がいるとき、届くまでのフレーム数がこれ以上なら、どの動きも同じとみなす（既定 60）")
+    ap.add_argument("--death-esc-cap", type=int, default=30,
+                    help="死神がいるとき、届くまでのフレーム数がこれ以上なら、どの動きも同じとみなす（既定 30）")
     ap.add_argument("--no-death-center", action="store_true",
                     help="死神の旋回円の中心へ向かう動きを候補に加えない")
     ap.add_argument("--center-hold", type=int, default=40,

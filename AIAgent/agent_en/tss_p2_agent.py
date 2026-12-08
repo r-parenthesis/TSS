@@ -769,6 +769,15 @@ class Agent:
     SHOT_LOOK = 12            # how many frames ahead to look to see whether something enters the shot's path
     SHOT_HALF = 6 * DOT       # half width of the shot's path (includes the object's half width when its box is unknown)
 
+    def fire_ok(self, s: State) -> bool:
+        """Whether to fire: there is a target to shoot (has_target), or an attack sent by the opponent is above the player in its
+        own field. Looking ahead (_cand_args) fires under the same condition (2026-12-08 versus-mode test, round 3: the look-ahead
+        always fired, so it judged moving down-left safe because the shot would destroy the falling sent attack (health 1), but
+        in play there was no target (the attack was still outside the shot's path), so the player did not fire and was hit)"""
+        if self.has_target(s):
+            return True
+        return any(o.kind in self.ATTACK_KINDS and o.y > s.y and FIELD_X[0] <= o.x <= FIELD_X[1] for o in s.objects)
+
     def has_target(self, s: State) -> bool:
         """Whether a shootable object is directly above the player (up to the shot's reach) (or enters within SHOT_LOOK frames)"""
         for o in s.objects:
@@ -1004,7 +1013,11 @@ class Agent:
     # every move counts as equal. Without the cap, the place farthest from the reaper (the opposite corner) always looked best and
     # the player ran into corners and was caught (2026-12-07 test: with no bombs the player ran into the bottom-right corner,
     # stayed there and was caught by a reaper coming from the top left)
-    DEATH_ESC_CAP = 60
+    # The cap was lowered from 60 to 30 (2026-12-08 versus-mode test: with no bombs the player kept running down-left away from a
+    # reaper coming from the top right and was caught in the bottom-left corner; with a cap of 60 the moves toward the corner still
+    # looked later to be reached than the others. In a simulator test starting from 32 scenes where a reaper caught the player in
+    # earlier tests, a cap of 60 was caught in 1 and caps of 30 and 20 in none)
+    DEATH_ESC_CAP = 30
     # Move toward the reaper's turning-circle center (DEATH_CENTER; --no-death-center turns it off): a reaper can only turn a limited
     # angle per frame, so it cannot get inside the circle of radius = speed / turn angle per frame (confirmed in the simulator on
     # 2026-12-07: a player standing at the center of the turning circle, or inside it, was not reached in 600 frames at the initial,
@@ -1411,6 +1424,7 @@ class Agent:
         """plan: a direction (same for all frames) or a sequence of directions per frame (length H).
         fire: add the usual firing (press and release) (False: plan input as is; for looking ahead the rest of a plan)"""
         seq = plan if isinstance(plan, (list, tuple)) else [plan] * self.H
+        fire = fire and self.fire_ok(s)     # same condition as when actually firing (fire_ok)
         inputs = [seq[t - 1] | (self.fire_at(t) if fire else 0) for t in range(1, self.H + 1)]
         return (s.ram, s.regs, inputs, DODGE_KINDS, self.MARGIN, self.SAFE_GAP, self.ME_BOX, self.OBJ_BOX,
                 self.round_t + self.H)
@@ -1751,7 +1765,7 @@ class Agent:
             if self.plan_seq:
                 self.plan = self.plan_seq.pop(0)
             self.plan_age += 1
-        fire = self.fire_at(1) if self.has_target(s) else 0
+        fire = self.fire_at(1) if self.fire_ok(s) else 0
         if (self.goal is not None and self.goal[2] == "wait"
                 and max(abs(s.x - self.goal[0]), abs(s.y - self.goal[1])) <= self.GOAL_HOLD_FIRE
                 and not any(o.kind in (1, 2, 3) for o in s.objects)):
@@ -2273,8 +2287,8 @@ def main():
     ap.add_argument("--no-death-escape", action="store_true",
                     help="while a reaper is on the field, do not pick the direction to flee by the time until it reaches the player "
                          "after the move and the room to the edges (pick only by hits within 24 frames)")
-    ap.add_argument("--death-esc-cap", type=int, default=60,
-                    help="with a reaper present, treat every move as equal once the frames until it reaches the player are at least this (default 60)")
+    ap.add_argument("--death-esc-cap", type=int, default=30,
+                    help="with a reaper present, treat every move as equal once the frames until it reaches the player are at least this (default 30)")
     ap.add_argument("--no-death-center", action="store_true",
                     help="do not add the move toward the reaper's turning-circle center to the candidates")
     ap.add_argument("--center-hold", type=int, default=40,
