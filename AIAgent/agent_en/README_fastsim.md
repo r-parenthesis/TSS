@@ -34,6 +34,11 @@ does not give a working agent (`tss_speeds.py` and others are missing).
    ```
 
    If `reference: 96/96 match` and `OK` are shown, it works correctly (same results as computed with the Linux version).
+   It also checks that the version that skips the display routines (`skip display`), the way the agent passes inputs
+   (`fast inputs`) and the lookahead that stops at a hit (`stop on hit`) each give the same results. When a result differs
+   from the reference, the differing parts are shown (`objects` (object lists), `path` (player positions), `boxes` (the
+   record of hitboxes etc.), `ram`, `regs`). After changing the recorded values, rebuild the reference file with
+   `--make-reference` (it was rebuilt on 2026-12-08 to include the player state `pstate` added to the record).
    If unicorn is also installed, `--unicorn` also compares with the unicorn version.
 
 3. When the agent starts, it uses the fast version automatically (`[agent] lookahead: tss_fastsim.FastSim` is shown at startup).

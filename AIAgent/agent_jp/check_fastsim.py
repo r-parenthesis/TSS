@@ -4,11 +4,13 @@ tss_fastsim（C の拡張モジュール）が正しく動くかを確かめる�
 
     python check_fastsim.py --rom twinspri.zip --bios neogeo.zip
 
-perfect/char_bases/*.tssrec の局面から、いくつかの入力で 24 フレーム先読みし、その結果
-（物体・自機の位置・当たり判定の箱・先読み後の RAM とレジスタ）を、Linux 版で求めた結果
-（fastsim_reference.json のハッシュ値）と比べる。最後に速さも測る。
+perfect/char_bases/*.tssrec の局面から、いくつかの入力で 24 フレーム先読みし、その結果を、Linux 版で求めた結果
+（fastsim_reference.json のハッシュ値）と比べる。結果は 5 つの部分（物体の一覧・自機の位置・当たり判定の箱などの記録・
+先読み後の RAM・レジスタ）ごとに比べ、違ったときはどの部分が違うかを示す。
+また、表示の処理を飛ばす版（エージェントが使う）が飛ばさない版と同じ結果になるか、エージェントと同じ入力の渡し方
+（整数の並び・整数・被弾で止める）が関数で渡した場合と同じ結果になるかも確かめる。最後に速さも測る。
 
---make-reference: 正解のファイル（fastsim_reference.json）を作り直す（開発用）。
+--make-reference: 正解のファイル（fastsim_reference.json）を作り直す（開発用。記録する値を変えたときなど）。
 --unicorn: tss_sim.py（unicorn）の結果とも比べる（unicorn が入っていれば）。
 """
 import argparse
@@ -24,22 +26,35 @@ sys.path.insert(0, HERE)
 
 INPUTS = ((0,), (8,), (4 | 16,), (1 | 16,), (2,), (5,), (10 | 16,), (16, 0, 8, 8, 16, 4))
 FRAMES = 24
+STOP_FRAMES = 120   # 被弾で止める確かめは長めに先読みする（24 フレームでは被弾しない）
+REF_VERSION = 2
+PARTS = ("objects", "path", "boxes", "ram", "regs")   # 結果の部分（この順にハッシュ値を求めて比べる）
 
 
-def digest(sim, out) -> str:
+def _h(b: bytes) -> str:
+    return hashlib.sha256(b).hexdigest()[:32]
+
+
+def digest(sim, out) -> dict:
+    """結果の部分ごとのハッシュ値 {部分: ハッシュ値}"""
     r = sim.core.get_regs() if hasattr(sim, "core") else None
     if r is None:                       # unicorn
         from tss_perfect import regs_of
         r = regs_of(sim.u)
     r = list(r)
     r[16] &= ~2                         # V フラグは unicorn と違うことがある（tss_fastsim.py の説明）
-    h = hashlib.sha256()
-    h.update(repr(out).encode())
-    h.update(repr(sim.last_player_path).encode())
-    h.update(repr(sim.last_boxes).encode())
-    h.update(bytes(sim.u.mem_read(0x100000, 0x10000)))
-    h.update(repr(r).encode())
-    return h.hexdigest()
+    return {"objects": _h(repr(out).encode()),
+            "path": _h(repr(sim.last_player_path).encode()),
+            "boxes": _h(repr(sim.last_boxes).encode()),
+            "ram": _h(bytes(sim.u.mem_read(0x100000, 0x10000))),
+            "regs": _h(repr(r).encode())}
+
+
+def box_keys(sim) -> list:
+    keys = set()
+    for d in sim.last_boxes:
+        keys.update(k for k in d if isinstance(k, str))
+    return sorted(keys)
 
 
 def need_files():
@@ -60,15 +75,33 @@ def cases():
             yield f"{os.path.basename(path)}#{k}", rec, [pat[i % len(pat)] for i in range(FRAMES)]
 
 
-def run_all(sim, raw=False):
-    """各場合の結果のハッシュ値。raw: ハッシュ値ではなく (物体の一覧, 自機の位置, 箱) をそのまま返す"""
+def run_all(sim, raw=False, fast_inputs=False):
+    """各場合の結果の部分ごとのハッシュ値。raw: ハッシュ値ではなく (物体の一覧, 自機の位置, 箱) をそのまま返す。
+    fast_inputs: エージェントと同じく、入力を整数の並び（2P）と整数（1P）で渡す"""
     sim.record_boxes = True
     res = {}
     for name, rec, inp in cases():
-        out = sim.predict_run(rec.ram, rec.regs, FRAMES, p2_input=lambda t, inp=inp: inp[t - 1],
-                              p1_input=lambda t: 0)
+        if fast_inputs:
+            out = sim.predict_run(rec.ram, rec.regs, FRAMES, p2_input=list(inp), p1_input=0)
+        else:
+            out = sim.predict_run(rec.ram, rec.regs, FRAMES, p2_input=lambda t, inp=inp: inp[t - 1],
+                                  p1_input=lambda t: 0)
         res[name] = (out, sim.last_player_path, sim.last_boxes) if raw else digest(sim, out)
     return res
+
+
+def compare(ref_cases: dict, got: dict):
+    """正解と比べる。(一致した数, 違った場合の名前の一覧, 部分ごとの違った数) を返す"""
+    bad, per_part = [], {p: 0 for p in PARTS}
+    for k, v in ref_cases.items():
+        g = got.get(k)
+        if g == v:
+            continue
+        bad.append(k)
+        for p in PARTS:
+            if g is None or not isinstance(v, dict) or g.get(p) != v.get(p):
+                per_part[p] += 1
+    return len(ref_cases) - len(bad), bad, per_part
 
 
 def main():
@@ -89,13 +122,15 @@ def main():
     print("module:", _tss_fastsim.__file__)
     print("python:", sys.version.split()[0], sys.platform)
     from tss_fastsim import FastSim
-    # 正解のファイルと比べるのは、表示の処理を飛ばさない版（RAM 全体も比べるため。表示の処理を飛ばすと、表示用の RAM は違う）
+    # 正解と比べるのは、表示の処理を飛ばさない版（RAM 全体も比べるため。表示の処理を飛ばすと、表示用の RAM は違う）
     sim = FastSim(a.rom, a.bios, skip_display=False)
     got = run_all(sim)
+    keys = box_keys(sim)
     ref_path = os.path.join(HERE, "fastsim_reference.json")
     if a.make_reference:
         with open(ref_path, "w") as f:
-            json.dump({"bios": bool(a.bios), "cases": got}, f, indent=0, sort_keys=True)
+            json.dump({"version": REF_VERSION, "bios": bool(a.bios), "box_keys": keys, "cases": got},
+                      f, indent=0, sort_keys=True)
         print("wrote", ref_path, len(got), "cases")
         return
     ok = True
@@ -103,24 +138,56 @@ def main():
         ref = json.load(open(ref_path))
         if ref.get("bios") != bool(a.bios):
             print("NOTE: the reference was made", "with" if ref.get("bios") else "without", "--bios")
-        bad = [k for k, v in ref["cases"].items() if got.get(k) != v]
-        print(f"reference: {len(ref['cases']) - len(bad)}/{len(ref['cases'])} match")
-        for k in bad[:10]:
-            print("  differs:", k)
+        if ref.get("version") != REF_VERSION:
+            print('NOTE: fastsim_reference.json is in the old format (one hash per case); rebuild it with --make-reference')
+        n_ok, bad, per_part = compare(ref["cases"], got)
+        print(f"reference: {n_ok}/{len(ref['cases'])} match")
+        if bad:
+            print("  differing parts:", ", ".join(f"{p} {n}" for p, n in per_part.items() if n))
+            for k in bad[:10]:
+                print("  differs:", k)
+            # 記録する値（箱などの記録の項目）が正解を作ったときと違う
+            if ref.get("box_keys") is not None and ref["box_keys"] != keys:
+                print("  NOTE: the recorded items changed (reference: " + ", ".join(ref["box_keys"]) +
+                      " / now: " + ", ".join(keys) + "); if this is intended, rebuild with --make-reference")
         ok = not bad
     else:
         print("no fastsim_reference.json; skipped the reference check")
     if a.unicorn:
         from tss_sim import GameSim
         u = run_all(GameSim(a.rom, a.bios))
-        bad = [k for k in got if got[k] != u[k]]
-        print(f"unicorn: {len(got) - len(bad)}/{len(got)} match")
+        n_ok, bad, per_part = compare(u, got)
+        print(f"unicorn: {n_ok}/{len(got)} match")
+        if bad:
+            print("  differing parts:", ", ".join(f"{p} {n}" for p, n in per_part.items() if n))
         ok = ok and not bad
     # 表示の処理を飛ばす版（エージェントが使う）: 先読みの結果（物体・自機の位置・箱）が飛ばさない版と同じか
     fast = FastSim(a.rom, a.bios, skip_display=True)
     r0, r1 = run_all(sim, raw=True), run_all(fast, raw=True)
     bad = [k for k in r0 if r0[k] != r1[k]]
     print(f"skip display: {len(r0) - len(bad)}/{len(r0)} same results")
+    ok = ok and not bad
+    # エージェントと同じ入力の渡し方（整数の並び・整数）: 関数で渡した場合と同じ結果か
+    r2 = run_all(fast, raw=True, fast_inputs=True)
+    bad = [k for k in r1 if r1[k] != r2[k]]
+    print(f"fast inputs: {len(r1) - len(bad)}/{len(r1)} same results")
+    ok = ok and not bad
+    # 被弾で止める（stop_on_hit）: 止めない場合の、体力が減ったフレームまでと同じか
+    bad, stopped = [], 0
+    fast.record_boxes = True
+    for name, rec, inp in cases():
+        pat = INPUTS[int(name.rsplit("#", 1)[1])]
+        seq = [pat[i % len(pat)] for i in range(STOP_FRAMES)]
+        full = fast.predict_run(rec.ram, rec.regs, STOP_FRAMES, p2_input=seq, p1_input=0)
+        path, boxes = fast.last_player_path, fast.last_boxes
+        out = fast.predict_run(rec.ram, rec.regs, STOP_FRAMES, p2_input=seq, p1_input=0, stop_on_hit=True)
+        n = len(out)
+        hit = [t for t in range(len(boxes)) if boxes[t]["life"] < rec.ram[0xD014]]
+        want = hit[0] + 1 if hit else len(full)
+        stopped += n < len(full)
+        if n != want or out != full[:n] or fast.last_player_path != path[:n] or fast.last_boxes != boxes[:n]:
+            bad.append(name)
+    print(f"stop on hit: {len(r1) - len(bad)}/{len(r1)} same results ({stopped} stopped at a hit, {STOP_FRAMES} frames)")
     ok = ok and not bad
     # 速さ
     name, rec, inp = next(iter(cases()))

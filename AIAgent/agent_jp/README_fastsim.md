@@ -34,6 +34,10 @@ ROM は含まれていません。各自の `twinspri.zip`（と `neogeo.zip`）
    ```
 
    `reference: 96/96 match` と `OK` が出れば正しく動いています（Linux 版で求めた結果と同じ）。
+   ほかに、表示の処理を飛ばす版（`skip display`）、エージェントと同じ入力の渡し方（`fast inputs`）、被弾で止める先読み
+   （`stop on hit`）が、それぞれ同じ結果になるかも確かめます。正解と違ったときは、違った部分（`objects`（物体の一覧）・
+   `path`（自機の位置）・`boxes`（当たり判定の箱などの記録）・`ram`・`regs`）を示します。記録する値を変えたときは
+   `--make-reference` で正解のファイルを作り直してください（2026-12-08 に、記録に自機の状態 `pstate` を加えた後の内容で作り直しました）。
    unicorn も入っていれば、`--unicorn` を付けると unicorn 版とも比べます。
 
 3. エージェントを起動すると、自動で高速版を使います（起動時に `[agent] lookahead: tss_fastsim.FastSim` と出ます）。
