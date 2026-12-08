@@ -8,7 +8,8 @@ perfect/char_bases/*.tssrec の局面から、いくつかの入力で 24 フレ
 （fastsim_reference.json のハッシュ値）と比べる。結果は 5 つの部分（物体の一覧・自機の位置・当たり判定の箱などの記録・
 先読み後の RAM・レジスタ）ごとに比べ、違ったときはどの部分が違うかを示す。
 また、表示の処理を飛ばす版（エージェントが使う）が飛ばさない版と同じ結果になるか、エージェントと同じ入力の渡し方
-（整数の並び・整数・被弾で止める）が関数で渡した場合と同じ結果になるかも確かめる。最後に速さも測る。
+（整数の並び・整数・被弾で止める）が関数で渡した場合と同じ結果になるか、候補をまとめて C で評価した結果（score_plans）が
+tss_p2_agent.score_candidate と同じになるかも確かめる。最後に速さも測る。
 
 --make-reference: 正解のファイル（fastsim_reference.json）を作り直す（開発用。記録する値を変えたときなど）。
 --unicorn: tss_sim.py（unicorn）の結果とも比べる（unicorn が入っていれば）。
@@ -104,6 +105,38 @@ def compare(ref_cases: dict, got: dict):
     return len(ref_cases) - len(bad), bad, per_part
 
 
+def check_score(sim) -> bool:
+    """score_plans vs tss_p2_agent.score_candidate"""
+    try:
+        import tss_p2_agent as A
+    except Exception as e:              # tss_p2_agent.py is not next to this file
+        print(f"score: skipped ({e})")
+        return True
+    if not getattr(sim, "FAST_SCORE", False):
+        print("score: skipped (this tss_fastsim has no score_plans)")
+        return True
+    Ag = A.Agent
+    bad = total = 0
+    sim.record_boxes = True
+    for name, rec, inp in cases():
+        k = 6
+        plans = [list(inp)] + [[inp[0]] * k + [x | (inp[t] & 16) for t, x in zip(range(k, FRAMES), [b] * FRAMES)]
+                               for b in (0, 1, 2, 4, 8)]
+        st_hit = A.HIT_STATES_REAL and rec.ram[0x5940] not in A.HIT_STATES
+        params = (Ag.MARGIN, Ag.SAFE_GAP, tuple(Ag.ME_BOX), tuple(Ag.OBJ_BOX), tuple(A.HIT_STATES), st_hit,
+                  (A.FIELD_X[0], A.FIELD_X[1], A.FIELD_Y[0], A.FIELD_Y[1]), 24 * A.DOT)
+        A.STOP_ON_HIT = True
+        ref = [tuple(A.score_candidate(sim, rec.ram, rec.regs, p, A.DODGE_KINDS, Ag.MARGIN, Ag.SAFE_GAP, Ag.ME_BOX,
+                                       Ag.OBJ_BOX)) for p in plans]
+        for share in (0, k):
+            got = sim.score_plans(rec.ram, rec.regs, FRAMES, A.DODGE_KINDS, plans, rec.ram[0xFD96], True, params, share=share)
+            total += 1
+            if [tuple(g) for g in got] != ref:
+                bad += 1
+    print(f"score: {total - bad}/{total} same results")
+    return not bad
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--rom", required=True)
@@ -189,6 +222,9 @@ def main():
             bad.append(name)
     print(f"stop on hit: {len(r1) - len(bad)}/{len(r1)} same results ({stopped} stopped at a hit, {STOP_FRAMES} frames)")
     ok = ok and not bad
+    # 候補をまとめて C の中で評価する（score_plans。エージェントが使う）: tss_p2_agent.score_candidate と同じ結果か。
+    # 途中で向きを変える候補（最初の 6 フレームが同じ）で、始まりを 1 回だけ進める方式（share）も確かめる
+    ok = ok and check_score(fast)
     # 速さ
     name, rec, inp = next(iter(cases()))
     for label, s_ in (("", fast), (" (without skipping the display)", sim)):

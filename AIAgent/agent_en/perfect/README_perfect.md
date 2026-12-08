@@ -1900,3 +1900,47 @@ and frame. For F5123, a shot at frame 214-217 makes it perfect in the character 
 every character but 5 in the all-character check (nothing was found for F15560). With this and the character 3 plans, 29/1@18 is filled
 for all characters, and no orb formation case is left without a plan (1286 plans for 1046 cases). MAME (2P is character 3): 29/1@18
 HOSHI 1 with the added shot was 3/3 perfect.
+
+
+## Evaluating candidates in C, with a time limit (2026-12-08)
+
+Near the reaper, one decision took 30-40 ms on average (one frame is about 16.7 ms), so inputs arrived late.
+
+1. **Evaluate candidates inside C** (`tss_fastsim.FastSim.score_plans`, `Core.score` in `_tss_fastsim.c`; `--no-c-score` for the
+   old way). The same calculation as `score_candidate` (first hit frame, minimum gap, bomb coin, frame where life really drops,
+   room to the edges) is done inside C on each lookahead frame, without turning the record into Python values. Candidates are
+   passed together in one call.
+2. **Look ahead a shared start only once** (`share`). For moves changing direction midway (`EMERGENCY_FIRST` x 8), candidates with
+   the same first `EMERGENCY_SWITCH` (6) frames are grouped, that part is run once, and each continues from that state (RAM, CPU and
+   the evaluation so far).
+3. **Time limit** (`EVAL_BUDGET_MS`, `--eval-budget`; default 10 ms, 0 = no limit). After the limit, the remaining candidates are not
+   evaluated. The order is: the move being continued, the move toward the center, etc. -> the current direction -> the preferred
+   direction -> other directions, and moves changing direction midway are examined only while time remains (only the evaluation
+   order changes; the comparison is the same). At the end, `budget cuts` (times some candidates were not evaluated) and
+   `emergency skips` (times moves changing direction midway were not examined) are shown.
+
+1 and 2 do not change the results (12,300 matches with `score_candidate`: 67 states x 41 candidates x stopping at a hit or not;
+without a limit, the closed loops with Python and C evaluation gave the same inputs for 12 states x 60 frames). The `score` line of
+`check_fastsim.py` checks this too. With the learned value (`--value`), `--workers` or unicorn, evaluation is done in Python as before
+(and the time limit is not used).
+
+Speed (per state in this environment, stopping at a hit):
+
+| | Python (before) | C evaluation | C evaluation + shared start |
+|---|---|---|---|
+| 9 directions | 19.0 ms | 15.6 ms | - |
+| 32 moves changing direction | 58.7 ms | 58.5 ms | 44.0 ms |
+
+Time per decision (40 frames from a state near the reaper): before, 33-38 ms on average -> C evaluation (no limit) 20-22 ms ->
+8 ms with the 10 ms limit (max 14 ms).
+
+Hits in a closed loop where inputs are delayed by the thinking time (states arriving while thinking get the previous input
+without thinking; 67 states x 400 frames):
+
+| | Python (before) | C evaluation (no limit) | C evaluation + 10 ms limit |
+|---|---|---|---|
+| delayed by the thinking time | 9 (6 states) | 7 (5 states) | 5 (5 states) |
+| delayed by twice the thinking time | 18 (15 states) | 18 (14 states) | 11 (8 states) |
+
+In a closed loop with a fixed 3-frame delay (regardless of thinking time), the 10 ms limit went from 13 to 17 hits (the benefit
+of shorter delays does not show, and only the cost of unevaluated candidates does). Not yet checked in MAME.

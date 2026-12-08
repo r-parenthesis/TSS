@@ -649,6 +649,16 @@ VALUE_NET = None         # 学習済みの局面の評価（tss_learn.ValueNet�
 # 先読み（tss_fastsim）で画面の表示の処理を飛ばす（--no-skip-display で止める）
 SKIP_DISPLAY = True
 
+# 候補の評価を C の中で行う（tss_fastsim の score_plans。--no-c-score で止める。2026-12-08）。
+# score_candidate と同じ結果で、記録を Python の値にしないぶん速い。途中で向きを変える動きは、同じ始まりを 1 回だけ進める。
+# 学習済みの評価（--value）・別のプロセスでの評価（--workers）・unicorn のときは、今までどおり score_candidate を使う
+C_SCORE = True
+# 1 回の判断で候補の評価に使う時間の上限（ミリ秒。--eval-budget。0 で上限なし。2026-12-08）。
+# 上限を過ぎたら残りの候補は評価しない（評価する順: 続けている動き・中心へ向かう動きなど → 今の方向 → 行きたい方向 → ほか）。
+# 途中で向きを変える動き（EMERGENCY）も、時間が残っているときだけ調べる。1 フレームは約 16.7 ミリ秒で、返事が遅れると
+# 入力が遅れて届く（2026-12-08 の計測: 死神の近くで 1 回の判断が平均 30〜40 ミリ秒かかっていた）
+EVAL_BUDGET_MS = 10.0
+
 
 def new_game_sim(rom, bios, kind: str = "auto"):
     """先読みのシミュレーターを作る。
@@ -1457,6 +1467,8 @@ class Agent:
         self.hist = []
         self.seen_attacks = set()
         self.emergencies = 0      # 途中で向きを変える動きまで調べた回数
+        self.budget_cuts = 0      # 時間の上限（EVAL_BUDGET_MS）で評価しなかった候補があった回数
+        self.budget_skips = 0     # 時間の上限で、途中で向きを変える動きを調べなかった回数
         self.death_center_n = 0   # DEATH_CENTER: frames the center move was chosen
         self.death_center_on = False
         self.center_lock = None     # CENTER_HOLD: (x, y, until frame)
@@ -1518,8 +1530,27 @@ class Agent:
     def evaluate_sim(self, s: State, plan):
         return score_candidate(GAME_SIM, *self._cand_args(s, plan))
 
-    def evaluate_plans(self, s: State, plans, fire=True):
-        """plans の各候補（方向、またはフレームごとの方向の並び）を評価する。score_candidate と同じ形の結果の並び"""
+    def _c_score_ok(self, s: State) -> bool:
+        return (C_SCORE and EVAL_POOL is None and VALUE_NET is None and s.regs is not None and s.ram is not None
+                and getattr(GAME_SIM, "FAST_SCORE", False))
+
+    def evaluate_plans(self, s: State, plans, fire=True, share=0, deadline=None):
+        """plans の各候補（方向、またはフレームごとの方向の並び）を評価する。score_candidate と同じ形の結果の並び。
+        share: 最初の share フレームが同じ候補は、そこまでを 1 回だけ先読みする（C の評価のとき。結果は同じ）。
+        deadline: time.perf_counter() の値。これを過ぎたら残りの候補は評価せず、結果は None（C の評価のとき。
+        最初の候補は必ず評価する）"""
+        if self._c_score_ok(s):
+            fire = fire and self.fire_ok(s)
+            inputs = []
+            for plan in plans:
+                seq = plan if isinstance(plan, (list, tuple)) else [plan] * self.H
+                inputs.append([seq[t - 1] | (self.fire_at(t) if fire else 0) for t in range(1, self.H + 1)])
+            st_hit = HIT_STATES_REAL and s.ram[0x5940] not in HIT_STATES
+            params = (self.MARGIN, self.SAFE_GAP, tuple(self.ME_BOX), tuple(self.OBJ_BOX), tuple(HIT_STATES), st_hit,
+                      (FIELD_X[0], FIELD_X[1], FIELD_Y[0], FIELD_Y[1]), 24 * DOT)
+            budget = 0.0 if deadline is None else max(1e-6, deadline - time.perf_counter())
+            return GAME_SIM.score_plans(s.ram, s.regs, self.H, DODGE_KINDS, inputs, s.ram[0xFD96], STOP_ON_HIT, params,
+                                        share=share, budget=budget)
         if EVAL_POOL is not None:
             args = [self._cand_args(s, p, fire) for p in plans]
             if EVAL_SHM is not None and s.ram is not None and len(s.ram) == RAM_SIZE:
@@ -1577,6 +1608,8 @@ class Agent:
         return first_hit, min_gap, False, False, coin_dist, 0.0, first_hit, edge_room(*me(self.H))
 
     def decide(self, s: State) -> int:
+        t_dec = time.perf_counter()
+        deadline = t_dec + EVAL_BUDGET_MS / 1000.0 if EVAL_BUDGET_MS > 0 else None
         # 自機の速さ・ショットの速さ: キャラクター（$10D007）と編隊接触後か（$105978）で、P ROM の表から決める
         if s.ram is not None:
             self.speed, self.shot_vy = SPD.p2_speeds(s.ram)
@@ -1791,13 +1824,31 @@ class Agent:
                 gseq = self._seq_to(s, self.goal[0], self.goal[1])
                 if gseq != [gseq[0]] * self.H and gseq not in plans:
                     plans.append(gseq)
-            evs = self.evaluate_all(s) if len(plans) == len(MOVES) else (
-                self.evaluate_plans(s, plans) if use_sim else self.evaluate_all(s))
-            scored = [(key(m, ev), m, ev) for m, ev in zip(plans, evs)]
+            if use_sim and self._c_score_ok(s):
+                # 時間の上限があるときに備えて、大事な候補から評価する: 続けている動き・中心へ向かう動きなど（並び）→
+                # 今の方向 → 行きたい方向 → ほかの方向（MOVES の順）。並べ替えは評価の順だけで、比べ方は変わらない
+                def prio(i):
+                    m = plans[i]
+                    if isinstance(m, (list, tuple)):
+                        return (0, i)
+                    return (1, 0) if m == self.plan else ((2, 0) if m == want else (3, i))
+                order = sorted(range(len(plans)), key=prio)
+                evs = [None] * len(plans)
+                for i, ev in zip(order, self.evaluate_plans(s, [plans[i] for i in order], deadline=deadline)):
+                    evs[i] = ev
+                if any(ev is None for ev in evs):
+                    self.budget_cuts += 1
+            else:
+                evs = self.evaluate_all(s) if len(plans) == len(MOVES) else (
+                    self.evaluate_plans(s, plans) if use_sim else self.evaluate_all(s))
+            scored = [(key(m, ev), m, ev) for m, ev in zip(plans, evs) if ev is not None]
             scored.sort(key=lambda x: x[0], reverse=True)
             # どの方向を押し続けても H フレーム以内に体力が減るなら、途中で向きを変える動きも調べる:
             # よい方から EMERGENCY_FIRST 個の方向を EMERGENCY_SWITCH フレーム押し、そのあと別の方向を押し続ける
-            if use_sim and self.EMERGENCY_FIRST > 0 and scored[0][2][6] <= self.H:
+            if (use_sim and self.EMERGENCY_FIRST > 0 and scored[0][2][6] <= self.H
+                    and deadline is not None and time.perf_counter() >= deadline):
+                self.budget_skips += 1             # 時間の上限を過ぎた: 途中で向きを変える動きは調べない
+            elif use_sim and self.EMERGENCY_FIRST > 0 and scored[0][2][6] <= self.H:
                 firsts = []
                 for _, m, _ in scored:            # 途中で向きを変える動きの続きなら、その最初の方向を使う
                     m0 = m[0] if isinstance(m, (list, tuple)) else m
@@ -1807,7 +1858,10 @@ class Agent:
                         break
                 k = self.EMERGENCY_SWITCH
                 plans = [[a] * k + [b] * (self.H - k) for a in firsts for b in MOVES if b != a]
-                scored += [(key(p, ev), p, ev) for p, ev in zip(plans, self.evaluate_plans(s, plans))]
+                evs2 = self.evaluate_plans(s, plans, share=k, deadline=deadline)
+                if any(ev is None for ev in evs2):
+                    self.budget_cuts += 1
+                scored += [(key(p, ev), p, ev) for p, ev in zip(plans, evs2) if ev is not None]
                 scored.sort(key=lambda x: x[0], reverse=True)
                 self.emergencies += 1
             is_center = (lambda m: center is not None and ((isinstance(m, list) and m == cseq) or
@@ -2249,7 +2303,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                   f"did not start {getattr(perfect, 'boss_skips', 0)}", file=sys.stderr)
             print(f"[agent] reaper check before plans: checked {perfect.death_checks}, did not start {perfect.death_skips}; "
                   f"gave up during plans {getattr(perfect, 'death_aborts', 0)}", file=sys.stderr)
-        print(f"[agent] MAME disconnected (decided {decided}, skipped {skipped}, mid-logic {mid_skips}, errors {errors}, broken {bad}, boss-rush frames {agent.boss_frames}, bosses destroyed {agent.boss_kills} / left {agent.boss_escapes}, reaper-center moves {agent.death_center_n}, center holds {agent.center_holds})", file=sys.stderr)
+        print(f"[agent] MAME disconnected (decided {decided}, skipped {skipped}, mid-logic {mid_skips}, errors {errors}, broken {bad}, boss-rush frames {agent.boss_frames}, bosses destroyed {agent.boss_kills} / left {agent.boss_escapes}, reaper-center moves {agent.death_center_n}, center holds {agent.center_holds}, emergencies {agent.emergencies}, budget cuts {agent.budget_cuts} / emergency skips {agent.budget_skips})", file=sys.stderr)
         conn.close()
 
 
@@ -2365,6 +2419,10 @@ def main():
                     help="どの方向へ動いても N フレーム以内に被弾すると予測したらボムを使う（既定 10。以前は 5、その前は 3）")
     ap.add_argument("--no-skip-display", action="store_true",
                     help="先読み（tss_fastsim）で、画面の表示だけのための処理を飛ばすのをやめる（飛ばすと約 2 倍速い）")
+    ap.add_argument("--no-c-score", action="store_true",
+                    help="候補の評価を C の中で行うのをやめ、Python（score_candidate）で行う（結果は同じで、C の方が速い）")
+    ap.add_argument("--eval-budget", type=float, default=None, metavar="MS",
+                    help="1 回の判断で候補の評価に使う時間の上限（ミリ秒。既定 10。0 で上限なし。C の評価のときだけ）")
     ap.add_argument("--no-stop-on-hit", action="store_true",
                     help="候補の先読みを、2P の体力が減ったフレームで打ち切るのをやめる（打ち切ると速い。tss_fastsim のときだけ）")
     ap.add_argument("--no-boss-check", action="store_true",
@@ -2406,8 +2464,11 @@ def main():
     import os
     script_dir = os.path.dirname(os.path.abspath(__file__))
     sys.path.insert(0, script_dir)          # tss_sim.py / tss_record.py は同じフォルダに置く
-    global STOP_ON_HIT, SKIP_DISPLAY
+    global STOP_ON_HIT, SKIP_DISPLAY, C_SCORE, EVAL_BUDGET_MS
     STOP_ON_HIT = not a.no_stop_on_hit
+    C_SCORE = not a.no_c_score
+    if a.eval_budget is not None:
+        EVAL_BUDGET_MS = a.eval_budget
     SKIP_DISPLAY = not a.no_skip_display
     if a.rom:
         global GAME_SIM, EVAL_POOL, VALUE_NET, EVAL_SHM

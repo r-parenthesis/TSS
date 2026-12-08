@@ -10,7 +10,8 @@ player positions, the record of hitboxes etc., RAM after the lookahead, register
 parts are shown.
 It also checks that the version that skips the display routines (used by the agent) gives the same results as the version
 that does not, and that the way the agent passes inputs (integer sequences, integers, stopping at a hit) gives the same
-results as passing functions. Finally, it measures the speed.
+results as passing functions, and that evaluating candidates together in C (score_plans) gives the same results as
+tss_p2_agent.score_candidate. Finally, it measures the speed.
 
 --make-reference: rebuild the reference file (fastsim_reference.json) (for development, e.g. after changing the recorded values).
 --unicorn: also compare with the results of tss_sim.py (unicorn), if unicorn is installed.
@@ -106,6 +107,38 @@ def compare(ref_cases: dict, got: dict):
     return len(ref_cases) - len(bad), bad, per_part
 
 
+def check_score(sim) -> bool:
+    """score_plans vs tss_p2_agent.score_candidate"""
+    try:
+        import tss_p2_agent as A
+    except Exception as e:              # tss_p2_agent.py is not next to this file
+        print(f"score: skipped ({e})")
+        return True
+    if not getattr(sim, "FAST_SCORE", False):
+        print("score: skipped (this tss_fastsim has no score_plans)")
+        return True
+    Ag = A.Agent
+    bad = total = 0
+    sim.record_boxes = True
+    for name, rec, inp in cases():
+        k = 6
+        plans = [list(inp)] + [[inp[0]] * k + [x | (inp[t] & 16) for t, x in zip(range(k, FRAMES), [b] * FRAMES)]
+                               for b in (0, 1, 2, 4, 8)]
+        st_hit = A.HIT_STATES_REAL and rec.ram[0x5940] not in A.HIT_STATES
+        params = (Ag.MARGIN, Ag.SAFE_GAP, tuple(Ag.ME_BOX), tuple(Ag.OBJ_BOX), tuple(A.HIT_STATES), st_hit,
+                  (A.FIELD_X[0], A.FIELD_X[1], A.FIELD_Y[0], A.FIELD_Y[1]), 24 * A.DOT)
+        A.STOP_ON_HIT = True
+        ref = [tuple(A.score_candidate(sim, rec.ram, rec.regs, p, A.DODGE_KINDS, Ag.MARGIN, Ag.SAFE_GAP, Ag.ME_BOX,
+                                       Ag.OBJ_BOX)) for p in plans]
+        for share in (0, k):
+            got = sim.score_plans(rec.ram, rec.regs, FRAMES, A.DODGE_KINDS, plans, rec.ram[0xFD96], True, params, share=share)
+            total += 1
+            if [tuple(g) for g in got] != ref:
+                bad += 1
+    print(f"score: {total - bad}/{total} same results")
+    return not bad
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--rom", required=True)
@@ -191,6 +224,9 @@ def main():
             bad.append(name)
     print(f"stop on hit: {len(r1) - len(bad)}/{len(r1)} same results ({stopped} stopped at a hit, {STOP_FRAMES} frames)")
     ok = ok and not bad
+    # Evaluating candidates together inside C (score_plans; used by the agent): same results as tss_p2_agent.score_candidate?
+    # Also checks running a shared start only once (share) with candidates that change direction (same first 6 frames)
+    ok = ok and check_score(fast)
     # Speed
     name, rec, inp = next(iter(cases()))
     for label, s_ in (("", fast), (" (without skipping the display)", sim)):

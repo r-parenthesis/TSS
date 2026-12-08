@@ -102,6 +102,11 @@ does not give a working agent (`tss_speeds.py` and others are missing).
     In the ROM, `$108290`-`$10829D` is read only by the display routines and debug display.
   - `check_fastsim.py` compares the version without skipping against the reference file (which includes the whole RAM), and checks that the skipping version
     gives the same lookahead results as the non-skipping one (`skip display: 96/96 same results`).
+- **Evaluating candidates together** (`score_plans`; 2026-12-08): the same calculation as the agent's candidate evaluation
+  (`tss_p2_agent.score_candidate`) is done inside C on each lookahead frame, and only the results are returned (the record is not
+  turned into Python values). Candidates with the same inputs for the first frames can run that part once and continue (`share`),
+  and a time limit (`budget`) can be given. The `score` line of `check_fastsim.py` checks that the results are the same
+  (perfect/README_perfect.md, "Evaluating candidates in C, with a time limit").
 - **Inlined memory access** (2026-12-08): memory reads and writes inside the CPU code use `fastsim_src/fs_mem.h`
   (the mapping table is a fixed array, 2 / 4 bytes are read and written at once, and the address mask is a constant).
   Host instructions dropped by about 11% and one lookahead got about 7% faster (Linux gcc; median of 30 alternating runs each,

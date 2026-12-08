@@ -650,6 +650,18 @@ VALUE_NET = None         # trained state evaluation (tss_learn.ValueNet). Loaded
 # skip display processing in the lookahead (tss_fastsim) (disable with --no-skip-display)
 SKIP_DISPLAY = True
 
+# Evaluate candidates inside C (score_plans of tss_fastsim; disable with --no-c-score; 2026-12-08).
+# Same results as score_candidate, and faster because the record is not turned into Python values. For moves that change
+# direction midway, the shared start is run only once.
+# With the learned value (--value), separate processes (--workers) or unicorn, score_candidate is used as before
+C_SCORE = True
+# Time limit for evaluating candidates in one decision (milliseconds; --eval-budget; 0 = no limit; 2026-12-08).
+# After the limit, the remaining candidates are not evaluated (order: the move being continued, the move toward the
+# center, etc. -> the current direction -> the preferred direction -> others).
+# Moves that change direction midway (EMERGENCY) are also examined only while time remains. One frame is about 16.7 ms,
+# and a late reply makes the input arrive late (2026-12-08 measurement: near the reaper, one decision took 30-40 ms on average)
+EVAL_BUDGET_MS = 10.0
+
 
 def new_game_sim(rom, bios, kind: str = "auto"):
     """Create the lookahead simulator.
@@ -1469,6 +1481,8 @@ class Agent:
         self.hist = []
         self.seen_attacks = set()
         self.emergencies = 0      # number of times moves changing direction midway were examined
+        self.budget_cuts = 0      # number of times some candidates were not evaluated because of the time limit (EVAL_BUDGET_MS)
+        self.budget_skips = 0     # number of times moves changing direction midway were not examined because of the time limit
         self.death_center_n = 0   # DEATH_CENTER: frames the center move was chosen
         self.death_center_on = False
         self.center_lock = None     # CENTER_HOLD: (x, y, until frame)
@@ -1530,8 +1544,27 @@ class Agent:
     def evaluate_sim(self, s: State, plan):
         return score_candidate(GAME_SIM, *self._cand_args(s, plan))
 
-    def evaluate_plans(self, s: State, plans, fire=True):
-        """Evaluate each candidate in plans (direction, or per-frame direction sequence). Sequence of results in the same form as score_candidate"""
+    def _c_score_ok(self, s: State) -> bool:
+        return (C_SCORE and EVAL_POOL is None and VALUE_NET is None and s.regs is not None and s.ram is not None
+                and getattr(GAME_SIM, "FAST_SCORE", False))
+
+    def evaluate_plans(self, s: State, plans, fire=True, share=0, deadline=None):
+        """Evaluate each candidate in plans (direction, or per-frame direction sequence). Sequence of results in the same form as score_candidate.
+        share: candidates whose first share frames are the same look ahead that part only once (with the C evaluation; same results).
+        deadline: a time.perf_counter() value. After it, the remaining candidates are not evaluated and their result is None
+        (with the C evaluation; the first candidate is always evaluated)"""
+        if self._c_score_ok(s):
+            fire = fire and self.fire_ok(s)
+            inputs = []
+            for plan in plans:
+                seq = plan if isinstance(plan, (list, tuple)) else [plan] * self.H
+                inputs.append([seq[t - 1] | (self.fire_at(t) if fire else 0) for t in range(1, self.H + 1)])
+            st_hit = HIT_STATES_REAL and s.ram[0x5940] not in HIT_STATES
+            params = (self.MARGIN, self.SAFE_GAP, tuple(self.ME_BOX), tuple(self.OBJ_BOX), tuple(HIT_STATES), st_hit,
+                      (FIELD_X[0], FIELD_X[1], FIELD_Y[0], FIELD_Y[1]), 24 * DOT)
+            budget = 0.0 if deadline is None else max(1e-6, deadline - time.perf_counter())
+            return GAME_SIM.score_plans(s.ram, s.regs, self.H, DODGE_KINDS, inputs, s.ram[0xFD96], STOP_ON_HIT, params,
+                                        share=share, budget=budget)
         if EVAL_POOL is not None:
             args = [self._cand_args(s, p, fire) for p in plans]
             if EVAL_SHM is not None and s.ram is not None and len(s.ram) == RAM_SIZE:
@@ -1589,6 +1622,8 @@ class Agent:
         return first_hit, min_gap, False, False, coin_dist, 0.0, first_hit, edge_room(*me(self.H))
 
     def decide(self, s: State) -> int:
+        t_dec = time.perf_counter()
+        deadline = t_dec + EVAL_BUDGET_MS / 1000.0 if EVAL_BUDGET_MS > 0 else None
         # player speed and shot speed: from the P ROM table by character ($10D007) and whether after touching a formation ($105978)
         if s.ram is not None:
             self.speed, self.shot_vy = SPD.p2_speeds(s.ram)
@@ -1801,13 +1836,32 @@ class Agent:
                 gseq = self._seq_to(s, self.goal[0], self.goal[1])
                 if gseq != [gseq[0]] * self.H and gseq not in plans:
                     plans.append(gseq)
-            evs = self.evaluate_all(s) if len(plans) == len(MOVES) else (
-                self.evaluate_plans(s, plans) if use_sim else self.evaluate_all(s))
-            scored = [(key(m, ev), m, ev) for m, ev in zip(plans, evs)]
+            if use_sim and self._c_score_ok(s):
+                # In case of a time limit, evaluate the important candidates first: the move being continued, the move toward
+                # the center, etc. (sequences) -> the current direction -> the preferred direction -> other directions (MOVES order).
+                # This only changes the evaluation order; the comparison is unchanged
+                def prio(i):
+                    m = plans[i]
+                    if isinstance(m, (list, tuple)):
+                        return (0, i)
+                    return (1, 0) if m == self.plan else ((2, 0) if m == want else (3, i))
+                order = sorted(range(len(plans)), key=prio)
+                evs = [None] * len(plans)
+                for i, ev in zip(order, self.evaluate_plans(s, [plans[i] for i in order], deadline=deadline)):
+                    evs[i] = ev
+                if any(ev is None for ev in evs):
+                    self.budget_cuts += 1
+            else:
+                evs = self.evaluate_all(s) if len(plans) == len(MOVES) else (
+                    self.evaluate_plans(s, plans) if use_sim else self.evaluate_all(s))
+            scored = [(key(m, ev), m, ev) for m, ev in zip(plans, evs) if ev is not None]
             scored.sort(key=lambda x: x[0], reverse=True)
             # if holding any direction makes life drop within H frames, also examine moves that change direction midway:
             # press each of the EMERGENCY_FIRST best directions for EMERGENCY_SWITCH frames, then hold another direction
-            if use_sim and self.EMERGENCY_FIRST > 0 and scored[0][2][6] <= self.H:
+            if (use_sim and self.EMERGENCY_FIRST > 0 and scored[0][2][6] <= self.H
+                    and deadline is not None and time.perf_counter() >= deadline):
+                self.budget_skips += 1             # past the time limit: do not examine moves changing direction midway
+            elif use_sim and self.EMERGENCY_FIRST > 0 and scored[0][2][6] <= self.H:
                 firsts = []
                 for _, m, _ in scored:            # if continuing a move that changes direction midway, use its first direction
                     m0 = m[0] if isinstance(m, (list, tuple)) else m
@@ -1817,7 +1871,10 @@ class Agent:
                         break
                 k = self.EMERGENCY_SWITCH
                 plans = [[a] * k + [b] * (self.H - k) for a in firsts for b in MOVES if b != a]
-                scored += [(key(p, ev), p, ev) for p, ev in zip(plans, self.evaluate_plans(s, plans))]
+                evs2 = self.evaluate_plans(s, plans, share=k, deadline=deadline)
+                if any(ev is None for ev in evs2):
+                    self.budget_cuts += 1
+                scored += [(key(p, ev), p, ev) for p, ev in zip(plans, evs2) if ev is not None]
                 scored.sort(key=lambda x: x[0], reverse=True)
                 self.emergencies += 1
             is_center = (lambda m: center is not None and ((isinstance(m, list) and m == cseq) or
@@ -2259,7 +2316,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                   f"did not start {getattr(perfect, 'boss_skips', 0)}", file=sys.stderr)
             print(f"[agent] reaper check before plans: checked {perfect.death_checks}, did not start {perfect.death_skips}; "
                   f"gave up during plans {getattr(perfect, 'death_aborts', 0)}", file=sys.stderr)
-        print(f"[agent] MAME disconnected (decided {decided}, skipped {skipped}, mid-logic {mid_skips}, errors {errors}, broken {bad}, boss-rush frames {agent.boss_frames}, bosses destroyed {agent.boss_kills} / left {agent.boss_escapes}, reaper-center moves {agent.death_center_n}, center holds {agent.center_holds})", file=sys.stderr)
+        print(f"[agent] MAME disconnected (decided {decided}, skipped {skipped}, mid-logic {mid_skips}, errors {errors}, broken {bad}, boss-rush frames {agent.boss_frames}, bosses destroyed {agent.boss_kills} / left {agent.boss_escapes}, reaper-center moves {agent.death_center_n}, center holds {agent.center_holds}, emergencies {agent.emergencies}, budget cuts {agent.budget_cuts} / emergency skips {agent.budget_skips})", file=sys.stderr)
         conn.close()
 
 
@@ -2376,6 +2433,10 @@ def main():
                     help="use a bomb if every direction is predicted to get hit within N frames (default 10; previously 5, before that 3)")
     ap.add_argument("--no-skip-display", action="store_true",
                     help="in the lookahead (tss_fastsim), do not skip processing that is only for the screen display (skipping is about 2x faster)")
+    ap.add_argument("--no-c-score", action="store_true",
+                    help="evaluate candidates in Python (score_candidate) instead of inside C (same results; C is faster)")
+    ap.add_argument("--eval-budget", type=float, default=None, metavar="MS",
+                    help="time limit for evaluating candidates in one decision (milliseconds; default 10; 0 = no limit; C evaluation only)")
     ap.add_argument("--no-stop-on-hit", action="store_true",
                     help="do not cut off candidate lookahead at the frame 2P's life drops (cutting off is faster; tss_fastsim only)")
     ap.add_argument("--no-boss-check", action="store_true",
@@ -2418,8 +2479,11 @@ def main():
     import os
     script_dir = os.path.dirname(os.path.abspath(__file__))
     sys.path.insert(0, script_dir)          # tss_sim.py / tss_record.py go in the same folder
-    global STOP_ON_HIT, SKIP_DISPLAY
+    global STOP_ON_HIT, SKIP_DISPLAY, C_SCORE, EVAL_BUDGET_MS
     STOP_ON_HIT = not a.no_stop_on_hit
+    C_SCORE = not a.no_c_score
+    if a.eval_budget is not None:
+        EVAL_BUDGET_MS = a.eval_budget
     SKIP_DISPLAY = not a.no_skip_display
     if a.rom:
         global GAME_SIM, EVAL_POOL, VALUE_NET, EVAL_SHM

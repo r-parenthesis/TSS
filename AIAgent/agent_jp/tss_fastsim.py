@@ -184,6 +184,23 @@ class FastSim:
         self.last_boxes = boxes if boxes is not None else []
         return out
 
+    # 候補をまとめて C の中で評価できること（score_plans。tss_p2_agent.score_candidate と同じ結果）
+    FAST_SCORE = True
+
+    def score_plans(self, ram: bytes, regs, frames: int, kinds, plans, p1_input, stop_on_hit: bool, params,
+                    share: int = 0, budget: float = 0.0):
+        """候補の入力の並び plans（それぞれ t = 1.. の 2P の入力。長さ frames）を評価し、
+        tss_p2_agent.score_candidate と同じ形の結果の並び（plans と同じ順）を返す（2026-12-08）。
+        記録（物体の一覧・箱など）を Python の値として作らず、C の中でフレームごとに評価するので速い。
+        params: (margin, safe_gap, me_box, obj_box, hit_states, st_hit, (xlo, xhi, ylo, yhi), wasted_dist)
+        share: 最初の share フレームの入力が同じ候補は、そこまでを 1 回だけ進め、その状態から続ける（結果は同じ）。
+        budget: 0 より大きければ、この秒数を過ぎたら残りの候補を評価しない（その結果は None。最初の候補は必ず評価する）。
+        p1_input は整数か None。学習済みの評価（score_candidate の value）は 0.0。"""
+        c = self.core
+        c.mem_write(RAM_BASE, bytes(ram))
+        return c.score(tuple(regs), frames, kinds, plans, p1_input, ram[0xFD96], ram[0xFD9C],
+                       self.max_insn_per_frame, ram[0xD014] if stop_on_hit else -1, params, share, float(budget))
+
     # ---- 1 フレームごとに処理を呼ぶ方式（GameSim.predict_field / predict と同じ） ----
     _LONG_COUNTERS = (0x108204, 0x108208, 0x10820C, 0x108220, 0x108224)
     _BYTE_COUNTERS = (0x10B924, 0x10BB0B)

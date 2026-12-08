@@ -184,6 +184,25 @@ class FastSim:
         self.last_boxes = boxes if boxes is not None else []
         return out
 
+    # candidates can be evaluated together inside C (score_plans; same results as tss_p2_agent.score_candidate)
+    FAST_SCORE = True
+
+    def score_plans(self, ram: bytes, regs, frames: int, kinds, plans, p1_input, stop_on_hit: bool, params,
+                    share: int = 0, budget: float = 0.0):
+        """Evaluate the candidate input sequences plans (each the 2P inputs for t = 1..; length frames) and return a
+        sequence of results in the same form as tss_p2_agent.score_candidate (same order as plans) (2026-12-08).
+        It is fast because the record (object lists, boxes, etc.) is not built as Python values; C evaluates frame by frame.
+        params: (margin, safe_gap, me_box, obj_box, hit_states, st_hit, (xlo, xhi, ylo, yhi), wasted_dist)
+        share: candidates with the same inputs for the first share frames run that part only once and continue from that
+        state (same results).
+        budget: if more than 0, the remaining candidates are not evaluated after this many seconds (their result is None;
+        the first candidate is always evaluated).
+        p1_input is an integer or None. The learned value (value in score_candidate) is 0.0."""
+        c = self.core
+        c.mem_write(RAM_BASE, bytes(ram))
+        return c.score(tuple(regs), frames, kinds, plans, p1_input, ram[0xFD96], ram[0xFD9C],
+                       self.max_insn_per_frame, ram[0xD014] if stop_on_hit else -1, params, share, float(budget))
+
     # ---- calling the routines once per frame (same as GameSim.predict_field / predict) ----
     _LONG_COUNTERS = (0x108204, 0x108208, 0x10820C, 0x108220, 0x108224)
     _BYTE_COUNTERS = (0x10B924, 0x10BB0B)
