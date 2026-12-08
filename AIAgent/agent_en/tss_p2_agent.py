@@ -746,8 +746,13 @@ class Agent:
     MARGIN = 3 * DOT     # treat as "hit" if the box gap is this or less (margin for prediction error)
     SAFE_GAP = 12 * DOT  # if the gap is this or more, all directions are considered equally safe
                          # (zako are always nearby, so making this too large stops the player going under zako)
-    DANGER_BOMB = 5      # bomb if every direction hits within this many frames (2026-12-04: 3 -> 5. With replies 2-3 frames late,
+    DANGER_BOMB = 10     # bomb if every direction hits within this many frames (2026-12-04: 3 -> 5. With replies 2-3 frames late,
                          # a bomb decided 3 frames ahead was too late for the hit. Changeable with --bomb-frames)
+                         # 2026-12-08: 5 -> 10. With a reaper present, thinking took longer and the input came 3-4 frames late,
+                         # so the player was caught with 2 bombs left (versus-mode test, round 2: the bomb was pressed 5 frames
+                         # before the hit and reached the game 1 frame before it). Simulator test (67 scenes where a reaper caught
+                         # the player, input delayed 3 frames): caught in 10 with 5 and in 7 with 10, using about the same number
+                         # of bombs (without the delay, both are caught in 1)
     COIN_GAP = 6 * DOT   # if the gap to dangerous objects is this or more, prioritize getting the bomb coin
     VALUE_STEP = 0.02    # round the trained evaluation (win probability) to this step when comparing
     ROOM = 16 * DOT      # treat as equal if there is this much room to the field edge (avoid candidates closer to the edge)
@@ -914,9 +919,92 @@ class Agent:
 
     def death_escape(self, s: State, plan) -> int:
         """Frames until a reaper reaches the player if it stays after the candidate move (DEATH_ESC_LOOK + 1 if none does)"""
+        if self.DEATH_ESC_CONT:
+            return self.death_escape_cont(s, plan)
         L = self.DEATH_ESC_LOOK
         res = death_arrival(s, L, me_path=self._plan_path(s, plan), freeze=self.freeze_left)
         return min((r["hit_t"] for r in res if r["hit_t"] is not None), default=L + 1)
+
+    def death_escape_cont(self, s: State, plan) -> int:
+        """Frames until a reaper reaches the player when, after the candidate move (H frames), the player keeps moving in one of the 9 directions; the best of them (DEATH_ESC_CONT_LOOK + 1 if some direction stays clear that long)"""
+        # Look ahead through the candidate move (H frames) once and continue in the 9 directions from there; stop a direction
+        # once the reaper reaches the player (same result as calling death_arrival 9 times; that took 50-80 ms per decision
+        # and the input came 3-4 frames late, so it was made faster)
+        L = self.DEATH_ESC_CONT_LOOK
+        if not s.deaths:
+            return L + 1
+        seq = list(plan) if isinstance(plan, (list, tuple)) else [plan] * self.H
+        seq = seq[:min(self.H, L)]
+        sp = max(self.speed, DOT)
+        mbox = player_box(s) or DEATH_ME_BOX
+        freeze = L if (s.ram is not None and s.ram[0xBB40] == 3) else self.freeze_left
+        inv = 0
+        if INV_DEATH and s.ram is not None:
+            w = (s.ram[INV_ADDR] << 8) | s.ram[INV_ADDR + 1]
+            inv = 0 if w == 0xFFFF else w
+        boxes = [d.box or DEATH_BOX for d in s.deaths]
+
+        def step_me(x, y, b):
+            if b & RIGHT:
+                x = min(x + sp, FIELD_X[1])
+            elif b & LEFT:
+                x = max(x - sp, FIELD_X[0])
+            if b & UP:
+                y = min(y + sp, FIELD_Y[1])
+            elif b & DOWN:
+                y = max(y - sp, FIELD_Y[0])
+            return x, y
+
+        def run(t, me, ds, turn, speed, dirs):
+            """t フレーム目から dirs（フレームごとの入力。尽きたら最後のまま）で進め、届いたフレーム（届かなければ L + 1）と
+            最後の状態を返す"""
+            px, py = me
+            k = 0
+            while t <= L:
+                tx, ty = px, py                       # 死神は 1 フレーム前の自機を狙う
+                b = dirs[min(k, len(dirs) - 1)]
+                px, py = step_me(px, py, b)
+                k += 1
+                for d in ds:
+                    if not d[4]:
+                        continue
+                    if t > freeze:
+                        x, y, h, tm = d[0], d[1], d[2], d[3]
+                        h = death_turn_step(h, death_target_dir(x, y, tx, ty), turn)
+                        x, y = death_move_step(x, y, h, speed)
+                        if tm:
+                            tm -= 1
+                        else:
+                            tm = 0x77
+                            turn = min(turn + 6, 0x180)
+                            speed = min(speed + 4, 0x100)
+                        if not (0x3800 < y < 0xB800) or not (0x3800 < ((x - P2_XOFS) & 0xFFFF) < 0xA000):
+                            d[4] = False
+                            turn = min(turn + 12, 0x180)
+                            speed = min(speed + 8, 0x100)
+                            continue
+                        d[0], d[1], d[2], d[3] = x, y, h, tm
+                    if t > inv and _gap(px, py, mbox, d[0], d[1], boxes[d[5]]) <= 0:
+                        return t, None
+                t += 1
+                if k >= len(dirs) and dirs is seq:
+                    break
+            return L + 1, (t, (px, py), ds, turn, speed)
+
+        ds0 = [[d.x, d.y, d.heading, d.dtimer, True, i] for i, d in enumerate(s.deaths)]
+        hit, snap = run(1, (s.x, s.y), ds0, s.death_turn, s.death_speed, seq)
+        if snap is None:
+            return hit
+        t0, me0, ds_h, turn_h, speed_h = snap
+        if t0 > L:
+            return L + 1
+        best = 0
+        for d in MOVES:
+            hit, _ = run(t0, me0, [list(x) for x in ds_h], turn_h, speed_h, [d])
+            best = max(best, hit)
+            if best > L:
+                break
+        return best
 
     # Do not get pinned between rising zako and the top edge (RISE_TRAP; --no-rise-trap turns it off): zako of formations 4, 25 etc.
     # turn around low in the field and rise straight up. Right above them, the 24-frame lookahead keeps preferring to dodge upward,
@@ -1017,7 +1105,17 @@ class Agent:
     # reaper coming from the top right and was caught in the bottom-left corner; with a cap of 60 the moves toward the corner still
     # looked later to be reached than the others. In a simulator test starting from 32 scenes where a reaper caught the player in
     # earlier tests, a cap of 60 was caught in 1 and caps of 30 and 20 in none)
-    DEATH_ESC_CAP = 30
+    # (120 when DEATH_ESC_CONT (below) is used; main() decides. The class value is for DEATH_ESC_CONT = True)
+    DEATH_ESC_CAP = 120
+    # Compare by fleeing while moving on (DEATH_ESC_CONT; --no-death-esc-cont turns it off): assuming the player stays after the
+    # candidate move made moves toward corners and edges far from the reaper look best, and the player was driven into corners
+    # and caught (2026-12-08 versus-mode tests: every lost round was a reaper catching the player with no bombs, many of them in
+    # corners or at edges). Compare by the most frames until a reaper reaches the player when, after the candidate move, the
+    # player keeps moving in one of the 9 directions (moves that slip past the reaper's side look good).
+    # Simulator test (64 scenes where a reaper caught the player in earlier tests, running the game for 400 frames): comparing
+    # by staying, the player was caught in 7; comparing by moving on, in 1 (a scene no move escapes). The cap becomes 120
+    DEATH_ESC_CONT = True
+    DEATH_ESC_CONT_LOOK = 120   # how many frames ahead to check when the player keeps moving
     # Move toward the reaper's turning-circle center (DEATH_CENTER; --no-death-center turns it off): a reaper can only turn a limited
     # angle per frame, so it cannot get inside the circle of radius = speed / turn angle per frame (confirmed in the simulator on
     # 2026-12-07: a player standing at the center of the turning circle, or inside it, was not reached in 600 frames at the initial,
@@ -2275,7 +2373,7 @@ def main():
                          "for a reply and otherwise proceeds with the previous input. Rescue candidates not finished are continued on the next frame. "
                          "0 = no limit (for tests where the game waits for replies, with a large PY_TIMEOUT)")
     ap.add_argument("--bomb-frames", type=int, default=None, metavar="N",
-                    help="use a bomb if every direction is predicted to get hit within N frames (default 5; previously 3)")
+                    help="use a bomb if every direction is predicted to get hit within N frames (default 10; previously 5, before that 3)")
     ap.add_argument("--no-skip-display", action="store_true",
                     help="in the lookahead (tss_fastsim), do not skip processing that is only for the screen display (skipping is about 2x faster)")
     ap.add_argument("--no-stop-on-hit", action="store_true",
@@ -2287,8 +2385,10 @@ def main():
     ap.add_argument("--no-death-escape", action="store_true",
                     help="while a reaper is on the field, do not pick the direction to flee by the time until it reaches the player "
                          "after the move and the room to the edges (pick only by hits within 24 frames)")
-    ap.add_argument("--death-esc-cap", type=int, default=30,
-                    help="with a reaper present, treat every move as equal once the frames until it reaches the player are at least this (default 30)")
+    ap.add_argument("--no-death-esc-cont", action="store_true",
+                    help="compare the directions to flee from reapers by staying after the candidate move instead of moving on")
+    ap.add_argument("--death-esc-cap", type=int, default=None,
+                    help="with a reaper present, treat every move as equal once the frames until it reaches the player are at least this (default 120; 30 with --no-death-esc-cont)")
     ap.add_argument("--no-death-center", action="store_true",
                     help="do not add the move toward the reaper's turning-circle center to the candidates")
     ap.add_argument("--center-hold", type=int, default=40,
@@ -2425,7 +2525,8 @@ def main():
     Agent.BOSS_DIST = a.boss_dist * DOT
     Agent.SAFE_SPOT = a.safe_spot
     Agent.DEATH_ESCAPE = not a.no_death_escape
-    Agent.DEATH_ESC_CAP = a.death_esc_cap
+    Agent.DEATH_ESC_CONT = not a.no_death_esc_cont
+    Agent.DEATH_ESC_CAP = a.death_esc_cap if a.death_esc_cap is not None else (120 if Agent.DEATH_ESC_CONT else 30)
     Agent.DEATH_CENTER = not a.no_death_center
     Agent.CENTER_HOLD = a.center_hold
     if a.bomb_frames is not None:

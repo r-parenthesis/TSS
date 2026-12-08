@@ -745,8 +745,12 @@ class Agent:
     MARGIN = 3 * DOT     # 箱のすき間がこれ以下なら「当たる」とみなす（予測のずれの分の余裕）
     SAFE_GAP = 12 * DOT  # すき間がこれ以上あれば、どの方向でも同じくらい安全とみなす
                          # （ザコはいつも近くにいるので、大きくしすぎるとザコの下へ寄らなくなる）
-    DANGER_BOMB = 5      # どの方向でもこのフレーム数以内に当たるならボム（2026-12-04: 3 → 5。返事が 2〜3 フレーム遅れると、
+    DANGER_BOMB = 10     # どの方向でもこのフレーム数以内に当たるならボム（2026-12-04: 3 → 5。返事が 2〜3 フレーム遅れると、
                          # 3 フレーム前に決めたボムが被弾に間に合わなかった。--bomb-frames で変えられる）
+                         # 2026-12-08: 5 → 10。死神がいると考えるのに時間がかかり、入力が 3〜4 フレーム遅れて、ボムが 2 個
+                         # 残ったまま捕まった（対戦モードの試験のラウンド 2: ボムを押したのは当たる 5 フレーム前で、ゲームに
+                         # 届いたのは 1 フレーム前）。シミュレーターの試験（死神に捕まった場面 67 個、入力を 3 フレーム遅らせる）:
+                         # 5 では 10 個で捕まり、10 では 7 個。ボムの使用数はほぼ同じ（遅らせないときは、どちらも 1 個で捕まる）
     COIN_GAP = 6 * DOT   # 危険な物体とのすき間がこれ以上あれば、ボムコインを取りに行くことを優先する
     VALUE_STEP = 0.02    # 学習済みの評価（勝つ見込み）をこの幅で丸めて比べる
     ROOM = 16 * DOT      # フィールドの端までこれだけ余裕があれば同じとみなす（それより端に寄る候補を避ける）
@@ -912,9 +916,91 @@ class Agent:
 
     def death_escape(self, s: State, plan) -> int:
         """候補の動きの後にとどまったとき、死神が届くまでのフレーム数（届かなければ DEATH_ESC_LOOK + 1）"""
+        if self.DEATH_ESC_CONT:
+            return self.death_escape_cont(s, plan)
         L = self.DEATH_ESC_LOOK
         res = death_arrival(s, L, me_path=self._plan_path(s, plan), freeze=self.freeze_left)
         return min((r["hit_t"] for r in res if r["hit_t"] is not None), default=L + 1)
+
+    def death_escape_cont(self, s: State, plan) -> int:
+        """候補の動き（H フレーム）の後に、9 方向のどれかへ動き続けたとき、死神が届くまでのフレーム数の最大（どれかの方向で DEATH_ESC_CONT_LOOK フレーム届かなければ DEATH_ESC_CONT_LOOK + 1）"""
+        # 候補の動きの部分（H フレーム）は 1 回だけ予測し、そこから 9 方向へ続ける。届いたらその方向は打ち切る
+        # （death_arrival を 9 回呼ぶのと同じ結果。1 回の判断で 50〜80 ミリ秒かかり、入力が 3〜4 フレーム遅れたので速くした）
+        L = self.DEATH_ESC_CONT_LOOK
+        if not s.deaths:
+            return L + 1
+        seq = list(plan) if isinstance(plan, (list, tuple)) else [plan] * self.H
+        seq = seq[:min(self.H, L)]
+        sp = max(self.speed, DOT)
+        mbox = player_box(s) or DEATH_ME_BOX
+        freeze = L if (s.ram is not None and s.ram[0xBB40] == 3) else self.freeze_left
+        inv = 0
+        if INV_DEATH and s.ram is not None:
+            w = (s.ram[INV_ADDR] << 8) | s.ram[INV_ADDR + 1]
+            inv = 0 if w == 0xFFFF else w
+        boxes = [d.box or DEATH_BOX for d in s.deaths]
+
+        def step_me(x, y, b):
+            if b & RIGHT:
+                x = min(x + sp, FIELD_X[1])
+            elif b & LEFT:
+                x = max(x - sp, FIELD_X[0])
+            if b & UP:
+                y = min(y + sp, FIELD_Y[1])
+            elif b & DOWN:
+                y = max(y - sp, FIELD_Y[0])
+            return x, y
+
+        def run(t, me, ds, turn, speed, dirs):
+            """t フレーム目から dirs（フレームごとの入力。尽きたら最後のまま）で進め、届いたフレーム（届かなければ L + 1）と
+            最後の状態を返す"""
+            px, py = me
+            k = 0
+            while t <= L:
+                tx, ty = px, py                       # 死神は 1 フレーム前の自機を狙う
+                b = dirs[min(k, len(dirs) - 1)]
+                px, py = step_me(px, py, b)
+                k += 1
+                for d in ds:
+                    if not d[4]:
+                        continue
+                    if t > freeze:
+                        x, y, h, tm = d[0], d[1], d[2], d[3]
+                        h = death_turn_step(h, death_target_dir(x, y, tx, ty), turn)
+                        x, y = death_move_step(x, y, h, speed)
+                        if tm:
+                            tm -= 1
+                        else:
+                            tm = 0x77
+                            turn = min(turn + 6, 0x180)
+                            speed = min(speed + 4, 0x100)
+                        if not (0x3800 < y < 0xB800) or not (0x3800 < ((x - P2_XOFS) & 0xFFFF) < 0xA000):
+                            d[4] = False
+                            turn = min(turn + 12, 0x180)
+                            speed = min(speed + 8, 0x100)
+                            continue
+                        d[0], d[1], d[2], d[3] = x, y, h, tm
+                    if t > inv and _gap(px, py, mbox, d[0], d[1], boxes[d[5]]) <= 0:
+                        return t, None
+                t += 1
+                if k >= len(dirs) and dirs is seq:
+                    break
+            return L + 1, (t, (px, py), ds, turn, speed)
+
+        ds0 = [[d.x, d.y, d.heading, d.dtimer, True, i] for i, d in enumerate(s.deaths)]
+        hit, snap = run(1, (s.x, s.y), ds0, s.death_turn, s.death_speed, seq)
+        if snap is None:
+            return hit
+        t0, me0, ds_h, turn_h, speed_h = snap
+        if t0 > L:
+            return L + 1
+        best = 0
+        for d in MOVES:
+            hit, _ = run(t0, me0, [list(x) for x in ds_h], turn_h, speed_h, [d])
+            best = max(best, hit)
+            if best > L:
+                break
+        return best
 
     # 上がってくるザコと上端に挟まれない（RISE_TRAP。--no-rise-trap で止める）: 編隊 4・25 などのザコは、フィールドの下の方で
     # 折り返して、まっすぐ上へ上がってくる。その真上にいると、24 フレーム先までの先読みでは上へよけ続けるのが良く見え、
@@ -1011,7 +1097,16 @@ class Agent:
     # 上限を 60 から 30 に下げた（2026-12-08 の対戦モードの試験: ボムがないときに、右上から来る死神から左下へ逃げ続け、
     # 左下の隅で捕まった。上限 60 では、隅へ向かう動きの届くまでのフレーム数がほかより大きく見えていた。過去の試験で死神に
     # 捕まった場面 32 個から始めたシミュレーターの試験で、上限 60 は 1 個で捕まり、30 と 20 は 0 個）
-    DEATH_ESC_CAP = 30
+    # （DEATH_ESC_CONT（下）を使うときは 120。main() で決める。クラスの値は DEATH_ESC_CONT = True の場合）
+    DEATH_ESC_CAP = 120
+    # 動き続けて逃げる場合で比べる（DEATH_ESC_CONT。--no-death-esc-cont で止める）: 候補の動きの後に「とどまる」とすると、
+    # 死神から遠い隅や端へ逃げる動きが良く見え、隅に追い込まれて捕まっていた（2026-12-08 の対戦モードの試験: 5 ラウンドの
+    # 負けはすべて、ボムがないときに死神に捕まったもの。うち多くは隅や端で捕まった）。候補の動きの後に 9 方向のどれかへ
+    # 動き続けた場合の、届くまでのフレーム数の最大で比べる（死神の横を抜けて逃げる動きが良く見える）。
+    # シミュレーターの試験（過去の試験で死神に捕まった場面 64 個から始め、ゲームを進めながら 400 フレーム）: とどまる場合で
+    # 比べると 7 個で捕まり、動き続ける場合で比べると 1 個（どの動きでも逃げられない場面）。上限は 120 にする
+    DEATH_ESC_CONT = True
+    DEATH_ESC_CONT_LOOK = 120   # 動き続ける場合に、死神が届くまでを何フレーム先まで調べるか
     # 死神の旋回円の中心へ向かう動き（DEATH_CENTER。--no-death-center で止める）: 死神は 1 フレームに曲がれる角度に上限があり、
     # 半径 = 移動速度 ÷ 1 フレームの旋回角 の円より内側には入れない（2026-12-07 にシミュレーターで確認: 旋回円の中心や内側に
     # 止まった自機には、初期・中間・上限のどの速さでも 600 フレーム届かなかった）。死神がいるときは、いちばん近い死神の
@@ -2267,7 +2362,7 @@ def main():
                          "までしか返事を待たず、超えると前の入力のまま進むため。調べ切れない救済の候補は、次のフレームで続きから調べる。"
                          "0 で制限なし（ゲームが返事を待つ試験用。PY_TIMEOUT を大きくしたとき）")
     ap.add_argument("--bomb-frames", type=int, default=None, metavar="N",
-                    help="どの方向へ動いても N フレーム以内に被弾すると予測したらボムを使う（既定 5。以前は 3）")
+                    help="どの方向へ動いても N フレーム以内に被弾すると予測したらボムを使う（既定 10。以前は 5、その前は 3）")
     ap.add_argument("--no-skip-display", action="store_true",
                     help="先読み（tss_fastsim）で、画面の表示だけのための処理を飛ばすのをやめる（飛ばすと約 2 倍速い）")
     ap.add_argument("--no-stop-on-hit", action="store_true",
@@ -2278,8 +2373,10 @@ def main():
                     help="ゲームの処理の途中で届いた局面（処理落ちのとき）でも考える（2026-12-04 までの動き。MID_LOGIC_SKIP を止める）")
     ap.add_argument("--no-death-escape", action="store_true",
                     help="死神がいるとき、動いた後に死神が届くまでの長さと端までの余裕で逃げる方向を選ぶのをやめる（24 フレーム先までの被弾だけで選ぶ）")
-    ap.add_argument("--death-esc-cap", type=int, default=30,
-                    help="死神がいるとき、届くまでのフレーム数がこれ以上なら、どの動きも同じとみなす（既定 30）")
+    ap.add_argument("--no-death-esc-cont", action="store_true",
+                    help="死神から逃げる方向を、候補の動きの後に動き続ける場合ではなく、とどまる場合の届くまでの長さで比べる")
+    ap.add_argument("--death-esc-cap", type=int, default=None,
+                    help="死神がいるとき、届くまでのフレーム数がこれ以上なら、どの動きも同じとみなす（既定 120。--no-death-esc-cont のときは 30）")
     ap.add_argument("--no-death-center", action="store_true",
                     help="死神の旋回円の中心へ向かう動きを候補に加えない")
     ap.add_argument("--center-hold", type=int, default=40,
@@ -2416,7 +2513,8 @@ def main():
     Agent.BOSS_DIST = a.boss_dist * DOT
     Agent.SAFE_SPOT = a.safe_spot
     Agent.DEATH_ESCAPE = not a.no_death_escape
-    Agent.DEATH_ESC_CAP = a.death_esc_cap
+    Agent.DEATH_ESC_CONT = not a.no_death_esc_cont
+    Agent.DEATH_ESC_CAP = a.death_esc_cap if a.death_esc_cap is not None else (120 if Agent.DEATH_ESC_CONT else 30)
     Agent.DEATH_CENTER = not a.no_death_center
     Agent.CENTER_HOLD = a.center_hold
     if a.bomb_frames is not None:
