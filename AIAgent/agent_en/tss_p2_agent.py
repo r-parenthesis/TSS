@@ -35,7 +35,9 @@ Protocol (one line at a time, newline separated, numbers in decimal):
     MAME -> Python
         S <frame> <x> <y> <slowed 0/1> <shots> <number of objects> <gauge> <gauge_max> <charging 0/1>
           <bombs> <bombing 0/1> <bomb_lock 0/1> <boss 0/1> <boss_x> <boss_y> <boss_hp> <boss_state>
-          <death_next_hp> <death_turn> <death_speed>
+          <death_next_hp> <death_turn> <death_speed> <ticks>
+                (ticks: the game logic run count. The Lua's total count of writes to $10BB0A; does not stop at the
+                 999.98 s cap. Not sent by Lua before 2026-12-08)
         O <kind> <x> <y> <dx> <dy> <hp> <harmful 0/1> <ylo> <yhi> <xlo> <xhi> <heading> <dtimer>
                 (one per object. "-" if there is no box. heading / dtimer are the reaper's heading and 120-frame clock, 0 otherwise)
                 <slot> also comes last (slot number on 2P's field, 0-29)
@@ -149,6 +151,7 @@ class State:
     death_turn: int = 0
     death_speed: int = 0
     ram: Optional[bytes] = None     # RAM $100000-$10FFFF (arrives when Lua's CONFIG.send_ram condition holds)
+    ticks: Optional[int] = None     # the game logic run count (TICK.n of the Lua; total; unlike $10BB0A it does not stop at 999.98 s; None with old Lua)
     regs: Optional[Tuple[int, ...]] = None   # the 18 68000 registers (d0..d7, a0..a6, sp, sr, pc; arrive with the RAM)
     objects: List[Obj] = field(default_factory=list)
     coin: Optional[Coin] = None     # 2P-side coin (None if absent)
@@ -187,6 +190,8 @@ def parse_state(lines: List[str]) -> State:
         st.death_next_hp = int(h[18])
     if len(h) >= 21:
         st.death_turn, st.death_speed = int(h[19]), int(h[20])
+    if len(h) >= 22:
+        st.ticks = int(h[21])
     for ln in lines[1:]:
         p = ln.split()
         if p and p[0] == "K" and len(p) >= 9:
@@ -545,6 +550,25 @@ def _gap(ax, ay, abox, bx, by, bbox) -> int:
 STOP_ON_HIT = True
 
 
+def path_min_gap(sim, frames):
+    """From frames returned by sim.predict_run (called with kinds) and sim.last_player_path / last_boxes, the smallest gap between
+    2P's player box and the objects' boxes over all frames (same computation as score_candidate; capped at Agent.SAFE_GAP).
+    Used when looking ahead the move back to the plan (tss_perfect_play.PerfectPlayer._return_run)"""
+    path, boxes = sim.last_player_path, sim.last_boxes
+    min_gap = Agent.SAFE_GAP
+    for t, objs in enumerate(frames):
+        if t >= len(path):
+            break
+        mx, my = path[t]
+        bx = boxes[t] if t < len(boxes) else {}
+        mbox = bx.get("me") or Agent.ME_BOX
+        for slot, kind, ox, oy, hp in objs:
+            g = _gap(mx, my, mbox, ox, oy, bx.get(slot) or Agent.OBJ_BOX)
+            if g < min_gap:
+                min_gap = g
+    return min_gap
+
+
 def score_candidate(sim, ram: bytes, regs, inputs, kinds, margin, safe_gap, me_box, obj_box, value_t=None):
     """When the game is advanced with the candidate inputs inputs (2P's input sequence for t = 1..),
     (first hit frame, minimum gap, bombs increased?, coin wasted?, minimum distance to the bomb coin, value,
@@ -630,6 +654,18 @@ VALUE_NET = None         # trained state evaluation (tss_learn.ValueNet). Loaded
 
 # skip display processing in the lookahead (tss_fastsim) (disable with --no-skip-display)
 SKIP_DISPLAY = True
+
+# Evaluate candidates inside C (score_plans of tss_fastsim; disable with --no-c-score; 2026-12-08).
+# Same results as score_candidate, and faster because the record is not turned into Python values. For moves that change
+# direction midway, the shared start is run only once.
+# With the learned value (--value), separate processes (--workers) or unicorn, score_candidate is used as before
+C_SCORE = True
+# Time limit for evaluating candidates in one decision (milliseconds; --eval-budget; 0 = no limit; 2026-12-08).
+# After the limit, the remaining candidates are not evaluated (order: the move being continued, the move toward the
+# center, etc. -> the current direction -> the preferred direction -> others).
+# Moves that change direction midway (EMERGENCY) are also examined only while time remains. One frame is about 16.7 ms,
+# and a late reply makes the input arrive late (2026-12-08 measurement: near the reaper, one decision took 30-40 ms on average)
+EVAL_BUDGET_MS = 10.0
 
 
 def new_game_sim(rom, bios, kind: str = "auto"):
@@ -727,8 +763,13 @@ class Agent:
     MARGIN = 3 * DOT     # treat as "hit" if the box gap is this or less (margin for prediction error)
     SAFE_GAP = 12 * DOT  # if the gap is this or more, all directions are considered equally safe
                          # (zako are always nearby, so making this too large stops the player going under zako)
-    DANGER_BOMB = 5      # bomb if every direction hits within this many frames (2026-12-04: 3 -> 5. With replies 2-3 frames late,
+    DANGER_BOMB = 10     # bomb if every direction hits within this many frames (2026-12-04: 3 -> 5. With replies 2-3 frames late,
                          # a bomb decided 3 frames ahead was too late for the hit. Changeable with --bomb-frames)
+                         # 2026-12-08: 5 -> 10. With a reaper present, thinking took longer and the input came 3-4 frames late,
+                         # so the player was caught with 2 bombs left (versus-mode test, round 2: the bomb was pressed 5 frames
+                         # before the hit and reached the game 1 frame before it). Simulator test (67 scenes where a reaper caught
+                         # the player, input delayed 3 frames): caught in 10 with 5 and in 7 with 10, using about the same number
+                         # of bombs (without the delay, both are caught in 1)
     COIN_GAP = 6 * DOT   # if the gap to dangerous objects is this or more, prioritize getting the bomb coin
     VALUE_STEP = 0.02    # round the trained evaluation (win probability) to this step when comparing
     ROOM = 16 * DOT      # treat as equal if there is this much room to the field edge (avoid candidates closer to the edge)
@@ -750,6 +791,15 @@ class Agent:
     SHOT_LOOK = 12            # how many frames ahead to look to see whether something enters the shot's path
     SHOT_HALF = 6 * DOT       # half width of the shot's path (includes the object's half width when its box is unknown)
 
+    def fire_ok(self, s: State) -> bool:
+        """Whether to fire: there is a target to shoot (has_target), or an attack sent by the opponent is above the player in its
+        own field. Looking ahead (_cand_args) fires under the same condition (2026-12-08 versus-mode test, round 3: the look-ahead
+        always fired, so it judged moving down-left safe because the shot would destroy the falling sent attack (health 1), but
+        in play there was no target (the attack was still outside the shot's path), so the player did not fire and was hit)"""
+        if self.has_target(s):
+            return True
+        return any(o.kind in self.ATTACK_KINDS and o.y > s.y and FIELD_X[0] <= o.x <= FIELD_X[1] for o in s.objects)
+
     def has_target(self, s: State) -> bool:
         """Whether a shootable object is directly above the player (up to the shot's reach) (or enters within SHOT_LOOK frames)"""
         for o in s.objects:
@@ -763,6 +813,60 @@ class Agent:
         return False
 
     # chase and shoot remaining formation zako (when not running a plan)
+    # --- Destroying a sent boss quickly (BOSS_RUSH; --no-boss-rush turns it off) ------------------------------------------
+    # While the boss on this field is active (body +$96 != 0: its entrance is over and shots hit it) and not being destroyed
+    # (+$B2 = 2), make the point BOSS_DIST below the boss the goal ("boss") and press/release the shot every other frame
+    # (BOSS_FIRE_PERIOD). Damage only goes into the part below the boss's center (kind 21), so shoot from below. The movement is
+    # chosen by the lookahead like any other goal (avoiding hits first). Simulator measurement (2026-12-07, firing from right below
+    # the boss): bosses with 17-25 health were destroyed in 58-84 frames with period 2. With the old pattern (3 frames pressed,
+    # 3 released) it took 116 frames or more, and a boss with 25 health survived 150 frames. The distance (28-60 dots) barely mattered
+    BOSS_RUSH = True
+    BOSS_DIST = 48 * DOT      # shoot from this far below the boss's center
+    BOSS_LEAD = 8             # head below the boss position extrapolated this many frames from its movement
+    BOSS_FIRE_PERIOD = 2      # period (decisions) of pressing and releasing the shot (in MAME the game logic often runs every 2 frames, so 4 frames)
+    # While the boss is still coming in (+$B2 = 0; it stays where it appeared for about 100-190 frames until it can be hit),
+    # go under that position first. MAME test 2026-12-07: going there only after it could be hit, own zako formations were often
+    # left between us and the boss and blocked the way; 5 of 12 bosses left (time up), and kills took 355-509 frames. --no-boss-prep turns it off
+    BOSS_PREP = True
+    BOSS_OBJ = 0x3F00         # the boss body object on 2P's field ($103F00 = field base $10B400 - $7500)
+
+    def boss_goal(self, s: State):
+        """Position to shoot the boss from (x, y, "boss", None). None if there is no boss or it is destroyed.
+        While it is still coming in and cannot be hit (+$B2 = 0; the boss stays where it appeared), go under that position
+        first if BOSS_PREP (self.boss_prep = True)"""
+        self.boss_prep = False
+        b = s.boss
+        if b is None or b.hp <= 0:
+            return None
+        r = s.ram
+        if r is not None:
+            o = self.BOSS_OBJ
+            if not (r[o + 0x28] and r[o + 0x7B] == 20 and r[o + 0xB2] != 2):
+                return None
+            if not r[o + 0x96]:
+                if not (self.BOSS_PREP and r[o + 0xB2] == 0):
+                    return None
+                self.boss_prep = True
+        lead = 0 if self.boss_prep else b.dx * self.BOSS_LEAD
+        gx = min(max(b.x + lead, FIELD_X[0]), FIELD_X[1])
+        gy = min(max(b.y - self.BOSS_DIST, FIELD_Y[0]), FIELD_Y[1])
+        return (gx, gy, "boss", None)
+
+    def boss_watch(self, s: State):
+        """Remember the boss's health and phase (+$B2), to tell at the end of boss mode whether it was destroyed or left (time up)"""
+        r = s.ram
+        if r is None:
+            return
+        o = self.BOSS_OBJ
+        if r[o + 0x28] and r[o + 0x7B] == 20:
+            self.boss_last = (r[o + 0x90], r[o + 0xB2])
+            if r[o + 0xB2] == 2:
+                self.boss_dead = True
+            if r[o + 0x96] and self.boss_hittable is None and self.boss_mode:
+                self.boss_hittable = s.frame
+                print(f"[boss] f{s.frame}: the boss (health {r[o + 0x90]}) can be hit now: fire every other step"
+                      + (f" (went under it from f{self.boss_since})" if self.boss_since < s.frame else ""), file=sys.stderr, flush=True)
+
     CHASE = True
     RESUME_GAP = 3            # if decide was not called for longer than this (e.g. running a plan), choose the move again
     HURT_LOG = True           # on a hit, show the last 30 frames (frames that were thought about)
@@ -771,6 +875,205 @@ class Agent:
     CHASE_THREAT = 24 * DOT   # target first zako that come closer than this within the next 40 frames
     CHASE_DIVE = 0x40         # do not chase zako that come down toward the player faster than this
     SHOT_VY = 0x2C0           # upward shot speed per frame (substitute when there is no RAM; character 3; tss_speeds.SHOT)
+
+    def _plan_path(self, s: State, plan):
+        """Player position f(t) after the candidate move (one direction or a per-frame sequence) (t = 0 is now; stays after H frames)"""
+        seq = list(plan) if isinstance(plan, (list, tuple)) else [plan] * self.H
+        sp = max(self.speed, DOT)
+        x, y = s.x, s.y
+        pts = []
+        for b in seq[:self.H]:
+            if b & RIGHT:
+                x = min(x + sp, FIELD_X[1])
+            elif b & LEFT:
+                x = max(x - sp, FIELD_X[0])
+            if b & UP:
+                y = min(y + sp, FIELD_Y[1])
+            elif b & DOWN:
+                y = max(y - sp, FIELD_Y[0])
+            pts.append((x, y))
+        if not pts:
+            pts = [(x, y)]
+        return lambda t: (s.x, s.y) if t <= 0 else pts[min(t, len(pts)) - 1]
+
+    def center_plan(self, s: State, target=None):
+        """A move (sequence of H frames) toward the center of the nearest reaper's turning circle, staying once there; also returns the center"""
+        if target is not None:
+            cx, cy = target
+        elif not s.deaths or not s.death_turn or not s.death_speed:
+            return None, None
+        else:
+            cx, cy = self._circle_center(s)
+        return self._seq_to(s, cx, cy), (cx, cy)
+
+    def _circle_center(self, s: State):
+        d = min(s.deaths, key=lambda o: (o.x - s.x) ** 2 + (o.y - s.y) ** 2)
+        a = d.heading * 2 * math.pi / 0x8000
+        R = s.death_speed / (s.death_turn * 2 * math.pi / 0x8000)
+        ca, sa = math.cos(a), math.sin(a)
+        side = 1 if ca * (s.y - d.y) - sa * (s.x - d.x) >= 0 else -1      # player on the left (CCW) or right of the heading
+        cx = int(d.x - sa * R * side)
+        cy = int(d.y + ca * R * side)
+        cx = max(FIELD_X[0], min(cx, FIELD_X[1]))
+        cy = max(FIELD_Y[0], min(cy, FIELD_Y[1]))
+        return cx, cy
+
+    def _seq_to(self, s: State, cx: int, cy: int):
+        sp = max(self.speed, DOT)
+        x, y, seq = s.x, s.y, []
+        for _ in range(self.H):
+            b = 0
+            if cx - x > sp // 2:
+                b |= RIGHT; x += sp
+            elif x - cx > sp // 2:
+                b |= LEFT; x -= sp
+            if cy - y > sp // 2:
+                b |= UP; y += sp
+            elif y - cy > sp // 2:
+                b |= DOWN; y -= sp
+            seq.append(b)
+        return seq
+
+    def death_escape(self, s: State, plan) -> int:
+        """Frames until a reaper reaches the player if it stays after the candidate move (DEATH_ESC_LOOK + 1 if none does)"""
+        if self.DEATH_ESC_CONT:
+            return self.death_escape_cont(s, plan)
+        L = self.DEATH_ESC_LOOK
+        res = death_arrival(s, L, me_path=self._plan_path(s, plan), freeze=self.freeze_left)
+        return min((r["hit_t"] for r in res if r["hit_t"] is not None), default=L + 1)
+
+    def death_escape_cont(self, s: State, plan) -> int:
+        """Frames until a reaper reaches the player when, after the candidate move (H frames), the player keeps moving in one of the 9 directions; the best of them (DEATH_ESC_CONT_LOOK + 1 if some direction stays clear that long)"""
+        # Look ahead through the candidate move (H frames) once and continue in the 9 directions from there; stop a direction
+        # once the reaper reaches the player (same result as calling death_arrival 9 times; that took 50-80 ms per decision
+        # and the input came 3-4 frames late, so it was made faster)
+        L = self.DEATH_ESC_CONT_LOOK
+        if not s.deaths:
+            return L + 1
+        seq = list(plan) if isinstance(plan, (list, tuple)) else [plan] * self.H
+        seq = seq[:min(self.H, L)]
+        sp = max(self.speed, DOT)
+        mbox = player_box(s) or DEATH_ME_BOX
+        freeze = L if (s.ram is not None and s.ram[0xBB40] == 3) else self.freeze_left
+        inv = 0
+        if INV_DEATH and s.ram is not None:
+            w = (s.ram[INV_ADDR] << 8) | s.ram[INV_ADDR + 1]
+            inv = 0 if w == 0xFFFF else w
+        boxes = [d.box or DEATH_BOX for d in s.deaths]
+
+        def step_me(x, y, b):
+            if b & RIGHT:
+                x = min(x + sp, FIELD_X[1])
+            elif b & LEFT:
+                x = max(x - sp, FIELD_X[0])
+            if b & UP:
+                y = min(y + sp, FIELD_Y[1])
+            elif b & DOWN:
+                y = max(y - sp, FIELD_Y[0])
+            return x, y
+
+        def run(t, me, ds, turn, speed, dirs):
+            """t フレーム目から dirs（フレームごとの入力。尽きたら最後のまま）で進め、届いたフレーム（届かなければ L + 1）と
+            最後の状態を返す"""
+            px, py = me
+            k = 0
+            while t <= L:
+                tx, ty = px, py                       # 死神は 1 フレーム前の自機を狙う
+                b = dirs[min(k, len(dirs) - 1)]
+                px, py = step_me(px, py, b)
+                k += 1
+                for d in ds:
+                    if not d[4]:
+                        continue
+                    if t > freeze:
+                        x, y, h, tm = d[0], d[1], d[2], d[3]
+                        h = death_turn_step(h, death_target_dir(x, y, tx, ty), turn)
+                        x, y = death_move_step(x, y, h, speed)
+                        if tm:
+                            tm -= 1
+                        else:
+                            tm = 0x77
+                            turn = min(turn + 6, 0x180)
+                            speed = min(speed + 4, 0x100)
+                        if not (0x3800 < y < 0xB800) or not (0x3800 < ((x - P2_XOFS) & 0xFFFF) < 0xA000):
+                            d[4] = False
+                            turn = min(turn + 12, 0x180)
+                            speed = min(speed + 8, 0x100)
+                            continue
+                        d[0], d[1], d[2], d[3] = x, y, h, tm
+                    if t > inv and _gap(px, py, mbox, d[0], d[1], boxes[d[5]]) <= 0:
+                        return t, None
+                t += 1
+                if k >= len(dirs) and dirs is seq:
+                    break
+            return L + 1, (t, (px, py), ds, turn, speed)
+
+        ds0 = [[d.x, d.y, d.heading, d.dtimer, True, i] for i, d in enumerate(s.deaths)]
+        hit, snap = run(1, (s.x, s.y), ds0, s.death_turn, s.death_speed, seq)
+        if snap is None:
+            return hit
+        t0, me0, ds_h, turn_h, speed_h = snap
+        if t0 > L:
+            return L + 1
+        best = 0
+        for d in MOVES:
+            hit, _ = run(t0, me0, [list(x) for x in ds_h], turn_h, speed_h, [d])
+            best = max(best, hit)
+            if best > L:
+                break
+        return best
+
+    # Do not get pinned between rising zako and the top edge (RISE_TRAP; --no-rise-trap turns it off): zako of formations 4, 25 etc.
+    # turn around low in the field and rise straight up. Right above them, the 24-frame lookahead keeps preferring to dodge upward,
+    # and the player is pushed against the top edge with nowhere to go. At the position after the candidate move (H frames), if a
+    # rising zako below overlaps horizontally, compute the slack "frames until the zako reaches us even if we flee to the top edge"
+    # minus "frames needed to get out sideways"; slack of RISE_CAP or more counts as equal, smaller is worse (compared before gaps etc.)
+    RISE_TRAP = True
+    RISE_VY = 0x40            # zako moving up at least this fast (Y per frame) count as rising
+    RISE_CAP = 30             # slack (frames) of this or more counts as equal
+    RISE_STEP = 6             # compare slack in steps of this width
+
+    def rise_slack(self, s: State, plan) -> int:
+        """Slack (frames) before being pinned between rising zako and the top edge, at the position after the candidate move
+        (RISE_CAP if there is no such danger). If zako below us overlap horizontally, follow the way out to the left and to the
+        right, through zako lined up side by side (neighbouring columns etc.). For each zako, "frames until it reaches us even if
+        we flee to the top edge" minus "frames until we are past its side"; the minimum is the slack of that direction. A direction
+        that runs into the field edge cannot be used. Returns the better of left and right"""
+        risers = [o for o in s.objects if o.kind in (1, 2, 3) and o.hp > 0 and o.dy >= self.RISE_VY and abs(o.dx) * 2 <= o.dy]
+        if not risers:
+            return self.RISE_CAP
+        H = self.H
+        ex, ey = self._plan_path(s, plan)(H)
+        sp = max(self.speed, DOT)
+        mb, m = self.ME_BOX, self.MARGIN
+        iv = []          # (lo, hi, frames until it reaches us at the top edge): our X inside (lo, hi) overlaps it horizontally
+        for o in risers:
+            box = o.box or self.OBJ_BOX
+            zx, zy = o.x + o.dx * H, o.y + o.dy * H
+            ztop = zy + box[1]
+            if ztop > ey + mb[0] + m:
+                continue                          # already overlapping or above us (the normal lookahead dodges it)
+            iv.append((zx + box[2] - mb[3] - m, zx + box[3] - mb[2] + m, (FIELD_Y[1] + mb[0] - m - ztop) // o.dy))
+        if not any(lo < ex < hi for lo, hi, _ in iv):
+            return self.RISE_CAP
+        best = None
+        for sgn in (-1, 1):
+            x, slack, ok = ex, self.RISE_CAP, True
+            while True:
+                cover = [(lo, hi, tt) for lo, hi, tt in iv if lo < x < hi]
+                if not cover:
+                    break
+                edge = min(lo for lo, _, _ in cover) if sgn < 0 else max(hi for _, hi, _ in cover)
+                if not (FIELD_X[0] < edge < FIELD_X[1]):
+                    ok = False                    # runs into the field edge: no way out
+                    break
+                for lo, hi, tt in cover:
+                    e = lo if sgn < 0 else hi
+                    slack = min(slack, tt - (abs(e - ex) + sp - 1) // sp)
+                x = edge + sgn                    # just past it (if it overlaps the next zako, keep following)
+            if ok:
+                best = slack if best is None else max(best, slack)
+        return best if best is not None else -self.RISE_CAP
 
     def chase_goal(self, s: State):
         """Firing position (x, y, "chase", None) or None. Target order: approaching zako -> low zako -> zako with little HP"""
@@ -803,6 +1106,44 @@ class Agent:
     ATTACK_KINDS = (9, 10, 11, 12)
     DEATH_LOOK = DEATH_LOOK   # how many frames ahead to check reaper arrival (death_arrival)
     DEATH_LOG = False         # --death-log: show reaper arrival predictions
+    # How to pick the direction to flee from reapers (DEATH_ESCAPE; --no-death-escape turns it off): while a reaper is on the field,
+    # assume the player stays after the candidate move (H frames) and compare how many frames until a reaper reaches it
+    # (death_arrival); later is better. Choosing only by hits within 24 frames drove the player into corners and edges while
+    # fleeing, and without bombs it got caught (2026-12-06 MAME test: every 2P loss was a reaper catch with no bombs left).
+    # Room to the edges (up to DEATH_ROOM) is also compared before the gap
+    DEATH_ESCAPE = True
+    DEATH_ESC_LOOK = 180      # how many frames ahead to check for a reaper reaching the player
+    DEATH_ESC_STEP = 15       # compare the frames until it reaches in steps of this size (close values are decided by the gap etc.)
+    # Upper limit on the frames until a reaper reaches the player (DEATH_ESC_CAP; change with --death-esc-cap): at or beyond this,
+    # every move counts as equal. Without the cap, the place farthest from the reaper (the opposite corner) always looked best and
+    # the player ran into corners and was caught (2026-12-07 test: with no bombs the player ran into the bottom-right corner,
+    # stayed there and was caught by a reaper coming from the top left)
+    # The cap was lowered from 60 to 30 (2026-12-08 versus-mode test: with no bombs the player kept running down-left away from a
+    # reaper coming from the top right and was caught in the bottom-left corner; with a cap of 60 the moves toward the corner still
+    # looked later to be reached than the others. In a simulator test starting from 32 scenes where a reaper caught the player in
+    # earlier tests, a cap of 60 was caught in 1 and caps of 30 and 20 in none)
+    # (120 when DEATH_ESC_CONT (below) is used; main() decides. The class value is for DEATH_ESC_CONT = True)
+    DEATH_ESC_CAP = 120
+    # Compare by fleeing while moving on (DEATH_ESC_CONT; --no-death-esc-cont turns it off): assuming the player stays after the
+    # candidate move made moves toward corners and edges far from the reaper look best, and the player was driven into corners
+    # and caught (2026-12-08 versus-mode tests: every lost round was a reaper catching the player with no bombs, many of them in
+    # corners or at edges). Compare by the most frames until a reaper reaches the player when, after the candidate move, the
+    # player keeps moving in one of the 9 directions (moves that slip past the reaper's side look good).
+    # Simulator test (64 scenes where a reaper caught the player in earlier tests, running the game for 400 frames): comparing
+    # by staying, the player was caught in 7; comparing by moving on, in 1 (a scene no move escapes). The cap becomes 120
+    DEATH_ESC_CONT = True
+    DEATH_ESC_CONT_LOOK = 120   # how many frames ahead to check when the player keeps moving
+    # Move toward the reaper's turning-circle center (DEATH_CENTER; --no-death-center turns it off): a reaper can only turn a limited
+    # angle per frame, so it cannot get inside the circle of radius = speed / turn angle per frame (confirmed in the simulator on
+    # 2026-12-07: a player standing at the center of the turning circle, or inside it, was not reached in 600 frames at the initial,
+    # middle and maximum speeds). With a reaper present, add a candidate that heads for the center of the nearest reaper's current
+    # turning circle (the circle turning toward the player's side) and stays there (compared by the lookahead like the others)
+    DEATH_CENTER = True
+    # Keep heading for the center (CENTER_HOLD; --center-hold 0 turns it off): once chosen, keep heading for that center until
+    # reaching it (at most CENTER_HOLD frames). Re-choosing every frame swapped it with other moves, the player jittered in place
+    # and a reaper caught it (2026-12-07 test, round 3). Another candidate is chosen only if its real hit comes later
+    CENTER_HOLD = 40
+    DEATH_ROOM = 32 * DOT     # while a reaper is on the field, this much room to the edges counts as enough
     AIM_KINDS = (10, 11, 12)  # attacks that fly in a parabola aimed at the player's X at the frame of launch
     LAUNCH_WAIT = 27          # game logic runs from appearing to launching (297 of 366 in MAME were 27)
     LURE_LEAD = 6             # start heading out this many frames earlier than needed to reach the edge
@@ -840,15 +1181,15 @@ class Agent:
             hr = None
         if hr is None and in_round and 0 < life <= 40 and 0 < opp <= 40:
             if fresh and (p is None or not p[2] or self.hurt_rounds_n > 0):
-                hr = self.start_hurt_round(clock, partial=False)
+                hr = self.start_hurt_round(clock, partial=False, ticks=s.ticks)
             elif self.hurt_seen == 0:                    # the first frame seen after connecting is already mid-round
-                hr = self.start_hurt_round(clock, partial=True)
+                hr = self.start_hurt_round(clock, partial=True, ticks=s.ticks)
         if hr is not None:
             hr["clk"] = clock
         self.hurt_seen += 1
         if (hr is not None and not hr["over"] and p is not None and p[2] and in_round
                 and life < p[0] and s.frame <= p[1] + 2):
-            t = (clock - hr["c0"]) & 0xFFFF
+            t = self.hurt_elapsed(hr, clock, s.ticks)
             hr["hurt"] += 1
             hr["life"] += p[0] - life
             self.stats["hurt"] += 1
@@ -867,7 +1208,7 @@ class Agent:
                 sys.stderr.flush()
         if hr is not None and not hr["over"] and in_round and (life == 0 or opp == 0):
             hr["over"] = True                            # decided; later life changes are not counted
-            hr["t"] = (clock - hr["c0"]) & 0xFFFF
+            hr["t"] = self.hurt_elapsed(hr, clock, s.ticks)
             hr["result"] = "draw" if life == 0 and opp == 0 else ("lost" if life == 0 else "won")
         # nearest harmful object (a guess at what hit; distance from the player's position)
         near = None
@@ -879,15 +1220,24 @@ class Agent:
                     bd, near = d, self.HURT_KIND.get(o.kind, f"kind{o.kind}")
         self.prev_hurt_state = (life, s.frame, in_round, in_plan, near)
 
-    def start_hurt_round(self, clock: int, partial: bool) -> dict:
+    def start_hurt_round(self, clock: int, partial: bool, ticks: Optional[int] = None) -> dict:
         self.hurt_rounds_n += 1
         # the in-game time is reset to 0 at round start, so when joined mid-round, count from 0 (matches the Lua elapsed time)
-        self.hurt_round = {"n": self.hurt_rounds_n, "c0": 0 if partial else clock, "partial": partial, "hurt": 0, "life": 0, "plan": 0,
-                           "over": False, "t": None, "result": None}
+        self.hurt_round = {"n": self.hurt_rounds_n, "c0": 0 if partial else clock,
+                           "k0": None if ticks is None else ((ticks - clock) if partial else ticks) & 0xFFFFFFFF,
+                           "partial": partial, "hurt": 0, "life": 0, "plan": 0, "over": False, "t": None, "result": None}
         if self.HURT_LOG:
             print(f"[hurt] round {self.hurt_rounds_n} start" + (" (joined mid-round: counting from here)" if partial else ""),
                   file=sys.stderr, flush=True)
         return self.hurt_round
+
+    @staticmethod
+    def hurt_elapsed(hr: dict, clock: int, ticks: Optional[int]) -> int:
+        """In-game time since the round start (logic steps). When the Lua count (ticks) arrives, count with it
+        ($10BB0A stops at 999.98 s, ticks does not). Otherwise the difference of $10BB0A"""
+        if ticks is not None and hr.get("k0") is not None:
+            return (ticks - hr["k0"]) & 0xFFFFFFFF
+        return (clock - hr["c0"]) & 0xFFFF
 
     def end_hurt_round(self):
         hr = self.hurt_round
@@ -907,7 +1257,12 @@ class Agent:
         att_track[slot] = {"appear": frame it appeared, "launch": frame it launched, "land_x": X aimed at (player X at launch)}"""
         live = set()
         # time is counted in game logic runs ($10BB0A) (slowdown and effects make it drift from MAME frames)
-        if s.ram is not None:
+        # Use the count from the Lua (s.ticks; does not stop at the 999.98 s cap) when it is sent
+        if s.ticks is not None:
+            if self.logic_prev is not None:
+                self.logic_t += (s.ticks - self.logic_prev) & 0xFFFFFFFF
+            self.logic_prev = s.ticks
+        elif s.ram is not None:
             lc = (s.ram[0xBB0A] << 8) | s.ram[0xBB0B]
             if self.logic_prev is not None:
                 self.logic_t += (lc - self.logic_prev) & 0xFFFF if lc != LOGIC_CAP else 1
@@ -1007,7 +1362,106 @@ class Agent:
                 return (best, s.y, "away", None)
         return None
 
+    # --- Moving to a safer position (SAFE_SPOT) -------------------------------------------------------
+    # When no attack hits soon (life does not drop in the H-frame lookahead), and continuing the current movement (stay in place
+    # without a goal, or go to the goal and stop) for SAFE_LOOK frames would bring the boxes' gap to attacks etc. below SAFE_WANT,
+    # make the nearby position (within SAFE_REACH of the player, every SAFE_STEP) with the largest gap when going there and staying
+    # (on ties, more room to the edges, then closer) the goal ("safe"). Move only when the gap becomes at least SAFE_GAIN larger.
+    # Object movement comes from one simulator lookahead with no input (staying); without --rom, objects keep their current velocity.
+    # In the replay of the 2026-12-06 match against 1.2.1, the player stayed still for 18-40 frames at the luring position or where
+    # a plan was abandoned, and was hit by curving extra attacks
+    SAFE_SPOT = False
+    SAFE_LOOK = 48
+    SAFE_EVERY = 8            # check again every this many frames (right away when a new dangerous object appears)
+    SAFE_WANT = 12 * DOT
+    SAFE_GAIN = 4 * DOT
+    SAFE_CAP = 20 * DOT       # gaps at least this large count as equal
+    SAFE_STEP = 16 * DOT
+    SAFE_REACH = 48 * DOT
+    # objects checked: reapers, sent attacks, boss-related. Formation zako are excluded (zako naturally come to plan waiting positions
+    # and zako-chasing positions; contact with zako is avoided by the H-frame lookahead)
+    SAFE_KINDS = (5, 9, 10, 11, 12, 20, 21, 22, 23)
+    # however, a candidate position is not chosen if the boxes' gap to formation zako becomes this or less and closer than with
+    # the current movement (2026-12-06 MAME test: choosing positions without zako raised zako contacts from 1 to 7 in 10 rounds)
+    SAFE_ZAKO = 4 * DOT
+
+    def _safe_tracks(self, s: State):
+        """For the next SAFE_LOOK frames: dangerous objects [(x, y, box), ...] and the player's box (per frame)"""
+        L = self.SAFE_LOOK
+        if GAME_SIM is not None and s.ram is not None and s.regs is not None:
+            held1 = s.ram[0xFD96]
+            if getattr(GAME_SIM, "FAST_INPUTS", False):
+                frames = GAME_SIM.predict_run(s.ram, s.regs, L, kinds=DODGE_KINDS, p2_input=[0] * L, p1_input=held1)
+            else:
+                frames = GAME_SIM.predict_run(s.ram, s.regs, L, kinds=DODGE_KINDS, p2_input=lambda t: 0,
+                                              p1_input=lambda t: held1)
+            boxes = GAME_SIM.last_boxes
+            tracks, me_boxes = [], []
+            for t, objs in enumerate(frames):
+                bx = boxes[t] if t < len(boxes) else {}
+                me_boxes.append(bx.get("me") or self.ME_BOX)
+                tracks.append([(ox, oy, bx.get(slot) or self.OBJ_BOX, kind in self.SAFE_KINDS)
+                               for slot, kind, ox, oy, hp in objs])
+            return tracks, me_boxes
+        objs = [o for o in s.objects if o.kind in DODGE_KINDS]
+        tracks = [[(o.x + o.dx * t, o.y + o.dy * t, o.box or self.OBJ_BOX, o.kind in self.SAFE_KINDS) for o in objs]
+                  for t in range(1, L + 1)]
+        return tracks, [self.ME_BOX] * L
+
+    def _safe_gap(self, s: State, tracks, me_boxes, gx, gy):
+        """Smallest boxes' gaps over SAFE_LOOK frames when heading straight to (gx, gy) and staying there:
+        (gap to SAFE_KINDS objects, gap to formation zako) (both capped at SAFE_CAP)"""
+        x, y = s.x, s.y
+        sp = max(self.speed, DOT)
+        g_att = g_zako = self.SAFE_CAP
+        for objs, mbox in zip(tracks, me_boxes):
+            x += max(-sp, min(sp, gx - x))
+            y += max(-sp, min(sp, gy - y))
+            for ox, oy, ob, att in objs:
+                g = _gap(x, y, mbox, ox, oy, ob)
+                if att:
+                    if g < g_att:
+                        g_att = g
+                elif g < g_zako:
+                    g_zako = g
+        return g_att, g_zako
+
+    def safe_spot(self, s: State, fresh: bool):
+        """The SAFE_SPOT goal (x, y, "safe", None), or None (the current movement is fine)"""
+        if not any(o.kind in self.SAFE_KINDS for o in s.objects):
+            self.safe_cache = None
+            return None
+        c = self.safe_cache
+        if c is not None and not fresh and 0 <= s.frame - c[0] < self.SAFE_EVERY:
+            return c[1]
+        tracks, me_boxes = self._safe_tracks(s)
+        g = self.goal
+        rx, ry = (g[0], g[1]) if g is not None else (s.x, s.y)
+        ref, ref_z = self._safe_gap(s, tracks, me_boxes, rx, ry)
+        res = None
+        if ref < self.SAFE_WANT:
+            best = None
+            st = self.SAFE_STEP
+            for gx in range(max(FIELD_X[0], s.x - self.SAFE_REACH), min(FIELD_X[1], s.x + self.SAFE_REACH) + 1, st):
+                for gy in range(max(FIELD_Y[0], s.y - self.SAFE_REACH), min(FIELD_Y[1], s.y + self.SAFE_REACH) + 1, st):
+                    gap, zgap = self._safe_gap(s, tracks, me_boxes, gx, gy)
+                    if zgap <= self.SAFE_ZAKO and zgap < ref_z:
+                        continue                  # do not move where formation zako would nearly touch (closer than now)
+                    k = (gap, min(edge_room(gx, gy), self.ROOM), -max(abs(gx - s.x), abs(gy - s.y)))
+                    if best is None or k > best[0]:
+                        best = (k, gx, gy)
+            if best is not None and best[0][0] >= ref + self.SAFE_GAIN:
+                res = (best[1], best[2], "safe", None)
+                self.stats["safe_move"] = self.stats.get("safe_move", 0) + 1
+                if self.HURT_LOG and (c is None or c[1] is None or max(abs(c[1][0] - res[0]), abs(c[1][1] - res[1])) > self.SAFE_STEP):
+                    print(f"[safe] f{s.frame} {'staying' if g is None else 'going to the ' + g[2] + ' goal'} would come within "
+                          f"{ref / DOT:.1f} dots of an object in {self.SAFE_LOOK} frames: move to ({res[0]:#06x},{res[1]:#06x}) "
+                          f"(gap {best[0][0] / DOT:.1f} dots)", file=sys.stderr, flush=True)
+        self.safe_cache = (s.frame, res)
+        return res
+
     def __init__(self):
+        self.safe_cache = None    # (frame checked, result of safe_spot)
         self.att_track = {}
         self.death_info = []      # arrival predictions per reaper (return value of death_arrival; same order as s.deaths)
         self.death_logged = {}
@@ -1019,6 +1473,15 @@ class Agent:
         self.lure_side = None
         self.goal = None          # (x, y, "wait" / "decoy", key): waiting position for the next formation (tss_perfect_play.PerfectPlayer.prep_goal)
         self.fire_timer = 0
+        self.boss_mode = False      # BOSS_RUSH: shooting the boss now
+        self.boss_since = 0
+        self.boss_frames = 0
+        self.boss_prep = False      # BOSS_PREP: the boss is still coming in; going under it first
+        self.boss_hittable = None   # frame the boss could first be hit in this boss mode
+        self.boss_dead = False
+        self.boss_last = (0, 0)     # (health, phase) last seen
+        self.boss_kills = 0
+        self.boss_escapes = 0
         self.plan = STAY          # direction currently being held
         self.plan_age = 0
         self.speed = 2 * DOT      # player movement per frame (from the P ROM table if RAM is available; otherwise learned from movement)
@@ -1037,6 +1500,12 @@ class Agent:
         self.hist = []
         self.seen_attacks = set()
         self.emergencies = 0      # number of times moves changing direction midway were examined
+        self.budget_cuts = 0      # number of times some candidates were not evaluated because of the time limit (EVAL_BUDGET_MS)
+        self.budget_skips = 0     # number of times moves changing direction midway were not examined because of the time limit
+        self.death_center_n = 0   # DEATH_CENTER: frames the center move was chosen
+        self.death_center_on = False
+        self.center_lock = None     # CENTER_HOLD: (x, y, until frame)
+        self.center_holds = 0
         self.prev_threat_ids = set()
         self.prev_sig = None      # positions of the player and objects in the previous frame (to judge whether the field is stopped)
         self.frozen = 0           # number of frames the field has been stopped
@@ -1053,8 +1522,9 @@ class Agent:
 
     # --- firing: press and release (holding charges a shot) -------------------------------
     def fire_at(self, t: int) -> int:
-        """A to press t frames later (t = 1 is the next frame)"""
-        return FIRE if (self.fire_timer + t - 1) % 6 < 3 else 0
+        """A to press t frames later (t = 1 is the next frame). While shooting a boss (boss_mode), period BOSS_FIRE_PERIOD"""
+        p = self.BOSS_FIRE_PERIOD if self.boss_mode else 6
+        return FIRE if (self.fire_timer + t - 1) % p < max(1, p // 2) else 0
 
     # --- desired direction when there is no danger ---------------------------------------------
     def preferred(self, s: State) -> int:
@@ -1085,6 +1555,7 @@ class Agent:
         """plan: a direction (same for all frames) or a sequence of directions per frame (length H).
         fire: add the usual firing (press and release) (False: plan input as is; for looking ahead the rest of a plan)"""
         seq = plan if isinstance(plan, (list, tuple)) else [plan] * self.H
+        fire = fire and self.fire_ok(s)     # same condition as when actually firing (fire_ok)
         inputs = [seq[t - 1] | (self.fire_at(t) if fire else 0) for t in range(1, self.H + 1)]
         return (s.ram, s.regs, inputs, DODGE_KINDS, self.MARGIN, self.SAFE_GAP, self.ME_BOX, self.OBJ_BOX,
                 self.round_t + self.H)
@@ -1092,8 +1563,27 @@ class Agent:
     def evaluate_sim(self, s: State, plan):
         return score_candidate(GAME_SIM, *self._cand_args(s, plan))
 
-    def evaluate_plans(self, s: State, plans, fire=True):
-        """Evaluate each candidate in plans (direction, or per-frame direction sequence). Sequence of results in the same form as score_candidate"""
+    def _c_score_ok(self, s: State) -> bool:
+        return (C_SCORE and EVAL_POOL is None and VALUE_NET is None and s.regs is not None and s.ram is not None
+                and getattr(GAME_SIM, "FAST_SCORE", False))
+
+    def evaluate_plans(self, s: State, plans, fire=True, share=0, deadline=None):
+        """Evaluate each candidate in plans (direction, or per-frame direction sequence). Sequence of results in the same form as score_candidate.
+        share: candidates whose first share frames are the same look ahead that part only once (with the C evaluation; same results).
+        deadline: a time.perf_counter() value. After it, the remaining candidates are not evaluated and their result is None
+        (with the C evaluation; the first candidate is always evaluated)"""
+        if self._c_score_ok(s):
+            fire = fire and self.fire_ok(s)
+            inputs = []
+            for plan in plans:
+                seq = plan if isinstance(plan, (list, tuple)) else [plan] * self.H
+                inputs.append([seq[t - 1] | (self.fire_at(t) if fire else 0) for t in range(1, self.H + 1)])
+            st_hit = HIT_STATES_REAL and s.ram[0x5940] not in HIT_STATES
+            params = (self.MARGIN, self.SAFE_GAP, tuple(self.ME_BOX), tuple(self.OBJ_BOX), tuple(HIT_STATES), st_hit,
+                      (FIELD_X[0], FIELD_X[1], FIELD_Y[0], FIELD_Y[1]), 24 * DOT)
+            budget = 0.0 if deadline is None else max(1e-6, deadline - time.perf_counter())
+            return GAME_SIM.score_plans(s.ram, s.regs, self.H, DODGE_KINDS, inputs, s.ram[0xFD96], STOP_ON_HIT, params,
+                                        share=share, budget=budget)
         if EVAL_POOL is not None:
             args = [self._cand_args(s, p, fire) for p in plans]
             if EVAL_SHM is not None and s.ram is not None and len(s.ram) == RAM_SIZE:
@@ -1151,6 +1641,8 @@ class Agent:
         return first_hit, min_gap, False, False, coin_dist, 0.0, first_hit, edge_room(*me(self.H))
 
     def decide(self, s: State) -> int:
+        t_dec = time.perf_counter()
+        deadline = t_dec + EVAL_BUDGET_MS / 1000.0 if EVAL_BUDGET_MS > 0 else None
         # player speed and shot speed: from the P ROM table by character ($10D007) and whether after touching a formation ($105978)
         if s.ram is not None:
             self.speed, self.shot_vy = SPD.p2_speeds(s.ram)
@@ -1168,12 +1660,16 @@ class Agent:
         sig = (s.x, s.y, tuple(sorted((o.slot, o.kind, o.x, o.y) for o in s.objects)))
         # how many game logic runs ($10BB0A) since the last decision (one lookahead frame is one game logic run.
         # 0 on slowed-down frames, 2 or more if replies were late and frames were skipped). The chosen move sequence is advanced by this many
-        lc = int.from_bytes(s.ram[0xBB0A:0xBB0C], "big") if s.ram is not None else None
-        if lc == LOGIC_CAP:
-            lc = None                                      # stuck at the cap: count one step per frame
+        # when the count from the Lua (s.ticks) is sent, use it, also after the 999.98 s cap
+        if s.ticks is not None:
+            lc, wrap = s.ticks, 0xFFFFFFFF
+        else:
+            lc, wrap = (int.from_bytes(s.ram[0xBB0A:0xBB0C], "big") if s.ram is not None else None), 0xFFFF
+            if lc == LOGIC_CAP:
+                lc = None                                      # stuck at the cap: count one step per frame
         ticks = 1
         if lc is not None and self.prev_lc is not None:
-            ticks = (lc - self.prev_lc) & 0xFFFF
+            ticks = (lc - self.prev_lc) & wrap
             if ticks > self.RESUME_GAP + 2:
                 ticks = 1                                  # e.g. the round changed
         self.prev_lc = lc
@@ -1207,7 +1703,37 @@ class Agent:
             self.plan = STAY
             self.last_first_hit = 0
         self.last_frame = s.frame
-        if self.goal is None or self.goal[2] in ("chase", "lure", "away"):
+        bg = self.boss_goal(s) if self.BOSS_RUSH else None
+        if bg is not None:
+            if not self.boss_mode:
+                self.boss_since = s.frame
+                self.boss_hittable = None
+                self.boss_dead = False
+                if self.boss_prep:
+                    print(f"[boss] f{s.frame}: the boss (health {s.boss.hp}) is coming in at ({s.boss.x:#06x},{s.boss.y:#06x}): go under it first",
+                          file=sys.stderr, flush=True)
+            self.boss_mode = True
+            self.boss_watch(s)
+            self.boss_frames += 1
+            self.goal = bg
+        elif self.boss_mode:
+            self.boss_watch(s)
+            self.boss_mode = False
+            self.goal = None
+            hp, ph = self.boss_last
+            h0 = self.boss_hittable if self.boss_hittable is not None else self.boss_since
+            if self.boss_dead:
+                self.boss_kills += 1
+                what = "destroyed"
+            elif ph == 3:
+                self.boss_escapes += 1
+                what = f"NOT destroyed: it left with health {hp} (time up)"
+            else:
+                self.boss_escapes += 1
+                what = f"NOT destroyed: gone with health {hp} (phase {ph})"
+            print(f"[boss] f{s.frame}: boss mode over after {s.frame - self.boss_since} frames ({s.frame - h0} since it could be hit): {what}",
+                  file=sys.stderr, flush=True)
+        if bg is None and (self.goal is None or self.goal[2] in ("chase", "lure", "away", "safe")):
             self.goal = None
             if self.LURE:
                 self.goal = self.lure_goal(s)         # position to lure sent attacks to the edge / position to leave the lured edge
@@ -1218,6 +1744,15 @@ class Agent:
         others = [o for o in s.objects if o.kind in DODGE_KINDS and o.kind not in (1, 2)]
         cur_ids = {(o.slot, o.kind) for o in others}
         fresh = bool(cur_ids - self.prev_threat_ids)
+        if self.SAFE_SPOT and self.last_real > self.H and self.last_first_hit > self.H:
+            # no attack hits soon: if continuing the current movement gets dangerous, make a safer position the goal
+            try:
+                sg = self.safe_spot(s, fresh)
+            except Exception as e:
+                sg = None
+                print(f"[safe] failed ({e})", file=sys.stderr)
+            if sg is not None:
+                self.goal = sg
         self.prev_threat_ids = cur_ids
         # objects that launched (sudden change in movement) also trigger choosing again (e.g. a waiting sent attack launching)
         vel = {(o.slot, o.kind): (o.dx, o.dy) for o in others}
@@ -1253,11 +1788,40 @@ class Agent:
             self.replans += 1
             use_sim = GAME_SIM is not None and s.ram is not None
 
+            death_cache = {}
+            reaper = bool(self.DEATH_ESCAPE and s.deaths)
+
+            def death_key(plan, room):
+                """While a reaper is on the field: (frames until it reaches (in DEATH_ESC_STEP steps), room to the edges (up to DEATH_ROOM))"""
+                if not reaper:
+                    return (0, 0)
+                k = tuple(plan) if isinstance(plan, (list, tuple)) else plan
+                if k not in death_cache:
+                    death_cache[k] = self.death_escape(s, plan)
+                return (min(death_cache[k], self.DEATH_ESC_CAP) // self.DEATH_ESC_STEP, min(room, self.DEATH_ROOM))
+
+            rise_cache = {}
+            rising = bool(self.RISE_TRAP and any(o.kind in (1, 2, 3) and o.dy >= self.RISE_VY for o in s.objects))
+
+            def rise_key(plan):
+                """slack before being pinned by rising zako at the top edge (in steps of RISE_STEP, capped at RISE_CAP)"""
+                if not rising:
+                    return 0
+                k = tuple(plan) if isinstance(plan, (list, tuple)) else plan
+                if k not in rise_cache:
+                    rise_cache[k] = self.rise_slack(s, plan)
+                return min(rise_cache[k], self.RISE_CAP) // self.RISE_STEP
+
             def key(plan, ev):
                 first_hit, gap, bomb_gain, wasted, coin_dist, value, real_hit, room = ev
                 first = plan[0] if isinstance(plan, (list, tuple)) else plan
+                dk = death_key(plan, room)
+                rk = rise_key(plan)
+                dk_first = dk if s.bombs == 0 else (0, 0)
                 # 1) the later life really drops the better (not dropping is best)
                 # 2) the later the boxes get close (hit with the margin judgement) the better
+                # 2.5) while a reaper is on the field: the later it reaches the player after the move the better, and DEATH_ROOM or more
+                # 2.6) the more slack before being pinned between rising zako and the top edge the better (RISE_TRAP; RISE_CAP or more is equal)
                 # 3) gaps of COIN_GAP or more count as equal (within that, prefer the coin)
                 # 4) bombs increase 5) do not collect the coin on the points face 6) approach the bomb coin
                 # 7) ROOM or more room to the edges (not cornered at edges or corners)
@@ -1268,23 +1832,59 @@ class Agent:
                     # directions toward the goal stop at the goal, so compare the goal's room, not the room after holding 24 frames (at the wall)
                     room_cap = max(0, min(self.ROOM, edge_room(self.goal[0], self.goal[1])))
                     r_ = room_cap if first == want else min(room, room_cap)
-                    return (real_hit, first_hit, min(gap, self.GOAL_SAFE), bomb_gain, not wasted, -coin_dist,
+                    return (real_hit, dk_first, first_hit, dk, rk, min(gap, self.GOAL_SAFE), bomb_gain, not wasted, -coin_dist,
                             r_, round(value / self.VALUE_STEP), min(gap, self.GOAL_GAP),
                             first == want, gap, first == self.plan)
-                return (real_hit, first_hit, min(gap, self.COIN_GAP), bomb_gain, not wasted, -coin_dist,
+                return (real_hit, dk_first, first_hit, dk, rk, min(gap, self.COIN_GAP), bomb_gain, not wasted, -coin_dist,
                         min(room, self.ROOM), round(value / self.VALUE_STEP), gap, first == want, first == self.plan)
 
             plans = list(MOVES)
             if use_sim and self.plan_seq and len(set(self.plan_seq)) > 1:
                 # continuation of a move that changes direction midway (keep it if still good after choosing again)
                 plans.append(self.plan_seq + [self.plan_seq[-1]] * (self.H - len(self.plan_seq)))
-            evs = self.evaluate_all(s) if len(plans) == len(MOVES) else (
-                self.evaluate_plans(s, plans) if use_sim else self.evaluate_all(s))
-            scored = [(key(m, ev), m, ev) for m, ev in zip(plans, evs)]
+            center = cseq = calias = None
+            lock = self.center_lock
+            if lock is not None and (not s.deaths or s.frame > lock[2]
+                                     or max(abs(s.x - lock[0]), abs(s.y - lock[1])) <= max(self.speed, DOT)):
+                lock = self.center_lock = None
+            if use_sim and self.DEATH_CENTER and s.deaths:
+                # keeping on toward the center (CENTER_HOLD)
+                cseq, center = self.center_plan(s, target=(lock[:2] if lock is not None else None))
+                if cseq and cseq == [cseq[0]] * self.H:
+                    calias = cseq[0]          # same as one of the 9 directions
+                elif cseq and cseq not in plans:
+                    plans.append(cseq)
+            if use_sim and self.boss_mode and self.goal is not None and self.goal[2] == "boss":
+                # Go right below the boss and stop there (holding one direction for H frames comes too close to the boss and loses)
+                gseq = self._seq_to(s, self.goal[0], self.goal[1])
+                if gseq != [gseq[0]] * self.H and gseq not in plans:
+                    plans.append(gseq)
+            if use_sim and self._c_score_ok(s):
+                # In case of a time limit, evaluate the important candidates first: the move being continued, the move toward
+                # the center, etc. (sequences) -> the current direction -> the preferred direction -> other directions (MOVES order).
+                # This only changes the evaluation order; the comparison is unchanged
+                def prio(i):
+                    m = plans[i]
+                    if isinstance(m, (list, tuple)):
+                        return (0, i)
+                    return (1, 0) if m == self.plan else ((2, 0) if m == want else (3, i))
+                order = sorted(range(len(plans)), key=prio)
+                evs = [None] * len(plans)
+                for i, ev in zip(order, self.evaluate_plans(s, [plans[i] for i in order], deadline=deadline)):
+                    evs[i] = ev
+                if any(ev is None for ev in evs):
+                    self.budget_cuts += 1
+            else:
+                evs = self.evaluate_all(s) if len(plans) == len(MOVES) else (
+                    self.evaluate_plans(s, plans) if use_sim else self.evaluate_all(s))
+            scored = [(key(m, ev), m, ev) for m, ev in zip(plans, evs) if ev is not None]
             scored.sort(key=lambda x: x[0], reverse=True)
             # if holding any direction makes life drop within H frames, also examine moves that change direction midway:
             # press each of the EMERGENCY_FIRST best directions for EMERGENCY_SWITCH frames, then hold another direction
-            if use_sim and self.EMERGENCY_FIRST > 0 and scored[0][2][6] <= self.H:
+            if (use_sim and self.EMERGENCY_FIRST > 0 and scored[0][2][6] <= self.H
+                    and deadline is not None and time.perf_counter() >= deadline):
+                self.budget_skips += 1             # past the time limit: do not examine moves changing direction midway
+            elif use_sim and self.EMERGENCY_FIRST > 0 and scored[0][2][6] <= self.H:
                 firsts = []
                 for _, m, _ in scored:            # if continuing a move that changes direction midway, use its first direction
                     m0 = m[0] if isinstance(m, (list, tuple)) else m
@@ -1294,10 +1894,33 @@ class Agent:
                         break
                 k = self.EMERGENCY_SWITCH
                 plans = [[a] * k + [b] * (self.H - k) for a in firsts for b in MOVES if b != a]
-                scored += [(key(p, ev), p, ev) for p, ev in zip(plans, self.evaluate_plans(s, plans))]
+                evs2 = self.evaluate_plans(s, plans, share=k, deadline=deadline)
+                if any(ev is None for ev in evs2):
+                    self.budget_cuts += 1
+                scored += [(key(p, ev), p, ev) for p, ev in zip(plans, evs2) if ev is not None]
                 scored.sort(key=lambda x: x[0], reverse=True)
                 self.emergencies += 1
+            is_center = (lambda m: center is not None and ((isinstance(m, list) and m == cseq) or
+                                                           (calias is not None and m == calias)))
+            if lock is not None and self.CENTER_HOLD and not is_center(scored[0][1]):
+                # while keeping on toward the center, head for it unless another candidate's real hit comes later
+                ce = next((e for e in scored if is_center(e[1])), None)
+                if ce is not None and ce[0][0] >= scored[0][0][0]:
+                    scored.remove(ce)
+                    scored.insert(0, ce)
+                    self.center_holds += 1
             _, plan, ev = scored[0]
+            if is_center(plan):
+                if lock is None and self.CENTER_HOLD and calias != STAY:
+                    self.center_lock = (center[0], center[1], s.frame + self.CENTER_HOLD)
+            if center is not None and is_center(plan) and calias != STAY:
+                self.death_center_n += 1
+                if not self.death_center_on:
+                    print(f"[center] f{s.frame}: head for the reaper's turning-circle center ({center[0]:#06x},{center[1]:#06x})",
+                          file=sys.stderr, flush=True)
+                self.death_center_on = True
+            else:
+                self.death_center_on = False
             if self.ATT_LOG and self.goal is not None and self.goal[2] == "lure":
                 wk = next((k for k, m, _ in scored if m == want), None)
                 print(f"[lure] f{s.frame} me {s.x:04x},{s.y:04x} goal {self.goal[0]:04x},{self.goal[1]:04x} want {want} chose "
@@ -1320,7 +1943,7 @@ class Agent:
             if self.plan_seq:
                 self.plan = self.plan_seq.pop(0)
             self.plan_age += 1
-        fire = self.fire_at(1) if self.has_target(s) else 0
+        fire = self.fire_at(1) if self.fire_ok(s) else 0
         if (self.goal is not None and self.goal[2] == "wait"
                 and max(abs(s.x - self.goal[0]), abs(s.y - self.goal[1])) <= self.GOAL_HOLD_FIRE
                 and not any(o.kind in (1, 2, 3) for o in s.objects)):
@@ -1475,6 +2098,8 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
         perfect.evaluator = ((lambda st_, plans_: agent.evaluate_plans(st_, plans_, fire=False))
                              if GAME_SIM is not None else None)
         perfect.plan_sim = GAME_SIM
+        perfect.path_gap = path_min_gap       # measures the boxes' gap to attacks etc. when looking ahead the move back to the plan
+        perfect.gap_kinds = DODGE_KINDS
         perfect.agent = agent
         perfect.death_arrival = death_arrival
     seq = None
@@ -1648,7 +2273,8 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                             pb = perfect.step(st) if perfect is not None else None
                             # when the game is stopped (e.g. the practice menu is open; the game logic count $10BB0A does not increase),
                             # return at once without lookahead (lookahead in a stopped state is slow, and late replies would overflow MAME's send queue)
-                            lc = ram[0xBB0A:0xBB0C] if ram is not None else None
+                            # when the count from the Lua (st.ticks) is sent, use it (tells whether the game is stopped even after the 999.98 s cap)
+                            lc = st.ticks if st.ticks is not None else (ram[0xBB0A:0xBB0C] if ram is not None else None)
                             # once the in-game time reaches its cap (59999 = 999.98 s) it no longer increases while the game runs: not a stop
                             still = still + 1 if (lc is not None and lc == last_lc and lc != LOGIC_CAP_B) else 0
                             last_lc = lc
@@ -1685,7 +2311,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                     if record_dir:
                         if rec is None:
                             rec = open_rec()
-                        rec.write(st.frame, bits, st.regs, st.ram)
+                        rec.write(st.frame, bits, st.regs, st.ram, st.ticks)
                         if rec.frames >= record_rotate:
                             rec.close(); rec = open_rec()
                     if log and st.frame % 60 == 0:
@@ -1707,12 +2333,14 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
         agent.end_hurt_round()                # also report the hits of a round cut off by disconnecting
         print(f"[agent] normal play: {agent.stats}", file=sys.stderr)
         if perfect is not None and hasattr(perfect, "aim_stats"):
-            print(f"[agent] aim shift: {perfect.aim_stats}", file=sys.stderr)
+            print(f"[agent] aim shift: {perfect.aim_stats}, move recheck: {getattr(perfect, 'move_stats', {})}", file=sys.stderr)
+            print(f"[agent] dodges: {perfect.dodge_stats}, return check: {getattr(perfect, 'return_stats', {})}",
+                  file=sys.stderr)
             print(f"[agent] boss check before plans: checked {getattr(perfect, 'boss_checks', 0)}, "
                   f"did not start {getattr(perfect, 'boss_skips', 0)}", file=sys.stderr)
-            print(f"[agent] reaper check before plans: checked {perfect.death_checks}, did not start {perfect.death_skips}",
-                  file=sys.stderr)
-        print(f"[agent] MAME disconnected (decided {decided}, skipped {skipped}, mid-logic {mid_skips}, errors {errors}, broken {bad})", file=sys.stderr)
+            print(f"[agent] reaper check before plans: checked {perfect.death_checks}, did not start {perfect.death_skips}; "
+                  f"gave up during plans {getattr(perfect, 'death_aborts', 0)}", file=sys.stderr)
+        print(f"[agent] MAME disconnected (decided {decided}, skipped {skipped}, mid-logic {mid_skips}, errors {errors}, broken {bad}, boss-rush frames {agent.boss_frames}, bosses destroyed {agent.boss_kills} / left {agent.boss_escapes}, reaper-center moves {agent.death_center_n}, center holds {agent.center_holds}, emergencies {agent.emergencies}, budget cuts {agent.budget_cuts} / emergency skips {agent.budget_skips})", file=sys.stderr)
         conn.close()
 
 
@@ -1788,6 +2416,10 @@ def main():
                     help="stop firing once at the waiting position (if there are no zako on your field)")
     ap.add_argument("--no-bubble12", action="store_true",
                     help="formation 12: do not check for giving up the perfect when the red bubble remains")
+    ap.add_argument("--safe-spot", action="store_true",
+                    help="turn on moving to a safer position (SAFE_SPOT; off by default): when no attack hits soon but continuing the current movement would come close to attacks, move to a safer nearby position")
+    ap.add_argument("--no-death-run", action="store_true",
+                    help="during a perfect plan, do not give up the plan even if a reaper is predicted to reach the player soon")
     ap.add_argument("--no-death-check", action="store_true",
                     help="before starting a perfect plan, do not check whether a reaper reaches the player during the plan (if it does, the plan is not started)")
     ap.add_argument("--death-log", action="store_true",
@@ -1795,6 +2427,8 @@ def main():
     ap.add_argument("--aim-dry", action="store_true", help=argparse.SUPPRESS)   # for testing: only predict, do not side-step
     ap.add_argument("--no-aim-dodge", action="store_true",
                     help="disable side-stepping just before launch to divert the aim when attacks launching midway through a plan aim at the plan position")
+    ap.add_argument("--no-move-recheck", action="store_true",
+                    help="do not recheck dodges / side-steps / waits during a plan while they run (nor side-steps at the state where they start). When rechecking, the rest of the move is looked ahead every MOVE_RECHECK frames and chosen again if life drops")
     ap.add_argument("--no-dodge", action="store_true",
                     help="disable dodging and returning to the plan. On by default with --rom: when a dangerous object "
                          "approaches midway through a plan, look ahead whether continuing the plan gets hit; if so, dodge in a direction and length allowed by "
@@ -1822,15 +2456,38 @@ def main():
                          "for a reply and otherwise proceeds with the previous input. Rescue candidates not finished are continued on the next frame. "
                          "0 = no limit (for tests where the game waits for replies, with a large PY_TIMEOUT)")
     ap.add_argument("--bomb-frames", type=int, default=None, metavar="N",
-                    help="use a bomb if every direction is predicted to get hit within N frames (default 5; previously 3)")
+                    help="use a bomb if every direction is predicted to get hit within N frames (default 10; previously 5, before that 3)")
     ap.add_argument("--no-skip-display", action="store_true",
                     help="in the lookahead (tss_fastsim), do not skip processing that is only for the screen display (skipping is about 2x faster)")
+    ap.add_argument("--no-c-score", action="store_true",
+                    help="evaluate candidates in Python (score_candidate) instead of inside C (same results; C is faster)")
+    ap.add_argument("--eval-budget", type=float, default=None, metavar="MS",
+                    help="time limit for evaluating candidates in one decision (milliseconds; default 10; 0 = no limit; C evaluation only)")
     ap.add_argument("--no-stop-on-hit", action="store_true",
                     help="do not cut off candidate lookahead at the frame 2P's life drops (cutting off is faster; tss_fastsim only)")
     ap.add_argument("--no-boss-check", action="store_true",
                     help="before starting a perfect plan, do not check whether the boss comes into the plan's path (if it does, the plan is not started)")
     ap.add_argument("--no-mid-logic-skip", action="store_true",
                     help="also think on states that arrive in the middle of the game's logic (during slowdown; the behaviour up to 2026-12-04)")
+    ap.add_argument("--no-death-escape", action="store_true",
+                    help="while a reaper is on the field, do not pick the direction to flee by the time until it reaches the player "
+                         "after the move and the room to the edges (pick only by hits within 24 frames)")
+    ap.add_argument("--no-death-esc-cont", action="store_true",
+                    help="compare the directions to flee from reapers by staying after the candidate move instead of moving on")
+    ap.add_argument("--death-esc-cap", type=int, default=None,
+                    help="with a reaper present, treat every move as equal once the frames until it reaches the player are at least this (default 120; 30 with --no-death-esc-cont)")
+    ap.add_argument("--no-death-center", action="store_true",
+                    help="do not add the move toward the reaper's turning-circle center to the candidates")
+    ap.add_argument("--center-hold", type=int, default=40,
+                    help="once the move toward the reaper's turning-circle center is chosen, keep it until reaching the center, at most this many frames (0 turns it off; default 40)")
+    ap.add_argument("--no-rise-trap", action="store_true",
+                    help="do not avoid being pinned between zako that turn around low and rise (formations 4, 25 etc.) and the top edge")
+    ap.add_argument("--no-boss-prep", action="store_true",
+                    help="do not go under a sent boss while it is still coming in (before it can be hit)")
+    ap.add_argument("--no-boss-rush", action="store_true",
+                    help="do not go under a sent boss and press/release the shot every other frame to destroy it quickly")
+    ap.add_argument("--boss-dist", type=int, default=48,
+                    help="when shooting the boss, stay this many dots below its center (default 48)")
     ap.add_argument("--no-stun-hit", action="store_true",
                     help="in the lookahead, do not count entering knock-back stiffness / stun ($105940 = 5, 6) as a hit (only life loss)")
     ap.add_argument("--no-inv-death", action="store_true",
@@ -1848,8 +2505,11 @@ def main():
     import os
     script_dir = os.path.dirname(os.path.abspath(__file__))
     sys.path.insert(0, script_dir)          # tss_sim.py / tss_record.py go in the same folder
-    global STOP_ON_HIT, SKIP_DISPLAY
+    global STOP_ON_HIT, SKIP_DISPLAY, C_SCORE, EVAL_BUDGET_MS
     STOP_ON_HIT = not a.no_stop_on_hit
+    C_SCORE = not a.no_c_score
+    if a.eval_budget is not None:
+        EVAL_BUDGET_MS = a.eval_budget
     SKIP_DISPLAY = not a.no_skip_display
     if a.rom:
         global GAME_SIM, EVAL_POOL, VALUE_NET, EVAL_SHM
@@ -1924,8 +2584,11 @@ def main():
         PERFECT.LURE = not a.no_lure_after_trigger
         PERFECT.LURE_NEXT = not a.lure_fixed
         PERFECT.AIM_DODGE = not a.no_aim_dodge
+        if a.no_move_recheck:
+            PERFECT.MOVE_RECHECK = 0
         PERFECT.AIM_DRY = a.aim_dry
         PERFECT.DEATH_CHECK = not a.no_death_check
+        PERFECT.DEATH_RUN = not a.no_death_run
         PERFECT.BUBBLE12 = not a.no_bubble12
         PERFECT.GUARD_IN_DEMO = a.guard_in_demo
         PERFECT.SIDE_RULE = set() if a.side_rule in ("none", "") else {int(x) for x in a.side_rule.split(",")}
@@ -1948,6 +2611,16 @@ def main():
     elif a.perfect_demo:
         print("[agent] --perfect-demo needs a plan file", file=sys.stderr)
     Agent.CHASE = not a.no_chase
+    Agent.BOSS_RUSH = not a.no_boss_rush
+    Agent.BOSS_PREP = not a.no_boss_prep
+    Agent.RISE_TRAP = not a.no_rise_trap
+    Agent.BOSS_DIST = a.boss_dist * DOT
+    Agent.SAFE_SPOT = a.safe_spot
+    Agent.DEATH_ESCAPE = not a.no_death_escape
+    Agent.DEATH_ESC_CONT = not a.no_death_esc_cont
+    Agent.DEATH_ESC_CAP = a.death_esc_cap if a.death_esc_cap is not None else (120 if Agent.DEATH_ESC_CONT else 30)
+    Agent.DEATH_CENTER = not a.no_death_center
+    Agent.CENTER_HOLD = a.center_hold
     if a.bomb_frames is not None:
         Agent.DANGER_BOMB = a.bomb_frames
     global STUN_MASH, MID_LOGIC_SKIP, HIT_STATES_REAL, INV_DEATH

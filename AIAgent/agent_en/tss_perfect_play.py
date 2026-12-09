@@ -394,7 +394,14 @@ class PerfectPlayer:
         self.dodge_table = None  # tss_dodge.DodgeTable (times and directions allowed for dodging, per plan)
         self.evaluator = None    # (state, [input sequences]) -> lookahead results (tss_p2_agent.Agent.evaluate_plans; with --rom)
         self.plan_sim = None     # simulator for looking ahead the rest of the plan (tss_p2_agent.GAME_SIM)
-        self.dodging = None      # (direction to press, frame to return to the plan)
+        # (sim, return value of predict_run) -> smallest gap between the player's and objects' boxes (tss_p2_agent.path_min_gap),
+        # and the object kinds to measure
+        self.path_gap = None
+        self.gap_kinds = None
+        # [direction to press, frame the dodge ends, frame to return to the plan (wait in place after the dodge), frames waited so far]
+        self.dodging = None
+        self.verified_wait = 0   # frames to wait after the dodge chosen by _verify_dodges
+        self.return_stats = {"checked": 0, "wait": 0, "unsafe": 0}
         self.n_dodges = 0
         self.safe_until = -1     # known that "continuing the plan does not get hit" up to this frame
         self.dodge_log = None
@@ -403,9 +410,11 @@ class PerfectPlayer:
                              "out_of_time": 0, "carried": 0}
         self.frame_deadline = None   # reply deadline for this frame (time.time(); none if FRAME_BUDGET is None)
         self.rescue_resume = None    # when rescue candidates could not all be checked in time: (key, last t checked, candidate number, time used)
-        self.aim_stats = {"checked": 0, "danger": 0, "shift": 0, "no_shift": 0}
+        self.aim_stats = {"checked": 0, "danger": 0, "shift": 0, "no_shift": 0, "cancelled": 0, "deferred": 0}
+        self.move_stats = {"checked": 0, "stopped": 0}
+        self.move_check_next = -1
         self.death_arrival = None  # tss_p2_agent.death_arrival (reaper arrival prediction)
-        self.death_skips = self.death_checks = 0
+        self.death_skips = self.death_checks = self.death_aborts = 0
         self.boss_skips = self.boss_checks = 0
         try:
             from tss_plan_paths import PlanPaths
@@ -618,7 +627,10 @@ class PerfectPlayer:
 
     def _logic(self, ram, frame):
         """Logic step counter ($10BB0A). After it stops at the cap (LOGIC_CAP, 999.98 s), add the frames since it stopped
-        (before, plan time stopped advancing at the cap and the plan froze)"""
+        (before, plan time stopped advancing at the cap and the plan froze).
+        Uses the count from the Lua (State.ticks; does not stop at the cap) when it is sent (step puts it in cur_ticks)"""
+        if getattr(self, "cur_ticks", None) is not None:
+            return self.cur_ticks & 0xFFFF
         lc = struct.unpack(">H", ram[LOGIC:LOGIC + 2])[0]
         if lc != LOGIC_CAP:
             self.cap_frame = None
@@ -639,6 +651,7 @@ class PerfectPlayer:
         self.lure_wait, self.lure_wait_plan = None, None
         self.dodging, self.n_dodges, self.safe_until, self.dodge_log = None, 0, -1, None
         self.aim_checked, self.pre_dodge = set(), None
+        self.move_check_next = -1
         # formation 12: split by missed bubbles (tss_bubble12.Bubble12). Not used for same-HP formations, which have no bubbles
         self.bubble12 = None
         self.cur_even = self.EVEN_PLANS and bool(ram[S2 + 0x512])
@@ -683,6 +696,7 @@ class PerfectPlayer:
         if ram is None:
             return None
         self.frame_deadline = (time.time() + self.FRAME_BUDGET) if self.FRAME_BUDGET else None
+        self.cur_ticks = getattr(s, "ticks", None)
         self.shim.ram = ram
         in_round = ram[0x5928] != 0 and ram[0x597A] == 1
         ptr = struct.unpack(">I", ram[SCRIPT_PTR:SCRIPT_PTR + 4])[0]
@@ -711,6 +725,15 @@ class PerfectPlayer:
                 self.prev_ptr = ptr
                 return None
             self.last_lives = lives
+            if not self.demo and self.DEATH_RUN and s.deaths and t % self.DEATH_RUN_EVERY == 0:
+                why = self._death_run(s, key, entry, t)
+                if why:
+                    # A reaper reaches the player soon during the plan: give up the plan and leave it to normal play
+                    # (destroy the reaper with a bomb, or run away from it)
+                    self.death_aborts += 1
+                    self._finish(False, f"reaper check at t={t}: {why} — gave up the perfect, back to normal play")
+                    self.prev_ptr = ptr
+                    return None
             if ((not self.demo or self.GUARD_IN_DEMO) and t >= self.STAR_CHECK_T and self.parse_key(key, self.lib["speed"])[0] in self.STAR_FORMS
                     and not ram[S2 + 0x510]):
                 # Special bubble formations (32-39) spawn a star coin together with the formation (except e.g. when another coin is out).
@@ -812,13 +835,40 @@ class PerfectPlayer:
                                     if nw else ""))
                 if self.lure is not None:
                     ctl = self.lure             # from here, treat the move to the edge as the rest of the plan (danger checks and dodging use it too)
+                if (self.dodging is not None and self.MOVE_RECHECK and not self.demo
+                        and t < self.dodging[2] and t >= self.move_check_next):
+                    # while dodging / side-stepping / waiting, every MOVE_RECHECK frames look ahead the rest of the move from the
+                    # current state, and if life drops, stop the move and choose again (2026-12-08 test play 20261208_224930, hit at
+                    # frame 4536: while side-stepping left for 20 frames to divert an attack's aim, another sent attack hit; the move
+                    # was not rechecked. At the state where the side-step started, staying or going right was safe)
+                    act = self._move_recheck(s, key, ctl, t)
+                    if act == "stop":
+                        self._finish(False, f"the side-step would be hit at t={t}, and the plan cannot go on safely: back to dodging"
+                                            + (f" (after {self.n_dodges} dodges)" if self.n_dodges else ""))
+                        self.prev_ptr = ptr
+                        return None
+                    if act is not None and act != "continue":
+                        dir_, k = act
+                        w = self.verified_wait if self.verified_wait else 0
+                        self.verified_wait = 0
+                        self.dodging = [dir_, t + k, t + k + w, w]
+                        self.n_dodges += 1
+                        return dir_
                 if self.dodging is not None:
-                    # while dodging: keep pressing the chosen direction (no shots). Return to the plan when done
-                    dir_, until = self.dodging
+                    # while dodging: keep pressing the chosen direction (no shots), then wait in place for the chosen frames.
+                    # When done, look ahead the move back to the plan; if it gets hit or grazes an attack, wait a little longer first
+                    dir_, until, back, waited = self.dodging
                     if t < until:
                         return dir_
+                    if t < back:
+                        return 0
+                    w = self._return_wait(s, key, ctl, t, waited) if self.RETURN_CHECK and not self.demo else 0
+                    if w:
+                        self.dodging = [0, t, t + w, waited + w]
+                        return 0
                     self.dodging = None
-                    self.log(f"[perfect] formation {key}: t={t} back to the plan")
+                    self.log(f"[perfect] formation {key}: t={t} back to the plan"
+                             + (f" (after waiting {waited} frames)" if waited else ""))
                 if not self.demo and self.AIM_DODGE:
                     # attacks launching midway through the plan: if they will come down aimed at the plan position, side-step just before launch to divert the aim
                     try:
@@ -831,12 +881,22 @@ class PerfectPlayer:
                             self.pre_dodge = None
                             if t <= a_ + 2:
                                 from tss_dodge import DIR_NAME
-                                self.log(f"[perfect] formation {key}: t={t} {why_}: shift {DIR_NAME.get(dir_, dir_)} for {k_} frames, "
-                                         f"then back to the plan")
-                                self.dodging = (dir_, t + k_)
-                                self.n_dodges += 1
-                                self.aim_stats["shift"] += 1
-                                return dir_
+                                if self.MOVE_RECHECK and self._shift_hits_now(s, ctl, t, dir_, k_):
+                                    # recheck from the current position at the state where the side-step starts; if it would lose
+                                    # life, keep the plan without side-stepping (the check when the side-step was chosen assumes the
+                                    # planned moves until then; a late reply can move the ship off the plan, and a side-step that was
+                                    # safe can then be hit. The 2026-12-08 hit)
+                                    self.aim_stats["cancelled"] += 1
+                                    self.log(f"[perfect] formation {key}: t={t} {why_}: shifting {DIR_NAME.get(dir_, dir_)} now "
+                                             f"would be hit: keep the plan")
+                                else:
+                                    self.log(f"[perfect] formation {key}: t={t} {why_}: shift {DIR_NAME.get(dir_, dir_)} for {k_} frames, "
+                                             f"then back to the plan")
+                                    self.dodging = [dir_, t + k_, t + k_, 0]
+                                    self.move_check_next = t + self.MOVE_RECHECK
+                                    self.n_dodges += 1
+                                    self.aim_stats["shift"] += 1
+                                    return dir_
                 if (not self.demo or self.GUARD_IN_DEMO) and self.ZAKO_GUARD and self.parse_key(key, self.lib["speed"])[0] in self.ZAKO_GUARD \
                         and self._zako_near(s):
                     # formations prone to zako contact: when zako are near, look ahead whether continuing the plan gets hit,
@@ -848,7 +908,9 @@ class PerfectPlayer:
                         return None
                     if act != "continue":
                         dir_, k = act
-                        self.dodging = (dir_, t + k)
+                        w = self.verified_wait if self.verified_wait else 0
+                        self.verified_wait = 0
+                        self.dodging = [dir_, t + k, t + k + w, w]
                         self.n_dodges += 1
                         return dir_
                 if not self.demo and self._danger(s):
@@ -861,7 +923,9 @@ class PerfectPlayer:
                         return None
                     if act != "continue":
                         dir_, k = act
-                        self.dodging = (dir_, t + k)
+                        w = self.verified_wait if self.verified_wait else 0
+                        self.verified_wait = 0
+                        self.dodging = [dir_, t + k, t + k + w, w]
                         self.n_dodges += 1
                         return dir_
                 if self.bubble12 is not None and not self.demo:
@@ -1573,6 +1637,44 @@ class PerfectPlayer:
         t, slot = min(hits)
         return f"a reaper (slot {slot}) would reach the player at t={t} {how} (the formation ends at t={t_end})"
 
+    # Reaper (during a plan): a reaper that did not reach the player when the plan started can still reach it mid-plan, e.g. a new
+    # reaper appears, or the path shifts after a dodge (2026-12-07 test: in the 31/1 plan the player dodged at t=84, went back to
+    # the plan and was caught by a reaper at t=111. During a plan, normal play's reaper handling (bombs, escape direction) does not run).
+    # Every DEATH_RUN_EVERY frames, predict the reapers assuming the player moves from its current position along the rest of the
+    # plan's path (approaching it as in _death_check); if one reaches the player within DEATH_RUN_SOON frames, give up the plan
+    # (--no-death-run turns this off)
+    DEATH_RUN = True
+    DEATH_RUN_EVERY = 4
+    DEATH_RUN_SOON = 45
+    DEATH_RUN_MARGIN = 4 * DOT
+
+    def _death_run(self, s, key, entry, t):
+        """During a plan: a description string if a reaper reaches the player within DEATH_RUN_SOON frames, else None"""
+        if self.death_arrival is None:
+            return None
+        pp = self.plan_paths.get(key, entry, self.lib["plans"].get(key, [])) if self.plan_paths is not None else None
+        x0, y0 = s.x, s.y
+        if pp is not None:
+            at = pp[1]
+            v = self.cur_speed(s.ram)
+
+            def me_at(u, _at=at):
+                tx, ty = _at(t + u)
+                lim = v * u
+                return x0 + max(-lim, min(lim, tx - x0)), y0 + max(-lim, min(lim, ty - y0))
+            how = "along the rest of the plan's path"
+        else:
+            me_at = (lambda u: (x0, y0))
+            how = "staying here (no path)"
+        ag = self.agent
+        info = self.death_arrival(s, self.DEATH_RUN_SOON, me_path=me_at, margin=self.DEATH_RUN_MARGIN,
+                                  freeze=(ag.freeze_left if ag is not None else 0))
+        hits = [(r["hit_t"], r["slot"]) for r in info if r["hit_t"] is not None]
+        if not hits:
+            return None
+        u, slot = min(hits)
+        return f"a reaper (slot {slot}) would reach the player in {u} frames {how}"
+
     # Boss: before starting a plan, look ahead whether the boss body (kind 20) or damageable parts (21) come near the player when moving as planned
     # (2026-12-04 test play: the next formation's waiting position was in the path of a boss coming straight down; the plan was started
     # as is, and the player hit the boss). Only checked when the boss is on your field. Player movement is the plan controller
@@ -1650,18 +1752,82 @@ class PerfectPlayer:
     AIM_GAIN = 6 * DOT         # only use diversions that gain at least this much distance
     AIM_DIRS = (4, 8, 5, 9)    # left, right, up-left, up-right
 
+    # rechecking dodges / side-steps / waits while they run (every MOVE_RECHECK frames; 0 disables; --no-move-recheck):
+    # look ahead the rest of the move + MOVE_RECHECK_TAIL frames from the current state, and if life drops, stop the move and
+    # choose again with _dodge_decision (continue the plan / another dodge / give up the plan for normal dodging).
+    # Side-steps diverting an attack's aim (AIM_DODGE) are also rechecked at the state where they start: if life drops either
+    # when side-stepping right now or when the reply is MOVE_START_LAG frames late, do not side-step.
+    # Checked every frame (at the 2026-12-08 hit, checking every 3 frames found the hit only one frame before it, too late)
+    MOVE_RECHECK = 1
+    MOVE_RECHECK_TAIL = 4
+    MOVE_START_LAG = 2
+    # at most AIM_PER_FRAME aim checks (_aim_plan) per frame. When less than AIM_MIN_LEFT seconds of this frame's time
+    # (FRAME_BUDGET) remain, leave it for the next frame (the 2026-12-08 hit: the end-of-dodge check, checks of two attacks and
+    # the plan check came in the same frame, and the reply was 2 frames late)
+    AIM_PER_FRAME = 1
+    AIM_MIN_LEFT = 0.015
+
+    def _shift_hits_now(self, s, ctl, t, d, k):
+        """whether life drops when pressing d for k frames from now (plan frame t) and then going back to the plan
+        (also checks the case where the reply is MOVE_START_LAG frames late and the ship follows the plan meanwhile)"""
+        if self.plan_sim is None or s.regs is None:
+            return False
+        try:
+            lead = self._plan_inputs(s, ctl, t, self.MOVE_START_LAG) if self.MOVE_START_LAG else []
+            for pre in ([d] * k, list(lead) + [d] * k):
+                if self._return_run(s, ctl, t, pre, len(pre) + self.MOVE_RECHECK_TAIL)[0]:
+                    return True
+                if not self.MOVE_START_LAG:
+                    break
+        except Exception as e:
+            self.log(f"[perfect] shift check failed ({e})")
+        return False
+
+    def _move_recheck(self, s, key, ctl, t):
+        """recheck while dodging / side-stepping / waiting. None to keep going. If life drops, stop the move and return
+        _dodge_decision's answer ("continue" / (direction, k)), or "stop" when giving up the plan"""
+        if self.plan_sim is None or s.regs is None:
+            return None
+        self.move_check_next = t + self.MOVE_RECHECK
+        dir_, until, back, waited = self.dodging
+        pre = [dir_] * max(0, until - t) + [0] * max(0, back - max(t, until))
+        self.move_stats["checked"] += 1
+        try:
+            hurt = self._return_run(s, ctl, t, pre, len(pre) + self.MOVE_RECHECK_TAIL)[0]
+        except Exception as e:
+            self.log(f"[perfect] move check failed ({e})")
+            return None
+        if not hurt:
+            return None
+        from tss_dodge import DIR_NAME
+        self.move_stats["stopped"] += 1
+        what = f"{DIR_NAME.get(dir_, dir_)} for {until - t} more frames" if t < until else f"waiting {back - t} more frames"
+        self.log(f"[perfect] formation {key}: t={t} the current move ({what}) would be hit: stop it and choose again")
+        self.dodging = None
+        self.safe_until = -1
+        act = self._dodge_decision(s, key, ctl, t, why="a hit ahead on the current move")
+        return "stop" if act is None else act
+
     def _aim_check(self, s, key, ctl, t):
         ag = self.agent
         if ag is None or self.plan_sim is None or s.regs is None or self.dodge_table is None or self.pre_dodge is not None:
             return
+        if self.AIM_PER_FRAME and self._time_left() < self.AIM_MIN_LEFT:
+            self.aim_stats["deferred"] += 1
+            return
+        n_checked = 0
         for slot, a in list(ag.att_track.items()):
             if slot in self.aim_checked or a["launch"] is not None or a["appear"] is None:
                 continue
+            if self.AIM_PER_FRAME and n_checked >= self.AIM_PER_FRAME:
+                self.aim_stats["deferred"] += 1
+                return
             self.aim_checked.add(slot)
             lin = a["appear"] + ag.LAUNCH_WAIT - ag.logic_t          # until launch (game logic runs)
             if lin < 11:
                 continue                                              # no time to side-step
             self.aim_stats["checked"] += 1
+            n_checked += 1
             r = self._aim_plan(s, key, ctl, t, slot, lin)
             if r is not None:
                 a["aim"] = "dry" if self.AIM_DRY else "shifted"
@@ -1757,7 +1923,9 @@ class PerfectPlayer:
     # (MAME test 2026-12-02: after --prep made plans start near the waiting position, hits from touching zako at the shifted position increased)
     AIM_SAFE_CHECK = True
     SHIFT_CONTACT = 7 * DOT    # while shifted until a while after returning, consider it touching if closer than this to a formation zako center
-    SHIFT_AFTER = 12           # also check this many frames after returning
+    # also check this many frames after returning. 12 -> 24 (replay of the 2026-12-06 match against 1.2.1: after shifting or dodging,
+    # the player went back to the plan and, just after the checked range, moved under a falling attack and was hit)
+    SHIFT_AFTER = 24
     # When replies are late, the side-step input stays for a few frames (2026-12-03 test play: after shifting toward a column of zako,
     # the return was delayed by late replies and the player touched a zako). Also check with the same criterion with the shift extended by SHIFT_LAG frames
     SHIFT_LAG = 4
@@ -1820,6 +1988,7 @@ class PerfectPlayer:
 
     def _dodge_decision(self, s, key, ctl, t, why="danger"):
         """When a dangerous object is near: "continue" (continuing the plan does not get hit) / (direction, k) (dodge) / None (abandon the plan)"""
+        self.verified_wait = 0
         if t <= self.safe_until:
             return "continue"
         allowed = self.dodge_table.allowed(key, t, self.active[1] if self.active else None) if self.dodge_table else []
@@ -1906,51 +2075,117 @@ class PerfectPlayer:
         return (d, k)
 
     DODGE_VERIFY = True
-    DODGE_TAIL = 16            # after dodging and returning to the plan, also confirm no hit for this many frames
+    # after dodging and returning to the plan, also confirm no hit for this many frames. 16 -> 32 (same reason as SHIFT_AFTER).
+    # Besides life not dropping, the boxes' gap over this whole range must be larger than CONTINUE_GAP (no grazing)
+    DODGE_TAIL = 32
+    # Check before returning to the plan (RETURN_CHECK): when a dodge ends, look ahead the move back to the plan for RETURN_LOOK
+    # frames. If life drops, or the boxes' gap becomes CONTINUE_GAP or less (crossing an attack's path, moving under a falling
+    # attack), try waiting in place for RETURN_WAITS frames before returning, in order, and wait if one is safe (at most
+    # RETURN_WAIT_MAX frames in total per dodge). The plan controllers head straight to the plan's next position at full speed and do
+    # not avoid attacks (2026-12-06 replay: after dodging right, going back left passed 11 dots from an attack, then stopped right
+    # under another attack to shoot and was hit). When choosing a dodge (_verify_dodges), if no dodge is safe returning right away,
+    # dodges that wait before returning are also tried
+    RETURN_CHECK = True
+    RETURN_LOOK = 32
+    RETURN_WAITS = (6, 12, 18)
+    RETURN_WAIT_MAX = 24
     RESCUE_SKIP_NEAR = 6       # if following the plan hits within this many frames, do not do the rescue lookahead
 
-    def _verify_dodges(self, s, ctl, t, dodges, key):
-        """Of dodges (best first), look ahead the dodge-and-return movement for k + DODGE_TAIL frames, and return one that loses no life
-        and whose box gap in the first DODGE_H frames is larger than CONTINUE_GAP (as (evaluation, (d, k)); None if none).
-        After the per-frame time (FRAME_BUDGET) has passed, check no more (the first one is always checked)"""
+    def _return_run(self, s, ctl, t, pre, n):
+        """From now (frame t of the plan), give the inputs pre (dodge, wait), then look ahead the move back to the plan for n frames.
+        (whether life dropped, smallest gap between boxes (None without path_gap), the inputs given)"""
         from tss_dodge import clone_controller
         sim = self.plan_sim
         life0 = s.ram[LIFE]
-        H = self.DODGE_H
-        for n_, (d, k) in enumerate(dodges):
-            if n_ > 0 and self._time_left() <= 0.003:
-                self.dodge_stats["verify_timeout"] = self.dodge_stats.get("verify_timeout", 0) + 1
-                break
-            c = clone_controller(ctl)
-            c.sim = sim
-            out = []
-            hurt = [False]
+        c = clone_controller(ctl)
+        c.sim = sim
+        out = []
+        hurt = [False]
 
-            def inp(i, d=d, k=k, c=c, out=out, hurt=hurt):
-                tt = t + i - 1
-                if i > 1 and bytes(sim.u.mem_read(0x100000 + LIFE, 1))[0] < life0:
-                    hurt[0] = True
-                    raise _LureStop()
-                if tt < t + k:
-                    b = d
-                else:
-                    b = plan_bits(c, tt)[0]
-                out.append(b)
-                return b
-            try:
-                sim.predict_run(s.ram, s.regs, k + self.DODGE_TAIL, p2_input=inp)
-                if bytes(sim.u.mem_read(0x100000 + LIFE, 1))[0] < life0:
-                    hurt[0] = True
-            except _LureStop:
-                pass
-            if hurt[0]:
-                self.dodge_stats["verify_hit"] = self.dodge_stats.get("verify_hit", 0) + 1
-                continue
-            seq = (out + [0] * H)[:H]
-            ev = self.evaluator(s, [seq])[0]
-            if ev[6] > H and ev[1] > self.CONTINUE_GAP:
-                return ((ev[0], ev[1], -k), (d, k))
-            self.dodge_stats["verify_close"] = self.dodge_stats.get("verify_close", 0) + 1
+        def inp(i):
+            tt = t + i - 1
+            if i > 1 and bytes(sim.u.mem_read(0x100000 + LIFE, 1))[0] < life0:
+                hurt[0] = True
+                raise _LureStop()
+            b = pre[i - 1] if i - 1 < len(pre) else plan_bits(c, tt)[0]
+            out.append(b)
+            return b
+        frames = None
+        try:
+            frames = sim.predict_run(s.ram, s.regs, n, kinds=self.gap_kinds, p2_input=inp)
+            if bytes(sim.u.mem_read(0x100000 + LIFE, 1))[0] < life0:
+                hurt[0] = True
+        except _LureStop:
+            pass
+        gap = None
+        if not hurt[0] and frames is not None and self.path_gap is not None:
+            gap = self.path_gap(sim, frames)
+        return hurt[0], gap, out
+
+    def _return_safe(self, hurt, gap):
+        return not hurt and (gap is None or gap > self.CONTINUE_GAP)
+
+    def _return_wait(self, s, key, ctl, t, waited):
+        """When a dodge ends: 0 if returning to the plan right away is fine, else the frames to wait in place (see RETURN_CHECK)"""
+        if self.plan_sim is None or s.regs is None:
+            return 0
+        self.return_stats["checked"] += 1
+        try:
+            hurt, gap, _ = self._return_run(s, ctl, t, [], self.RETURN_LOOK)
+            if self._return_safe(hurt, gap):
+                return 0
+            why = "would be hit" if hurt else f"would come within {gap / DOT:.1f} dots of an object"
+            for w in self.RETURN_WAITS:
+                if waited + w > self.RETURN_WAIT_MAX or self._time_left() <= 0.003:
+                    break
+                hurt_w, gap_w, _ = self._return_run(s, ctl, t, [0] * w, w + self.RETURN_LOOK)
+                if self._return_safe(hurt_w, gap_w):
+                    self.return_stats["wait"] += 1
+                    self.log(f"[perfect] formation {key}: t={t} going back to the plan now {why}: "
+                             f"wait {w} frames here first")
+                    return w
+        except Exception as e:
+            self.log(f"[perfect] return check failed ({e})")
+            return 0
+        self.return_stats["unsafe"] += 1
+        self.log(f"[perfect] formation {key}: t={t} going back to the plan now {why}, and waiting does not help: go back")
+        return 0
+
+    def _verify_dodges(self, s, ctl, t, dodges, key):
+        """Of dodges (best first), look ahead dodging and returning to the plan for k + DODGE_TAIL frames, and return one where life
+        does not drop, the boxes' gap over that range is larger than CONTINUE_GAP, and the gap over the first DODGE_H frames is also
+        larger than CONTINUE_GAP (as (score, (d, k)); None if none). If returning right away fails, also try waiting RETURN_WAITS
+        frames after the dodge before returning, and put the chosen wait in self.verified_wait.
+        Stop checking once the per-frame time (FRAME_BUDGET) is used up (the first one is always checked)"""
+        H = self.DODGE_H
+        self.verified_wait = 0
+        waits = (0,) + (tuple(self.RETURN_WAITS) if self.RETURN_CHECK else ())
+        n_ = 0
+        for d, k in dodges:
+            for w in waits:
+                if n_ > 0 and self._time_left() <= 0.003:
+                    self.dodge_stats["verify_timeout"] = self.dodge_stats.get("verify_timeout", 0) + 1
+                    return None
+                if w > self.RETURN_WAIT_MAX:
+                    break
+                n_ += 1
+                hurt, gap, out = self._return_run(s, ctl, t, [d] * k + [0] * w, k + w + self.DODGE_TAIL)
+                if hurt:
+                    self.dodge_stats["verify_hit"] = self.dodge_stats.get("verify_hit", 0) + 1
+                    continue
+                if not self._return_safe(hurt, gap):
+                    self.dodge_stats["verify_graze"] = self.dodge_stats.get("verify_graze", 0) + 1
+                    continue
+                seq = (out + [0] * H)[:H]
+                ev = self.evaluator(s, [seq])[0]
+                if ev[6] > H and ev[1] > self.CONTINUE_GAP:
+                    self.verified_wait = w
+                    if w:
+                        self.dodge_stats["verify_wait"] = self.dodge_stats.get("verify_wait", 0) + 1
+                        self.log(f"[perfect] formation {key}: t={t} going back right after the dodge is not safe: "
+                                 f"wait {w} frames after it")
+                    return ((ev[0], ev[1], -k), (d, k))
+                self.dodge_stats["verify_close"] = self.dodge_stats.get("verify_close", 0) + 1
         return None
 
     # Rescue before aborting: when the short-range (DODGE_H frames) lookahead shows "continuing the plan gets hit, and the dodge table's dodges do not work either",

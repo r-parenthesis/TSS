@@ -34,6 +34,11 @@ does not give a working agent (`tss_speeds.py` and others are missing).
    ```
 
    If `reference: 96/96 match` and `OK` are shown, it works correctly (same results as computed with the Linux version).
+   It also checks that the version that skips the display routines (`skip display`), the way the agent passes inputs
+   (`fast inputs`) and the lookahead that stops at a hit (`stop on hit`) each give the same results. When a result differs
+   from the reference, the differing parts are shown (`objects` (object lists), `path` (player positions), `boxes` (the
+   record of hitboxes etc.), `ram`, `regs`). After changing the recorded values, rebuild the reference file with
+   `--make-reference` (it was rebuilt on 2026-12-08 to include the player state `pstate` added to the record).
    If unicorn is also installed, `--unicorn` also compares with the unicorn version.
 
 3. When the agent starts, it uses the fast version automatically (`[agent] lookahead: tss_fastsim.FastSim` is shown at startup).
@@ -97,5 +102,15 @@ does not give a working agent (`tss_speeds.py` and others are missing).
     In the ROM, `$108290`-`$10829D` is read only by the display routines and debug display.
   - `check_fastsim.py` compares the version without skipping against the reference file (which includes the whole RAM), and checks that the skipping version
     gives the same lookahead results as the non-skipping one (`skip display: 96/96 same results`).
+- **Evaluating candidates together** (`score_plans`; 2026-12-08): the same calculation as the agent's candidate evaluation
+  (`tss_p2_agent.score_candidate`) is done inside C on each lookahead frame, and only the results are returned (the record is not
+  turned into Python values). Candidates with the same inputs for the first frames can run that part once and continue (`share`),
+  and a time limit (`budget`) can be given. The `score` line of `check_fastsim.py` checks that the results are the same
+  (perfect/README_perfect.md, "Evaluating candidates in C, with a time limit").
+- **Inlined memory access** (2026-12-08): memory reads and writes inside the CPU code use `fastsim_src/fs_mem.h`
+  (the mapping table is a fixed array, 2 / 4 bytes are read and written at once, and the address mask is a constant).
+  Host instructions dropped by about 11% and one lookahead got about 7% faster (Linux gcc; median of 30 alternating runs each,
+  because timings vary a lot). The results are unchanged (969 checks: 9 directions x 24 frames from 67 states, 400 frames of
+  random input, the per-frame call mode and lookahead from a broken state, including the whole RAM, registers and fault counts).
 - Musashi has one CPU per process. Several `FastSim` objects can be created in one process, but they do not run in parallel
   (to run in parallel, use separate processes with `--workers` as before).

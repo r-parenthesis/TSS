@@ -46,10 +46,10 @@ typedef struct {
 } Core;
 
 /* ---- 実行中の状態（Musashi のコールバックから使う） ---- */
-static uint8_t *g_mem = NULL;
+uint8_t *g_mem = NULL;
 static const uint8_t *g_mapped = NULL;
-static const uint8_t *g_readonly = NULL;
-static long long *g_rom_writes = NULL;
+const uint8_t *g_readonly = NULL;
+long long *g_rom_writes = NULL;
 static int g_fault = 0;
 static int g_mode = MODE_IDLE;
 static int g_stop = 0;
@@ -70,12 +70,17 @@ static int r_kinds_all;
 static int r_prev[3];
 static int r_pyerr;
 static int r_stop_life;               /* 0 以上なら、2P の体力（$10D014）がこれより減ったフレームを記録したところで止める */
+static int r_nrec;                    /* この run / 続きで記録したフレームの数 */
+static int r_skip_rec;                /* 続きから始めるとき: 最初の区切りでは記録しない（止まる前に記録済み） */
+static int r_score;                   /* 1: 記録の代わりに、候補の評価（score_frame）を行う */
 /* 入力: 関数なら毎フレーム呼ぶ。整数の並びなら最初に配列に写す。整数ならずっと同じ値 */
 typedef struct { PyObject *fn; int kind; int konst; int n; int *seq; } Input;   /* kind: 0 なし 1 関数 2 並び 3 定数 */
 static Input r_in[3];
 
-static inline int mapped(unsigned int a) { return g_mapped[(a & 0xFFFFFF) >> PAGE_SHIFT]; }
+uint8_t g_mapped_tab[NPAGES];            /* 今の Core の mapped の写し（fs_mem.h の読み書きが使う） */
+static inline int mapped(unsigned int a) { return g_mapped_tab[(a & 0xFFFFFF) >> PAGE_SHIFT]; }
 static inline void fault(void) { g_fault = 1; g_stop = 1; m68k_end_timeslice(); }
+void fs_fault(void) { fault(); }   /* fs_mem.h（CPU の処理の中の読み書き）から */
 /* ROM の領域への書き込みは捨てる（実機と同じ）。捨てたら 1 */
 static inline int rom_write(unsigned int a) {
     if (!g_readonly[(a & 0xFFFFFF) >> PAGE_SHIFT]) return 0;
@@ -130,18 +135,26 @@ static inline void wr32(uint8_t *m, unsigned a, unsigned v) {
     wr8(m, a, v >> 24); wr8(m, a + 1, v >> 16); wr8(m, a + 2, v >> 8); wr8(m, a + 3, v);
 }
 
-/* 物体の当たり判定の箱（tss_sim.GameSim.hitbox と同じ計算）。なければ Py_None */
-static PyObject *hitbox_obj(const uint8_t *m, const uint8_t *mp, unsigned obj) {
+/* 物体の当たり判定の箱（tss_sim.GameSim.hitbox と同じ計算）を b に入れる（ylo, yhi, xlo, xhi）。なければ 0 を返す */
+static int hitbox_vals(const uint8_t *m, const uint8_t *mp, unsigned obj, int b[4]) {
     unsigned fid = rd16(m, obj + 0x08);
     unsigned p = rd32(m, 0x040000 + fid);
-    if (p < 8 || p >= 0x300000) Py_RETURN_NONE;
+    if (p < 8 || p >= 0x300000) return 0;
     unsigned q = p - 8;
-    if (!mp[(q & 0xFFFFFF) >> PAGE_SHIFT] || !mp[((q + 7) & 0xFFFFFF) >> PAGE_SHIFT]) Py_RETURN_NONE;
+    if (!mp[(q & 0xFFFFFF) >> PAGE_SHIFT] || !mp[((q + 7) & 0xFFFFFF) >> PAGE_SHIFT]) return 0;
     int f8 = (int16_t)rd16(m, q), f6 = (int16_t)rd16(m, q + 2), f4 = (int16_t)rd16(m, q + 4), f2 = (int16_t)rd16(m, q + 6);
-    if (!f2 && !f4 && !f6 && !f8) Py_RETURN_NONE;
+    if (!f2 && !f4 && !f6 && !f8) return 0;
     int y1 = -f2, y2 = -f6, x1, x2;
     if (rd8(m, obj + 0x21) >= 0x80) { x1 = -f8; x2 = -f4; } else { x1 = f4; x2 = f8; }
-    return Py_BuildValue("(iiii)", y1 < y2 ? y1 : y2, y1 < y2 ? y2 : y1, x1 < x2 ? x1 : x2, x1 < x2 ? x2 : x1);
+    b[0] = y1 < y2 ? y1 : y2; b[1] = y1 < y2 ? y2 : y1; b[2] = x1 < x2 ? x1 : x2; b[3] = x1 < x2 ? x2 : x1;
+    return 1;
+}
+
+/* 物体の当たり判定の箱。なければ Py_None */
+static PyObject *hitbox_obj(const uint8_t *m, const uint8_t *mp, unsigned obj) {
+    int b[4];
+    if (!hitbox_vals(m, mp, obj, b)) Py_RETURN_NONE;
+    return Py_BuildValue("(iiii)", b[0], b[1], b[2], b[3]);
 }
 
 /* 2P 側のフィールドの物体 [(slot, kind, x, y, hp), ...] */
@@ -202,6 +215,90 @@ static int record_frame(void) {
     }
     Py_DECREF(objs);
     return 0;
+}
+
+/* ---- 候補の評価（tss_p2_agent.score_candidate と同じ計算を、フレームごとに C で行う。2026-12-08） ----
+   記録（物体の一覧・自機の位置・箱など）を Python の値として作らずに、最初に当たるフレーム・最小のすき間・
+   ボムコイン・本当に体力が減るフレーム・最後の位置を、フレームごとにまとめていく */
+typedef struct {
+    int frames;                       /* 評価したフレームの数（score_candidate の t + 1） */
+    int first_hit, min_gap, real_hit;
+    int bomb_gain, wasted, has_coin_dist, coin_dist;
+    int prev_coin, pcx, pcy, pcs;     /* 前のフレームのボムコイン（ボムの面のときだけ。位置と状態） */
+    int lastx, lasty;
+} Score;
+static Score r_sc;
+static struct {
+    int n, margin, safe_gap, me_box[4], obj_box[4], st_hit, nhit, hit[16], field[4], wasted_dist, bombs0, life0;
+} r_sp;
+
+static inline int imax(int a, int b) { return a > b ? a : b; }
+static inline int iabs(int a) { return a < 0 ? -a : a; }
+/* 2 つの箱のすき間（tss_p2_agent._gap と同じ） */
+static inline int box_gap(int ax, int ay, const int *ab, int bx, int by, const int *bb) {
+    int gx = imax(bx + bb[2] - (ax + ab[3]), ax + ab[2] - (bx + bb[3]));
+    int gy = imax(by + bb[0] - (ay + ab[1]), ay + ab[0] - (by + bb[1]));
+    return imax(gx, gy);
+}
+
+static void score_reset(void) {
+    memset(&r_sc, 0, sizeof(r_sc));
+    r_sc.first_hit = r_sp.n + 1; r_sc.real_hit = r_sp.n + 1; r_sc.min_gap = r_sp.safe_gap;
+}
+
+/* 1 フレーム分の評価（score_candidate の 3 つのループの、そのフレームの分） */
+static void score_frame(void) {
+    const uint8_t *m = g_mem;
+    int t = r_sc.frames;
+    int mx = (int)rd16(m, P2_PLAYER + 2), my = (int)rd16(m, P2_PLAYER);
+    int mb[4], ob[4];
+    if (!hitbox_vals(m, g_mapped, P2_PLAYER, mb)) memcpy(mb, r_sp.me_box, sizeof(mb));
+    for (int i = 0; i < 30; i++) {
+        unsigned o = P2_FIELD + i * 0x100;
+        if (!m[o + 0x28] || !(r_kinds_all || r_kinds[m[o + 0x7B]])) continue;
+        if (!hitbox_vals(m, g_mapped, o, ob)) memcpy(ob, r_sp.obj_box, sizeof(ob));
+        int g = box_gap(mx, my, mb, (int)rd16(m, o + 2), (int)rd16(m, o), ob);
+        if (g < r_sc.min_gap) r_sc.min_gap = g;
+        if (g <= r_sp.margin && r_sc.first_hit > t + 1) r_sc.first_hit = t + 1;
+    }
+    if (r_sp.bombs0 < 8) {            /* ボムコイン */
+        if (m[0x10D021] > r_sp.bombs0) r_sc.bomb_gain = 1;
+        unsigned o = P2_FIELD + 31 * 0x100;
+        int bomb_face = m[o + 0x28] && m[o + 0x63] == 1;
+        int cx = (int)rd16(m, o + 2), cy = (int)rd16(m, o);
+        if (bomb_face) {
+            int d = imax(iabs(cx - mx), iabs(cy - my));
+            if (!r_sc.has_coin_dist || d < r_sc.coin_dist) r_sc.coin_dist = d;
+            r_sc.has_coin_dist = 1;
+        } else if (r_sc.prev_coin && r_sc.pcs == 1 && !r_sc.bomb_gain) {
+            if (imax(iabs(r_sc.pcx - mx), iabs(r_sc.pcy - my)) < r_sp.wasted_dist) r_sc.wasted = 1;
+        }
+        r_sc.prev_coin = bomb_face;
+        if (bomb_face) { r_sc.pcx = cx; r_sc.pcy = cy; r_sc.pcs = m[o + 0x40]; }
+    }
+    if (r_sc.real_hit == r_sp.n + 1) {
+        int hit = m[0x10D014] < r_sp.life0;
+        if (!hit && r_sp.st_hit)
+            for (int i = 0; i < r_sp.nhit; i++) if (m[0x105940] == r_sp.hit[i]) { hit = 1; break; }
+        if (hit) r_sc.real_hit = t + 1;
+    }
+    r_sc.lastx = mx; r_sc.lasty = my;
+    r_sc.frames++;
+}
+
+/* 評価の結果（score_candidate と同じ形。評価（学習済み）は 0.0） */
+static PyObject *score_result(void) {
+    int room = 0;
+    if (r_sc.frames) {
+        int x = r_sc.lastx, y = r_sc.lasty;
+        room = x - r_sp.field[0];
+        if (r_sp.field[1] - x < room) room = r_sp.field[1] - x;
+        if (y - r_sp.field[2] < room) room = y - r_sp.field[2];
+        if (r_sp.field[3] - y < room) room = r_sp.field[3] - y;
+    }
+    int coin_dist = (r_sp.bombs0 < 8 && r_sc.has_coin_dist) ? r_sc.coin_dist : 0;
+    return Py_BuildValue("(iiNNidii)", r_sc.first_hit, r_sc.min_gap, PyBool_FromLong(r_sc.bomb_gain),
+                         PyBool_FromLong(r_sc.wasted), coin_dist, 0.0, r_sc.real_hit, room);
 }
 
 /* 入力の関数を呼ぶ（None なら 0。整数の並びなら t-1 番目） */
@@ -287,14 +384,21 @@ int fs_illg(int opcode) {
         if (pc == FRAME_WAIT) {
             /* 元の命令: $492A cmp.w $206(a6),d0 / $492E beq.b $492A。フレームの数（$108204）を進めると必ず抜けるので、
                フレームの処理をしてから $4930 へ進む（次の addq.b が条件コードをすべて書き換えるので、cmp を省いても同じ） */
-            if (r_t > 0 || !r_first) {
+            if (r_skip_rec) {
+                r_skip_rec = 0;             /* 続きから: このフレームは止まる前に記録した */
+            } else if (r_t > 0 || !r_first) {
+                if (r_score) {
+                    score_frame();
+                } else {
 #ifdef FS_PROFILE
-                double t0 = now_s(); int rr = record_frame(); t_rec += now_s() - t0; n_frames++;
+                    double t0 = now_s(); int rr = record_frame(); t_rec += now_s() - t0; n_frames++;
 #else
-                int rr = record_frame();
+                    int rr = record_frame();
 #endif
-                if (rr < 0) { r_pyerr = 1; stop_at(pc); return 1; }
-                if (PyList_GET_SIZE(r_out) >= r_frames) { stop_at(pc); return 1; }
+                    if (rr < 0) { r_pyerr = 1; stop_at(pc); return 1; }
+                }
+                r_nrec++;
+                if (r_nrec >= r_frames) { stop_at(pc); return 1; }
                 if (r_stop_life >= 0 && g_mem[0x10D014] < r_stop_life) { stop_at(pc); return 1; }
             }
             r_first = 0;
@@ -335,6 +439,7 @@ static void activate(Core *self) {
     if (g_cur == self) return;
     if (g_cur) m68k_get_context(g_cur->ctx);
     g_mem = self->mem; g_mapped = self->mapped; g_readonly = self->readonly; g_rom_writes = &self->rom_writes;
+    memcpy(g_mapped_tab, self->mapped, NPAGES);
     m68k_set_context(self->ctx);
     g_cur = self;
 }
@@ -369,6 +474,7 @@ static PyObject *Core_map(Core *self, PyObject *args) {
     unsigned int addr, size;
     if (!PyArg_ParseTuple(args, "II", &addr, &size)) return NULL;
     for (unsigned a = addr; a < addr + size && a < MEM_SIZE; a += (1u << PAGE_SHIFT)) self->mapped[a >> PAGE_SHIFT] = 1;
+    if (g_cur == self) memcpy(g_mapped_tab, self->mapped, NPAGES);
     Py_RETURN_NONE;
 }
 
@@ -420,6 +526,24 @@ static PyObject *Core_set_reg(Core *self, PyObject *args) {
     Py_RETURN_NONE;
 }
 
+/* get_regs の並び（d0..d7, a0..a6, sp, sr, pc）の値を CPU に入れる（run の始め） */
+static void set_regs18(const unsigned *v) {
+    m68k_set_reg(M68K_REG_SR, v[16] | 0x2000);
+    m68k_set_reg(M68K_REG_A7, v[15]);
+    for (int i = 0; i < 15; i++) m68k_set_reg(REGS18[i], v[i]);
+    m68k_set_reg(M68K_REG_PC, v[17]);
+}
+
+/* 18 個のレジスタの値の並びを読む */
+static int parse_regs(PyObject *regs, unsigned v[18]) {
+    PyObject *fast = PySequence_Fast(regs, "regs must be a sequence");
+    if (!fast) return -1;
+    if (PySequence_Fast_GET_SIZE(fast) != 18) { Py_DECREF(fast); PyErr_SetString(PyExc_ValueError, "regs must have 18 values"); return -1; }
+    for (int i = 0; i < 18; i++) v[i] = (unsigned)(PyLong_AsUnsignedLongLongMask(PySequence_Fast_GET_ITEM(fast, i)) & 0xFFFFFFFFu);
+    Py_DECREF(fast);
+    return PyErr_Occurred() ? -1 : 0;
+}
+
 /* 止まるまで（または max_insn 命令の目安のクロック数を使い切るまで）実行する */
 static int exec_until_stop(long long max_insn) {
     g_stop = 0; g_fault = 0; g_cycles = 0;
@@ -463,29 +587,20 @@ static PyObject *Core_run(Core *self, PyObject *args) {
     int frames, prev1, prev2, rec, stop_life = -1;
     long long max_insn;
     if (!PyArg_ParseTuple(args, "OiOOOiiLp|i", &regs, &frames, &kinds, &p2, &p1, &prev1, &prev2, &max_insn, &rec, &stop_life)) return NULL;
-    PyObject *fast = PySequence_Fast(regs, "regs must be a sequence");
-    if (!fast) return NULL;
-    if (PySequence_Fast_GET_SIZE(fast) != 18) { Py_DECREF(fast); PyErr_SetString(PyExc_ValueError, "regs must have 18 values"); return NULL; }
     unsigned v[18];
-    for (int i = 0; i < 18; i++) {
-        v[i] = (unsigned)(PyLong_AsUnsignedLongLongMask(PySequence_Fast_GET_ITEM(fast, i)) & 0xFFFFFFFFu);
-    }
-    Py_DECREF(fast);
-    if (PyErr_Occurred()) return NULL;
+    if (parse_regs(regs, v) < 0) return NULL;
     if (parse_kinds(kinds) < 0) return NULL;
     if (input_prepare(&r_in[1], p1) < 0) return NULL;
     if (input_prepare(&r_in[2], p2) < 0) { input_release(&r_in[1]); return NULL; }
 
     activate(self);
     patch_stops(self->mem);
-    m68k_set_reg(M68K_REG_SR, v[16] | 0x2000);
-    m68k_set_reg(M68K_REG_A7, v[15]);
-    for (int i = 0; i < 15; i++) m68k_set_reg(REGS18[i], v[i]);
-    m68k_set_reg(M68K_REG_PC, v[17]);
+    set_regs18(v);
 
     r_out = PyList_New(0); r_ppos = PyList_New(0); r_boxes = rec ? PyList_New(0) : NULL;
     r_t = 0; r_first = (v[17] == FRAME_WAIT || v[17] == FRAME_WAIT + 4); r_frames = frames;
     r_record_boxes = rec; r_prev[1] = prev1 & 0xFF; r_prev[2] = prev2 & 0xFF; r_pyerr = 0; r_stop_life = stop_life;
+    r_nrec = 0; r_skip_rec = 0; r_score = 0;
     g_mode = MODE_RUN; g_waits = &self->waits;
 #ifdef FS_PROFILE
     double t0 = now_s();
@@ -506,6 +621,165 @@ static PyObject *Core_run(Core *self, PyObject *args) {
     PyObject *res = Py_BuildValue("(NNNi)", r_out, r_ppos, r_boxes ? r_boxes : (Py_INCREF(Py_None), Py_None), f);
     r_out = r_ppos = r_boxes = NULL;
     return res;
+}
+
+/* ---- 候補をまとめて評価する（2026-12-08） ---- */
+#ifdef _WIN32
+#include <windows.h>
+static double fs_now(void) {
+    LARGE_INTEGER f, c; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c);
+    return (double)c.QuadPart / (double)f.QuadPart;
+}
+#else
+#include <time.h>
+static double fs_now(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec + ts.tv_nsec * 1e-9; }
+#endif
+
+#define RAM_BASE_ADDR 0x100000u
+#define RAM_BYTES     0x10000u
+
+/* 先読み 1 回分（または続き）を、評価しながら実行する。frames: このうちに評価するフレームの数 */
+static int score_exec(int frames, long long max_insn_per_frame) {
+    r_frames = frames; r_nrec = 0; r_pyerr = 0; r_score = 1;
+    g_mode = MODE_RUN;
+    int f = exec_until_stop(max_insn_per_frame * (frames > 1 ? frames : 1));
+    g_mode = MODE_IDLE;
+    r_score = 0;
+    return f;
+}
+
+/*
+ * score(regs18, n, kinds, plans, p1_input, prev1, prev2, max_insn_per_frame, stop_life, params, share, budget)
+ *   -> [score_candidate と同じ形の結果 または None, ...]（plans と同じ順）
+ *   RAM は先に mem_write で入れておく（各候補はその RAM から始める。終わった後の RAM は最後に評価した候補のもの）。
+ *   plans: 2P の入力の並び（t = 1.. の順。長さ n）の並び。p1_input: 整数（ずっと同じ値）か None。
+ *   params: (margin, safe_gap, me_box(4), obj_box(4), hit_states, st_hit, field(xlo, xhi, ylo, yhi), wasted_dist)
+ *   share: 0 より大きければ、最初の share フレームの入力が同じ候補は、そこまでを 1 回だけ進め、その状態から続ける
+ *          （結果は 1 つずつ先読みした場合と同じ）。
+ *   budget: 0 より大きければ、評価を始めてからこの秒数を過ぎたら、残りの候補を評価しない（結果は None）。
+ *           最初の候補は必ず評価する。候補は plans の順に評価する（同じ始まりの候補はまとめて続けて評価する）。
+ */
+static PyObject *Core_score(Core *self, PyObject *args) {
+    PyObject *regs, *kinds, *plans, *p1, *params;
+    int n, prev1, prev2, stop_life, share;
+    long long mipf;
+    double budget;
+    if (!PyArg_ParseTuple(args, "OiOOOiiLiOid", &regs, &n, &kinds, &plans, &p1, &prev1, &prev2, &mipf, &stop_life,
+                          &params, &share, &budget)) return NULL;
+    unsigned v[18];
+    if (parse_regs(regs, v) < 0) return NULL;
+    if (parse_kinds(kinds) < 0) return NULL;
+    PyObject *mbox, *obox, *hits, *field;
+    memset(&r_sp, 0, sizeof(r_sp));
+    if (!PyArg_ParseTuple(params, "iiOOOpOi", &r_sp.margin, &r_sp.safe_gap, &mbox, &obox, &hits, &r_sp.st_hit, &field,
+                          &r_sp.wasted_dist)) return NULL;
+    if (!PyArg_ParseTuple(mbox, "iiii", &r_sp.me_box[0], &r_sp.me_box[1], &r_sp.me_box[2], &r_sp.me_box[3]) ||
+        !PyArg_ParseTuple(obox, "iiii", &r_sp.obj_box[0], &r_sp.obj_box[1], &r_sp.obj_box[2], &r_sp.obj_box[3]) ||
+        !PyArg_ParseTuple(field, "iiii", &r_sp.field[0], &r_sp.field[1], &r_sp.field[2], &r_sp.field[3])) return NULL;
+    PyObject *hf = PySequence_Fast(hits, "hit_states must be a sequence");
+    if (!hf) return NULL;
+    for (Py_ssize_t i = 0; i < PySequence_Fast_GET_SIZE(hf) && r_sp.nhit < 16; i++)
+        r_sp.hit[r_sp.nhit++] = (int)PyLong_AsLong(PySequence_Fast_GET_ITEM(hf, i));
+    Py_DECREF(hf);
+    if (PyErr_Occurred()) return NULL;
+    r_sp.n = n;
+    r_sp.bombs0 = self->mem[0x10D021]; r_sp.life0 = self->mem[0x10D014];
+    if (n < 1) { PyErr_SetString(PyExc_ValueError, "n must be 1 or more"); return NULL; }
+    if (share >= n) share = 0;
+
+    PyObject *pf = PySequence_Fast(plans, "plans must be a sequence");
+    if (!pf) return NULL;
+    Py_ssize_t np = PySequence_Fast_GET_SIZE(pf);
+    int *seqs = PyMem_Malloc(sizeof(int) * (size_t)n * (size_t)(np > 0 ? np : 1));
+    char *done = PyMem_Calloc(np > 0 ? np : 1, 1);
+    uint8_t *ram0 = PyMem_Malloc(RAM_BYTES), *ramk = PyMem_Malloc(RAM_BYTES);
+    unsigned char *ctxk = PyMem_Malloc(g_ctx_size);
+    PyObject *res = PyList_New(np);
+    if (!seqs || !done || !ram0 || !ramk || !ctxk || !res) { PyErr_NoMemory(); goto fail; }
+    for (Py_ssize_t i = 0; i < np; i++) {
+        PyObject *s = PySequence_Fast(PySequence_Fast_GET_ITEM(pf, i), "each plan must be a sequence");
+        if (!s) goto fail;
+        if (PySequence_Fast_GET_SIZE(s) < n) { Py_DECREF(s); PyErr_SetString(PyExc_ValueError, "plan shorter than n"); goto fail; }
+        for (int t = 0; t < n; t++) seqs[i * n + t] = (int)(PyLong_AsLong(PySequence_Fast_GET_ITEM(s, t)) & 0xFF);
+        Py_DECREF(s);
+        if (PyErr_Occurred()) goto fail;
+        Py_INCREF(Py_None); PyList_SET_ITEM(res, i, Py_None);
+    }
+    if (input_prepare(&r_in[1], p1) < 0) goto fail;
+    if (r_in[1].kind == 1) { input_release(&r_in[1]); PyErr_SetString(PyExc_TypeError, "p1_input must be an int or None"); goto fail; }
+
+    activate(self);
+    patch_stops(self->mem);
+    memcpy(ram0, self->mem + RAM_BASE_ADDR, RAM_BYTES);
+    g_waits = &self->waits;
+    double t_start = fs_now();
+    int evaluated = 0;
+    for (Py_ssize_t i = 0; i < np; i++) {
+        if (done[i]) continue;
+        if (evaluated > 0 && budget > 0 && fs_now() - t_start > budget) break;
+        /* 同じ始まり（最初の share フレームの入力が同じ）の、まだ評価していない候補 */
+        int group = 1;
+        if (share > 0)
+            for (Py_ssize_t j = i + 1; j < np; j++)
+                if (!done[j] && !memcmp(seqs + j * n, seqs + i * n, sizeof(int) * share)) group++;
+        memcpy(self->mem + RAM_BASE_ADDR, ram0, RAM_BYTES);
+        set_regs18(v);
+        r_t = 0; r_first = (v[17] == FRAME_WAIT || v[17] == FRAME_WAIT + 4); r_skip_rec = 0;
+        r_prev[1] = prev1 & 0xFF; r_prev[2] = prev2 & 0xFF; r_stop_life = stop_life;
+        r_in[2].kind = 2; r_in[2].n = n; r_in[2].seq = seqs + i * n; r_in[2].fn = NULL;
+        score_reset();
+        if (group == 1) {
+            int f = score_exec(n, mipf);
+            if (f) self->faults++;
+            PyObject *r = score_result();
+            if (!r) goto fail_run;
+            PyList_SetItem(res, i, r);
+            done[i] = 1; evaluated++;
+            continue;
+        }
+        /* 始まりを 1 回だけ進める */
+        int f = score_exec(share, mipf);
+        if (f) self->faults++;
+        int ended = f || r_nrec < share || (stop_life >= 0 && self->mem[0x10D014] < stop_life);
+        Score sck = r_sc;
+        int tk = r_t, pk1 = r_prev[1], pk2 = r_prev[2];
+        if (!ended) { memcpy(ramk, self->mem + RAM_BASE_ADDR, RAM_BYTES); m68k_get_context(ctxk); }
+        int first_member = 1;
+        for (Py_ssize_t j = i; j < np; j++) {
+            if (done[j] || memcmp(seqs + j * n, seqs + i * n, sizeof(int) * share)) continue;
+            if (!first_member && budget > 0 && fs_now() - t_start > budget) break;
+            first_member = 0;
+            if (!ended) {
+                /* 始まりの後の状態から続ける */
+                memcpy(self->mem + RAM_BASE_ADDR, ramk, RAM_BYTES);
+                m68k_set_context(ctxk);
+                r_sc = sck; r_t = tk; r_prev[1] = pk1; r_prev[2] = pk2; r_first = 0; r_skip_rec = 1;
+                r_stop_life = stop_life;
+                r_in[2].seq = seqs + j * n;
+                int f2 = score_exec(n - share, mipf);
+                if (f2) self->faults++;
+            } else {
+                r_sc = sck;                 /* 始まりの中で終わった（被弾・異常）: どの候補も同じ結果 */
+            }
+            PyObject *r = score_result();
+            if (!r) goto fail_run;
+            PyList_SetItem(res, j, r);
+            done[j] = 1; evaluated++;
+        }
+    }
+    r_in[2].kind = 0; r_in[2].seq = NULL;
+    input_release(&r_in[1]);
+    m68k_get_context(self->ctx);
+    Py_DECREF(pf); PyMem_Free(seqs); PyMem_Free(done); PyMem_Free(ram0); PyMem_Free(ramk); PyMem_Free(ctxk);
+    return res;
+fail_run:
+    r_in[2].kind = 0; r_in[2].seq = NULL;
+    input_release(&r_in[1]);
+    m68k_get_context(self->ctx);
+fail:
+    Py_DECREF(pf); PyMem_Free(seqs); PyMem_Free(done); PyMem_Free(ram0); PyMem_Free(ramk); PyMem_Free(ctxk);
+    Py_XDECREF(res);
+    return NULL;
 }
 
 /* call(addr, a5, max_insn) -> fault。番地 addr の処理を呼ぶ（tss_sim の _call_addr） */
@@ -563,6 +837,7 @@ static PyMethodDef Core_methods[] = {
     {"set_reg", (PyCFunction)Core_set_reg, METH_VARARGS, "set_reg(index, value)"},
     {"run", (PyCFunction)Core_run, METH_VARARGS, "predict_run の本体"},
     {"call", (PyCFunction)Core_call, METH_VARARGS, "call(addr, a5, max_insn) -> fault"},
+    {"score", (PyCFunction)Core_score, METH_VARARGS, "候補をまとめて評価する（score_candidate と同じ結果）"},
     {"hitbox", (PyCFunction)Core_hitbox, METH_VARARGS, "hitbox(obj)"},
     {"field_objects", (PyCFunction)Core_field_objects, METH_VARARGS, "field_objects(kinds=None)"},
     {"coin", (PyCFunction)Core_coin, METH_NOARGS, "coin()"},

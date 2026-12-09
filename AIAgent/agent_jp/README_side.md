@@ -56,8 +56,10 @@ mame twinspri -autoboot_script tss_p2_agent.lua      # CONFIG.side = "both"
 [agent] round over at frame 7353: 1P life 0, 2P life 40 -> 2P, NORMAL ATTACK K.O., in-game time 2639 frames = 43.98 s  (1P 0 / 2P 1 / draw 0)
 ```
 
-のように出します。決着の仕方は `$10BB04`、経過時間はゲーム内の時間（`$10BB0A` のゲームの処理の回数。処理落ちのフレームは
-数えない。60 フレーム = 1 秒）で、ラウンドの始めから体力が 0 になるまでです。`CONFIG.result_file = "results.txt"` にすると、
+のように出します。決着の仕方は `$10BB04`、経過時間はゲーム内の時間（ゲームの処理の回数。処理落ちのフレームは
+数えない。60 フレーム = 1 秒）で、ラウンドの始めから体力が 0 になるまでです。ゲームの時計（`$10BB0A`）は 999.98 秒で止まりますが、
+Lua が `$10BB0A` への書き込みを数えるので、それを超えても数えます（このとき行の最後に
+`[the game's clock stopped at 999.98 s]` と付きます。README_replay.md の「ゲーム内時間を 999.98 秒を超えて数える」）。`CONFIG.result_file = "results.txt"` にすると、
 「フレーム 1P の体力 2P の体力 勝った側 決着の種類（0 NORMAL / 1 REVERSE / 2 EXTRA / 3 BOSS / 4 DEATH / 6 DOUBLE） 経過フレーム」を
 1 行ずつファイルに足します。対戦をリプレイに残して見るには README_replay.md を見てください。
 版を比べるときは、同じ版を 1P と 2P に入れ替えた対戦もして、側の差を打ち消してください

@@ -87,6 +87,42 @@ local OBJ = {
 -- 読み書きの小道具（FBNeo の memory.* は 68000 の番地で big endian）
 -- ---------------------------------------------------------------------------
 local u8, u16, u32 = memory.readbyte, memory.readword, memory.readdword
+
+-- ---------------------------------------------------------------------------
+-- ゲーム内時間（ゲームの処理の回数）を、999.98 秒を超えても数える（MAME 版 tss_p2_agent.lua の TICK と同じ数。S の行の最後で送る）
+--   ゲームは処理のたびに $10BB0A に 1 を足し、59999（999.98 秒）を超えたら 59999 に戻す。上限までは $10BB0A の差で数える。
+--   上限の後は、$10BB0A への書き込みの監視（memory.registerwrite）が使えれば、その回数から数える（上限の後は処理 1 回で
+--   2 回書く。1 回の書き込みで監視が何回呼ばれるかは、上限の前のフレームで測る）。使えなければフレーム数で数える（おおよそ）
+-- ---------------------------------------------------------------------------
+local TIMER, TIMER_CAP = 0x10BB0A, 59999
+local TICK = { n = 0, prev_c = nil, calls = 0, per = nil, hooked = false, approx = false }
+local function tick_hook() TICK.calls = TICK.calls + 1 end
+if memory.registerwrite then
+  TICK.hooked = pcall(memory.registerwrite, TIMER, 2, tick_hook) or pcall(memory.registerwrite, TIMER, tick_hook)
+end
+if not TICK.hooked then
+  print("[time] $10BB0A への書き込みを監視できません。ゲーム内時間は、999.98 秒の後はフレーム数で数えます（おおよそ）")
+end
+local function tick_frame()
+  local c, p = u16(TIMER), TICK.prev_c
+  local calls = TICK.calls
+  TICK.calls = 0
+  if p ~= nil then
+    local d = (c - p) % 65536
+    if c < TIMER_CAP or p < TIMER_CAP then
+      if d <= 8 then
+        TICK.n = TICK.n + d
+        if d > 0 and calls > 0 and c < TIMER_CAP then TICK.per = calls / d end
+      end
+    elseif TICK.hooked and TICK.per then
+      TICK.n = TICK.n + math.floor(calls / (2 * TICK.per) + 0.5)
+    else
+      TICK.n = TICK.n + 1
+      TICK.approx = true
+    end
+  end
+  TICK.prev_c = c
+end
 local function s16(a) local v = u16(a); if v >= 0x8000 then v = v - 0x10000 end; return v end
 local function w8(a, v) memory.writebyte(a, v) end
 local function dec(v) return string.format("%.0f", v or 0) end   -- %d は 32 ビットを超えるとおかしくなるので
@@ -293,11 +329,11 @@ end
 
 local function encode(s)
   local b = s.boss
-  local t = { string.format("S %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d", s.frame, s.x, s.y, s.slowed and 1 or 0, s.shots, #s.objects,
+  local t = { string.format("S %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d", s.frame, s.x, s.y, s.slowed and 1 or 0, s.shots, #s.objects,
                             s.gauge, s.gauge_max, s.charging and 1 or 0,
                             s.bombs, s.bombing and 1 or 0, s.bomb_lock and 1 or 0,
                             b and 1 or 0, b and b.x or 0, b and b.y or 0, b and b.hp or 0, b and b.state or 0,
-                            s.death_next_hp, s.death_turn, s.death_speed) }
+                            s.death_next_hp, s.death_turn, s.death_speed, TICK.n) }
   for _, o in ipairs(s.objects) do
     local bx = o.box
     t[#t + 1] = string.format("O %d %d %d %d %d %d %d %s %s %s %s %d %d %d", o.kind, o.x, o.y, o.dx, o.dy, o.hp, o.harmful and 1 or 0,
@@ -484,6 +520,7 @@ connect()
 while true do
   fba.frameadvance()
   frame = frame + 1
+  tick_frame()
   local inp = on_frame()
   if next(inp) then joypad.set(inp) end
 end

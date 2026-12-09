@@ -64,3 +64,8 @@ There is no `py_host`, `py_port` or `py_timeout`.
 - From that record's states, running the simulator 1 to 10 game-logic passes ahead with the recorded input and comparing with the
   record: where SOCD did not change the input, 398 of 403 matched. The 5 that did not are cases such as a formation starting during
   slowdown, which also happen on MAME. The look-ahead works on FBNeo as it does on MAME.
+
+- In-game time (the game logic run count at the end of the S line; see "Counting in-game time beyond 999.98 s" in README_replay.md):
+  up to 999.98 s it is counted from the difference of `$10BB0A`. After that, if FBNeo's Lua can watch writes
+  (`memory.registerwrite`), it is counted from the number of writes; otherwise frames are counted (slowdown frames included, so
+  approximate; a `[time]` line says so at the start). Not yet checked on FBNeo.

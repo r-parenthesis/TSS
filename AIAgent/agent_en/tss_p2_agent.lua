@@ -129,6 +129,62 @@ local SV = { gauge = 0x088, gaugemax = 0x08A, charging = 0x084, bombs = 0x021, b
 -- ---------------------------------------------------------------------------
 local function u8(a)  return mem:read_u8(a)  end
 local function u16(a) return mem:read_u16(a) end
+
+-- ---------------------------------------------------------------------------
+-- counting in-game time (the number of game logic runs) beyond 999.98 s
+--   During a match, the game adds 1 to $10BB0A every logic run (P ROM $017912 addq.w), and sets it back to 59999 (999.98 s) when
+--   it goes over ($01791E). After the cap, the writes "60000, then back to 59999" continue every logic run, so counting the writes
+--   to $10BB0A whose value is "previous value + 1" counts logic runs without a cap (the clear to 0 at the start of a round,
+--   $016E2A, and the writes back to 59999 are not counted). Slowdown frames and stopped periods have no writes and are not counted.
+--   TICK.n is the total since the Lua started (not reset at the start of a round). Sent to Python as the last (22nd) field of S.
+--   On a MAME where writes cannot be watched (install_write_tap), count the difference of $10BB0A up to the cap and frames after (approx.)
+-- ---------------------------------------------------------------------------
+local TIMER, TIMER_CAP = 0x10BB0A, 59999
+local TICK = { n = 0, last = nil, tap = nil, prev_c = nil, prev_n = 0, checked = 0, mismatch = 0, approx = false }
+do
+  TICK.last = mem:read_u16(TIMER)
+  local ok, h = pcall(function()
+    return mem:install_write_tap(TIMER, TIMER + 1, "tss_ticks", function(offset, data, mask)
+      if (mask & 0xFFFF) ~= 0xFFFF then return end            -- word writes only (the game writes words)
+      local v = data & 0xFFFF
+      if TICK.last ~= nil and v == ((TICK.last + 1) & 0xFFFF) then TICK.n = TICK.n + 1 end
+      TICK.last = v
+    end)
+  end)
+  if ok and h then
+    TICK.tap = h                                                 -- the watch is removed unless a reference is kept
+  else
+    TICK.approx = true
+    print("[time] this MAME cannot watch writes to $10BB0A. In-game time after 999.98 s is counted in frames (approx.)")
+  end
+end
+-- call at the start of every frame. Counts here when writes cannot be watched. When watching, checks on frames before the cap that
+-- the count equals the difference of $10BB0A (frames that differ are counted in TICK.mismatch, shown at the end of a round)
+local function tick_frame()
+  local c, p = mem:read_u16(TIMER), TICK.prev_c
+  if p ~= nil then
+    local d = (c - p) & 0xFFFF
+    if TICK.tap then
+      if c < TIMER_CAP and p < TIMER_CAP and d <= 8 then
+        TICK.checked = TICK.checked + 1
+        if TICK.n - TICK.prev_n ~= d then TICK.mismatch = TICK.mismatch + 1 end
+      end
+    elseif c == TIMER_CAP and p == TIMER_CAP then
+      TICK.n = TICK.n + 1
+    elseif d <= 8 then
+      TICK.n = TICK.n + d
+    end
+  end
+  TICK.prev_c, TICK.prev_n = c, TICK.n
+end
+-- notes added to the result line (the game's clock stopped at the cap / approximate counting / the check found differences)
+local function tick_note()
+  local t = {}
+  if mem:read_u16(TIMER) == TIMER_CAP then t[#t + 1] = "the game's clock stopped at 999.98 s" end
+  if TICK.approx then t[#t + 1] = "approx.: frames counted after 999.98 s" end
+  if TICK.mismatch > 0 then t[#t + 1] = string.format("tick check: %d of %d frames differ", TICK.mismatch, TICK.checked) end
+  return #t > 0 and ("  [" .. table.concat(t, "; ") .. "]") or ""
+end
 local function s16(a) local v = mem:read_u16(a); if v >= 0x8000 then v = v - 0x10000 end; return v end
 local function u32(a) return mem:read_u32(a) end
 
@@ -394,11 +450,11 @@ local REG_NAMES = { "D0", "D1", "D2", "D3", "D4", "D5", "D6", "D7",
 
 local function encode(s)
   local b = s.boss
-  local t = { string.format("S %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d", s.frame, s.x, s.y, s.slowed and 1 or 0, s.shots, #s.objects,
+  local t = { string.format("S %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d", s.frame, s.x, s.y, s.slowed and 1 or 0, s.shots, #s.objects,
                             s.gauge, s.gauge_max, s.charging and 1 or 0,
                             s.bombs, s.bombing and 1 or 0, s.bomb_lock and 1 or 0,
                             b and 1 or 0, b and b.x or 0, b and b.y or 0, b and b.hp or 0, b and b.state or 0,
-                            s.death_next_hp, s.death_turn, s.death_speed) }
+                            s.death_next_hp, s.death_turn, s.death_speed, TICK.n) }
   for _, o in ipairs(s.objects) do
     local b = o.box
     t[#t + 1] = string.format("O %d %d %d %d %d %d %d %s %s %s %s %d %d %d", o.kind, o.x, o.y, o.dx, o.dy, o.hp, o.harmful and 1 or 0,
@@ -561,7 +617,7 @@ if CONFIG.p1_cpu and not p1_cpu then print("[agent] CONFIG.p1_cpu is not used be
 -- K.O. type ($10BB04: 0 NORMAL / 1 REVERSE / 2 EXTRA / 3 BOSS / 4 DEATH / 6 DOUBLE K.O. The top bit marks that +$6A of the
 -- object that hit was nonzero). Written on the frame a life becomes 0 and kept until the next K.O. (not reset at round start),
 -- so it is read at the end of the round. Elapsed time is in-game time from the start of the round (both players appeared) to
--- the moment a life became 0 (difference of the game's logic step counter $10BB0A: slowdown frames and pauses are not counted).
+-- the moment a life became 0 (difference of the logic run count TICK.n: slowdown frames and pauses are not counted; counted beyond 999.98 s).
 -- Seconds: 60 frames = 1 second
 local KO_NAMES = { [0] = "NORMAL ATTACK K.O.", [1] = "REVERSE ATTACK K.O.", [2] = "EXTRA ATTACK K.O.", [3] = "BOSS ATTACK K.O.",
                    [4] = "DEATH K.O.", [6] = "DOUBLE K.O." }
@@ -571,18 +627,18 @@ local function track_round()
   if inr then
     res.l1, res.l2 = u8(0x10C014), u8(0x10D014)
     res.t = res.t + 1
-    local c = u16(0x10BB0A)                  -- the game's logic step counter
+    local c = TICK.n                         -- the game's logic step counter
     if res.t == 1 then res.c0 = c end
-    if not res.tko and (res.l1 == 0 or res.l2 == 0) then res.tko = (c - res.c0) & 0xFFFF end
+    if not res.tko and (res.l1 == 0 or res.l2 == 0) then res.tko = c - res.c0 end
   elseif res.inr and res.t >= 600 then     -- the RAM test at boot (short) is not counted
     local w = (res.l1 == 0 and res.l2 > 0) and "2P" or ((res.l2 == 0 and res.l1 > 0) and "1P" or "draw")
     res.n[w] = res.n[w] + 1
     local fr = machine.screens[":screen"]:frame_number()
     local ko = u8(0x10BB04) & 0x7F
     local kname = KO_NAMES[ko] or string.format("K.O. type %d", ko)
-    local t = res.tko or ((u16(0x10BB0A) - res.c0) & 0xFFFF)
-    print(string.format("[agent] round over at frame %d: 1P life %d, 2P life %d -> %s, %s, in-game time %d frames = %.2f s  (1P %d / 2P %d / draw %d)",
-                        fr, res.l1, res.l2, w, kname, t, t / 60, res.n["1P"], res.n["2P"], res.n.draw))
+    local t = res.tko or (TICK.n - res.c0)
+    print(string.format("[agent] round over at frame %d: 1P life %d, 2P life %d -> %s, %s, in-game time %d frames = %.2f s  (1P %d / 2P %d / draw %d)%s",
+                        fr, res.l1, res.l2, w, kname, t, t / 60, res.n["1P"], res.n["2P"], res.n.draw, tick_note()))
     if CONFIG.result_file then
       local f = io.open(CONFIG.result_file, "a")
       if f then f:write(string.format("%d %d %d %s %d %d\n", fr, res.l1, res.l2, w, ko, t)); f:close() end
@@ -593,6 +649,7 @@ local function track_round()
 end
 
 emu.register_frame_done(function()
+  tick_frame()
   local p1 = ADR.p1_obj
   local in_game = u8(p1 + OBJ.active) ~= 0
   track_round()

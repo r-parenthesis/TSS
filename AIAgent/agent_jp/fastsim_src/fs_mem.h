@@ -1,0 +1,75 @@
+/*
+ * tss_fastsim: 68000 のメモリの読み書き（_tss_fastsim.c の m68k_read_memory_* などと同じ働き）を、
+ * Musashi の CPU の処理（m68kcpu.h を読み込む m68kops.c / m68kcpu.c）から直接使う版（2026-12-08）。
+ * 割り当ての表を固定の配列に置き（ポインタを読む手間を省く）、2 / 4 バイトをまとめて読み書きする。
+ * 結果は同じ（割り当ての外は fault、ROM の領域への書き込みは捨てる）。
+ */
+#ifndef FS_MEM_H
+#define FS_MEM_H
+#include <stdint.h>
+#include <string.h>
+
+#define FS_PAGE_SHIFT 12
+extern uint8_t *g_mem;
+extern uint8_t g_mapped_tab[1u << (24 - FS_PAGE_SHIFT)];   /* 今の Core の割り当て（_tss_fastsim.c の activate / map で写す） */
+extern const uint8_t *g_readonly;
+extern long long *g_rom_writes;
+void fs_fault(void);
+
+#if defined(_MSC_VER)
+#include <stdlib.h>
+#define FS_UNLIKELY(x) (x)
+#define FS_BSWAP16(x) _byteswap_ushort(x)
+#define FS_BSWAP32(x) _byteswap_ulong(x)
+#else
+#define FS_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#define FS_BSWAP16(x) __builtin_bswap16(x)
+#define FS_BSWAP32(x) __builtin_bswap32(x)
+#endif
+
+/* 大きい方を先に置く並び（68000）の 2 / 4 バイト */
+static inline unsigned fs_ld16(const uint8_t *p) { uint16_t w; memcpy(&w, p, 2); return FS_BSWAP16(w); }
+static inline unsigned fs_ld32(const uint8_t *p) { uint32_t w; memcpy(&w, p, 4); return FS_BSWAP32(w); }
+static inline void fs_st16(uint8_t *p, unsigned v) { uint16_t w = FS_BSWAP16((uint16_t)v); memcpy(p, &w, 2); }
+static inline void fs_st32(uint8_t *p, unsigned v) { uint32_t w = FS_BSWAP32((uint32_t)v); memcpy(p, &w, 4); }
+
+static inline int fs_mapped(unsigned a) { return g_mapped_tab[(a & 0xFFFFFF) >> FS_PAGE_SHIFT]; }
+static inline int fs_rom_write(unsigned a) {
+    if (!FS_UNLIKELY(g_readonly[(a & 0xFFFFFF) >> FS_PAGE_SHIFT])) return 0;
+    (*g_rom_writes)++;
+    return 1;
+}
+static inline unsigned fs_read_8(unsigned a) {
+    a &= 0xFFFFFF;
+    if (FS_UNLIKELY(!fs_mapped(a))) { fs_fault(); return 0; }
+    return g_mem[a];
+}
+static inline unsigned fs_read_16(unsigned a) {
+    a &= 0xFFFFFF;
+    if (FS_UNLIKELY(!fs_mapped(a) || ((a & 0xFFF) == 0xFFF && !fs_mapped(a + 1)))) { fs_fault(); return 0; }
+    return fs_ld16(g_mem + a);
+}
+static inline unsigned fs_read_32(unsigned a) {
+    a &= 0xFFFFFF;
+    if (FS_UNLIKELY(!fs_mapped(a) || ((a & 0xFFF) > 0xFFC && !fs_mapped(a + 3)))) { fs_fault(); return 0; }
+    return fs_ld32(g_mem + a);
+}
+static inline void fs_write_8(unsigned a, unsigned v) {
+    a &= 0xFFFFFF;
+    if (FS_UNLIKELY(!fs_mapped(a))) { fs_fault(); return; }
+    if (fs_rom_write(a)) return;
+    g_mem[a] = (uint8_t)v;
+}
+static inline void fs_write_16(unsigned a, unsigned v) {
+    a &= 0xFFFFFF;
+    if (FS_UNLIKELY(!fs_mapped(a) || ((a & 0xFFF) == 0xFFF && !fs_mapped(a + 1)))) { fs_fault(); return; }
+    if (fs_rom_write(a)) return;
+    fs_st16(g_mem + a, v);
+}
+static inline void fs_write_32(unsigned a, unsigned v) {
+    a &= 0xFFFFFF;
+    if (FS_UNLIKELY(!fs_mapped(a) || ((a & 0xFFF) > 0xFFC && !fs_mapped(a + 3)))) { fs_fault(); return; }
+    if (fs_rom_write(a)) return;
+    fs_st32(g_mem + a, v);
+}
+#endif

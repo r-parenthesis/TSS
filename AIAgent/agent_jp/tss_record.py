@@ -7,19 +7,22 @@ AI が返した入力を残す。RAM には両方の自機・全物体・ゲー�
 などすべてが入っているので、あとから何でも取り出せる。
 
 ファイルの形式（*.tssrec）:
-    1 行目: b"TSSREC1\\n"
+    1 行目: b"TSSREC2\\n"（2026-12-08 より前の記録は b"TSSREC1\\n"。flags の 4 がないだけで、同じように読める）
     2 行目: JSON 1 行（mode, p1_cpu, 開始時刻など）
     以後、フレームごとに:
-        <I frame> <I bits> <B flags>          flags: 1 = レジスタあり, 2 = RAM あり
+        <I frame> <I bits> <B flags>          flags: 1 = レジスタあり, 2 = RAM あり, 4 = ゲームの処理の回数あり
         [<18I regs>]                          flags & 1
         [<I n> <n バイト>]                    flags & 2。前のフレームの RAM との XOR を zlib で縮めたもの
                                               （そのファイルで最初の RAM は 0 との XOR = そのまま）
+        [<I ticks>]                           flags & 4。Lua が数えたゲームの処理の回数（通算。999.98 秒を超えても増える。
+                                              tss_p2_agent.lua の TICK.n）
     数値はリトルエンディアン。
 
 読み方:
     from tss_record import read_records
     for r in read_records("rec/20261123_150000.tssrec"):
         r.frame, r.bits, r.regs, r.ram     # ram は 64KB の bytes（届いていないフレームは None）
+        r.ticks                            # ゲームの処理の回数（Lua の TICK.n。古い記録や、届いていないフレームは None）
 
     python3 tss_record.py rec/*.tssrec     # 中身の要約を表示
 """
@@ -31,7 +34,8 @@ import zlib
 from dataclasses import dataclass
 from typing import Iterator, Optional, Tuple
 
-MAGIC = b"TSSREC1\n"
+MAGIC = b"TSSREC2\n"
+MAGICS = (b"TSSREC1\n", MAGIC)        # 読める形式
 RAM_SIZE = 0x10000
 
 
@@ -47,8 +51,8 @@ class RecordWriter:
         self.prev = bytes(RAM_SIZE)
         self.frames = 0
 
-    def write(self, frame: int, bits: int, regs: Optional[Tuple[int, ...]], ram: Optional[bytes]):
-        flags = (1 if regs is not None else 0) | (2 if ram is not None else 0)
+    def write(self, frame: int, bits: int, regs: Optional[Tuple[int, ...]], ram: Optional[bytes], ticks: Optional[int] = None):
+        flags = (1 if regs is not None else 0) | (2 if ram is not None else 0) | (4 if ticks is not None else 0)
         out = [struct.pack("<IIB", frame & 0xFFFFFFFF, bits & 0xFFFFFFFF, flags)]
         if regs is not None:
             out.append(struct.pack("<18I", *[v & 0xFFFFFFFF for v in regs]))
@@ -57,6 +61,8 @@ class RecordWriter:
             out.append(struct.pack("<I", len(z)))
             out.append(z)
             self.prev = ram
+        if ticks is not None:
+            out.append(struct.pack("<I", ticks & 0xFFFFFFFF))
         self.f.write(b"".join(out))
         self.frames += 1
         if self.frames % 60 == 0:
@@ -72,18 +78,19 @@ class Record:
     bits: int
     regs: Optional[Tuple[int, ...]]
     ram: Optional[bytes]
+    ticks: Optional[int] = None
 
 
 def read_meta(path: str) -> dict:
     with open(path, "rb") as f:
-        if f.readline() != MAGIC:
+        if f.readline() not in MAGICS:
             raise ValueError(f"{path}: not a tssrec file")
         return json.loads(f.readline().decode("utf-8"))
 
 
 def read_records(path: str) -> Iterator[Record]:
     with open(path, "rb") as f:
-        if f.readline() != MAGIC:
+        if f.readline() not in MAGICS:
             raise ValueError(f"{path}: not a tssrec file")
         f.readline()
         prev = bytes(RAM_SIZE)
@@ -108,7 +115,13 @@ def read_records(path: str) -> Iterator[Record]:
                     return            # 書きかけで終わったファイル
                 ram = _xor(zlib.decompress(z), prev)
                 prev = ram
-            yield Record(frame, bits, regs, ram)
+            ticks = None
+            if flags & 4:
+                b = f.read(4)
+                if len(b) < 4:
+                    return
+                ticks, = struct.unpack("<I", b)
+            yield Record(frame, bits, regs, ram, ticks)
 
 
 def new_path(directory: str) -> str:

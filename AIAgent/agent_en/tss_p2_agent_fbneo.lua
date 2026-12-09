@@ -87,6 +87,44 @@ local OBJ = {
 -- read/write helpers (FBNeo's memory.* take 68000 addresses, big endian)
 -- ---------------------------------------------------------------------------
 local u8, u16, u32 = memory.readbyte, memory.readword, memory.readdword
+
+-- ---------------------------------------------------------------------------
+-- counting in-game time (the number of game logic runs) beyond 999.98 s (the same count as TICK in the MAME tss_p2_agent.lua;
+-- sent as the last field of S)
+--   The game adds 1 to $10BB0A every logic run and sets it back to 59999 (999.98 s) when it goes over. Up to the cap, count the
+--   difference of $10BB0A. After the cap, if writes to $10BB0A can be watched (memory.registerwrite), count from the number of
+--   writes (after the cap, each logic run writes twice; how many calls one write makes is measured on frames before the cap).
+--   Otherwise count frames (approx.)
+-- ---------------------------------------------------------------------------
+local TIMER, TIMER_CAP = 0x10BB0A, 59999
+local TICK = { n = 0, prev_c = nil, calls = 0, per = nil, hooked = false, approx = false }
+local function tick_hook() TICK.calls = TICK.calls + 1 end
+if memory.registerwrite then
+  TICK.hooked = pcall(memory.registerwrite, TIMER, 2, tick_hook) or pcall(memory.registerwrite, TIMER, tick_hook)
+end
+if not TICK.hooked then
+  print("[time] cannot watch writes to $10BB0A. In-game time after 999.98 s is counted in frames (approx.)")
+end
+local function tick_frame()
+  local c, p = u16(TIMER), TICK.prev_c
+  local calls = TICK.calls
+  TICK.calls = 0
+  if p ~= nil then
+    local d = (c - p) % 65536
+    if c < TIMER_CAP or p < TIMER_CAP then
+      if d <= 8 then
+        TICK.n = TICK.n + d
+        if d > 0 and calls > 0 and c < TIMER_CAP then TICK.per = calls / d end
+      end
+    elseif TICK.hooked and TICK.per then
+      TICK.n = TICK.n + math.floor(calls / (2 * TICK.per) + 0.5)
+    else
+      TICK.n = TICK.n + 1
+      TICK.approx = true
+    end
+  end
+  TICK.prev_c = c
+end
 local function s16(a) local v = u16(a); if v >= 0x8000 then v = v - 0x10000 end; return v end
 local function w8(a, v) memory.writebyte(a, v) end
 local function dec(v) return string.format("%.0f", v or 0) end   -- %d breaks above 32 bits
@@ -293,11 +331,11 @@ end
 
 local function encode(s)
   local b = s.boss
-  local t = { string.format("S %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d", s.frame, s.x, s.y, s.slowed and 1 or 0, s.shots, #s.objects,
+  local t = { string.format("S %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d", s.frame, s.x, s.y, s.slowed and 1 or 0, s.shots, #s.objects,
                             s.gauge, s.gauge_max, s.charging and 1 or 0,
                             s.bombs, s.bombing and 1 or 0, s.bomb_lock and 1 or 0,
                             b and 1 or 0, b and b.x or 0, b and b.y or 0, b and b.hp or 0, b and b.state or 0,
-                            s.death_next_hp, s.death_turn, s.death_speed) }
+                            s.death_next_hp, s.death_turn, s.death_speed, TICK.n) }
   for _, o in ipairs(s.objects) do
     local bx = o.box
     t[#t + 1] = string.format("O %d %d %d %d %d %d %d %s %s %s %s %d %d %d", o.kind, o.x, o.y, o.dx, o.dy, o.hp, o.harmful and 1 or 0,
@@ -484,6 +522,7 @@ connect()
 while true do
   fba.frameadvance()
   frame = frame + 1
+  tick_frame()
   local inp = on_frame()
   if next(inp) then joypad.set(inp) end
 end
