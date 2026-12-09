@@ -1167,15 +1167,15 @@ class Agent:
             hr = None
         if hr is None and in_round and 0 < life <= 40 and 0 < opp <= 40:
             if fresh and (p is None or not p[2] or self.hurt_rounds_n > 0):
-                hr = self.start_hurt_round(clock, partial=False)
+                hr = self.start_hurt_round(clock, partial=False, ticks=s.ticks)
             elif self.hurt_seen == 0:                    # つないで最初に見たフレームが、もうラウンドの途中
-                hr = self.start_hurt_round(clock, partial=True)
+                hr = self.start_hurt_round(clock, partial=True, ticks=s.ticks)
         if hr is not None:
             hr["clk"] = clock
         self.hurt_seen += 1
         if (hr is not None and not hr["over"] and p is not None and p[2] and in_round
                 and life < p[0] and s.frame <= p[1] + 2):
-            t = (clock - hr["c0"]) & 0xFFFF
+            t = self.hurt_elapsed(hr, clock, s.ticks)
             hr["hurt"] += 1
             hr["life"] += p[0] - life
             self.stats["hurt"] += 1
@@ -1194,7 +1194,7 @@ class Agent:
                 sys.stderr.flush()
         if hr is not None and not hr["over"] and in_round and (life == 0 or opp == 0):
             hr["over"] = True                            # 決着した。このあとの体力の変化は数えない
-            hr["t"] = (clock - hr["c0"]) & 0xFFFF
+            hr["t"] = self.hurt_elapsed(hr, clock, s.ticks)
             hr["result"] = "draw" if life == 0 and opp == 0 else ("lost" if life == 0 else "won")
         # いちばん近い危ない物体（当たったものの見当。自機の位置からの距離）
         near = None
@@ -1206,15 +1206,24 @@ class Agent:
                     bd, near = d, self.HURT_KIND.get(o.kind, f"kind{o.kind}")
         self.prev_hurt_state = (life, s.frame, in_round, in_plan, near)
 
-    def start_hurt_round(self, clock: int, partial: bool) -> dict:
+    def start_hurt_round(self, clock: int, partial: bool, ticks: Optional[int] = None) -> dict:
         self.hurt_rounds_n += 1
         # ゲーム内の時間はラウンドの始めに 0 に戻るので、途中からつないだときは 0 を起点にする（Lua の経過時間と合う）
-        self.hurt_round = {"n": self.hurt_rounds_n, "c0": 0 if partial else clock, "partial": partial, "hurt": 0, "life": 0, "plan": 0,
-                           "over": False, "t": None, "result": None}
+        self.hurt_round = {"n": self.hurt_rounds_n, "c0": 0 if partial else clock,
+                           "k0": None if ticks is None else ((ticks - clock) if partial else ticks) & 0xFFFFFFFF,
+                           "partial": partial, "hurt": 0, "life": 0, "plan": 0, "over": False, "t": None, "result": None}
         if self.HURT_LOG:
             print(f"[hurt] round {self.hurt_rounds_n} start" + (" (joined mid-round: counting from here)" if partial else ""),
                   file=sys.stderr, flush=True)
         return self.hurt_round
+
+    @staticmethod
+    def hurt_elapsed(hr: dict, clock: int, ticks: Optional[int]) -> int:
+        """ラウンドの始めからのゲーム内の時間（処理の回数）。Lua が数えた回数（ticks）が届いていれば、それで数える
+        （$10BB0A は 999.98 秒で止まるが、ticks は止まらない）。届いていなければ $10BB0A の差"""
+        if ticks is not None and hr.get("k0") is not None:
+            return (ticks - hr["k0"]) & 0xFFFFFFFF
+        return (clock - hr["c0"]) & 0xFFFF
 
     def end_hurt_round(self):
         hr = self.hurt_round
