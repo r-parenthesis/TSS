@@ -780,6 +780,19 @@ python3 tss_shot_targets.py build --rom twinspri.zip --bios neogeo.zip --jobs 4
 
 After adding plans to the library, run it again (only plans without `shot_targets` are processed).
 
+**Per-character shot targets (2026-12-10)**
+- The index of zako that appear at about the same time can change with the character.
+  With the shot targets found with character 3, the agent could compare against the wrong zako's HP and hold back a shot it needed
+  (with character 0, the current plan lost the perfect in 18 formations).
+- Shot targets were found from each character's start state, and only for plans where they differ from the same check with character 3,
+  they were added as `shot_targets_by_char` (`{"<character>": [...]}`). At run time, the agent's own character's list is used if there is one.
+- For the plans the agent picks first (938 keys), the successes from the unshifted start, summed over all characters but 3, went from 10,876 to 11,161
+  (the 3 places that got worse — 22/1@13 for character 8, 5/0@14 and 21/1@17 for character 11 — keep character 3's shot targets).
+
+```bash
+python3 tss_shot_targets.py chars --rom twinspri.zip --bios neogeo.zip --jobs 4
+```
+
 **Check at run time**
 
 When the plan is about to fire a shot, the zako targeted by that shot is examined, and the shot is not fired when:

@@ -59,6 +59,7 @@ SIM_HOLDS_WIDE = (0x9C00, 0xA400, 0xAC00, 0xB400, 0xBC00, 0xC400, 0xCC00)   # wi
 SIM_WINDOWS = 6                    # detonation candidates turned into shot sequences per waiting position (earliest first)
 # when making candidates, everything but the plan itself (check results etc.) is dropped
 META = ("chars", "chars_even", "chars_fever", "for_chars", "robust", "mame", "perfect_at", "shot_targets", "found",
+        "shot_targets_by_char",
         "even_from", "faster", "orb_k", "star_at", "hurt_at", "char_speed")
 
 
@@ -157,7 +158,8 @@ class Checker:
         regs = h.base.regs
         life0 = ram[0xD014]
         ctl = PP.make_controller(e, self.sim, demo=False, robust=True)
-        ns = types.SimpleNamespace(zorder=[], zorder_seen=set(), st_used=set(), SHOT_CHECK=True, log=lambda m: None)
+        ns = types.SimpleNamespace(zorder=[], zorder_seen=set(), st_used=set(), SHOT_CHECK=True, agent_char=self.ch,
+                                   log=lambda m: None)
         sim = self.sim
 
         def inp(t):

@@ -10,8 +10,14 @@ Twinkle Star Sprites  手順の各ショットの撃ち込み先（どのザコ�
 「手順で当たる前の体力 - 1」以下（= 撃ったあとの目標の体力にもうなっている）なら撃たない。
 ステージ 1 の序盤などで、体力が減った状態で出てくる編隊ザコに対応するため。
 
+ザコの出る順（同じころに出るザコの番号）は、キャラクターで変わることがある。キャラクター 3 の始めの状態で調べた
+shot_targets のままでは、ほかのキャラクターで別のザコの体力と比べてしまい、撃つべきショットを止めることがある。
+chars は、キャラクターごとの始めの状態（perfect/char_bases/base_c<番号>.tssrec）で撃ち込み先を調べ、キャラクター 3 で
+同じように調べた結果と違う手順にだけ "shot_targets_by_char": {"<キャラクター>": [...]} を入れる（実行時はこちらが優先）。
+
 使い方:
     python3 tss_shot_targets.py build --rom twinspri.zip --bios neogeo.zip [--jobs 4] [--keys ...] [--redo]
+    python3 tss_shot_targets.py chars --rom twinspri.zip --bios neogeo.zip [--jobs 4] [--chars 1,2,4]
 """
 import argparse
 import json
@@ -172,6 +178,73 @@ def merge(lib_path, res):
     json.dump(lib, open(lib_path, "w"), ensure_ascii=False)
 
 
+CHARS = (1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12)    # キャラクター 3 以外（キャラクター 0 は 10 と同じ: PerfectPlayer.CHAR_ALIAS）
+
+
+def _entries(lib):
+    """撃ち込み先を持つ手順の一覧 [(場所, キー, K（オーブ入りの手順の印の数。ふつうの手順は None）, 番号, 手順)]"""
+    out = []
+    for key, pl in lib["plans"].items():
+        for ei, e in enumerate(pl):
+            if e.get("shot_targets") and not e.get("hurt_at"):
+                out.append(("plans", key, None, ei, e))
+    for key, v in lib.get("orb_plans", {}).items():
+        for K, pl in v.items():
+            for ei, e in enumerate(pl):
+                if e.get("shot_targets") and not e.get("hurt_at"):
+                    out.append(("orb_plans", key, K, ei, e))
+    return out
+
+
+def _chars_worker(args):
+    rom, bios, lib_path, ch = args
+    from tss_human_ref import Sim
+    import tss_perfect_play as PP
+    lib = json.load(open(lib_path, encoding="utf-8"))
+    base = os.path.join(HERE, "perfect", "base_state.tssrec") if ch == 3 else \
+        os.path.join(HERE, "perfect", "char_bases", f"base_c{ch}.tssrec")
+    h = Sim(rom, bios, [base])
+    res = {}
+    for where, key, K, ei, e in _entries(lib):
+        fc = e.get("for_chars")
+        if fc and ch != 3 and ch not in fc:
+            continue
+        sc, d, sp = PP.PerfectPlayer.parse_key(key, lib["speed"])
+        ram = h.env.start_script(h.base.ram, sc, d, px=e.get("px", 0xB400), py=max(0x5000, e.get("py", 0x5800)), speed=sp,
+                                 orb=None if K is None else int(K))
+        ctl = PP.make_controller(e, h.sim, demo=True, robust=True)
+        res[f"{where}|{key}|{K}|{ei}"] = trace(h.env, h.sim, ram, h.base.regs, ctl)[1]
+    return ch, res
+
+
+def cmd_chars(a):
+    from concurrent.futures import ProcessPoolExecutor
+    chars = [int(c) for c in a.chars.split(",")] if a.chars else list(CHARS)
+    with ProcessPoolExecutor(max(1, a.jobs)) as ex:
+        out = dict(ex.map(_chars_worker, [(a.rom, a.bios, a.lib, c) for c in [3] + chars]))
+    ref = out.pop(3)
+    lib = json.load(open(a.lib, encoding="utf-8"))
+    n_set = 0
+    for where, key, K, ei, e in _entries(lib):
+        tag = f"{where}|{key}|{K}|{ei}"
+        by = {k: v for k, v in e.get("shot_targets_by_char", {}).items() if int(k) not in chars}
+        for c in chars:
+            tg = out[c].get(tag)
+            if tg is not None and tg != ref.get(tag):
+                by[str(c)] = tg
+        n_set += len(by)
+        if by:
+            e["shot_targets_by_char"] = by
+        else:
+            e.pop("shot_targets_by_char", None)
+    with open(a.lib, "w", encoding="utf-8") as f:
+        json.dump(lib, f, ensure_ascii=False)
+    for c in chars:
+        n = sum(1 for _, _, _, _, e in _entries(lib) if str(c) in e.get("shot_targets_by_char", {}))
+        print(f"キャラクター {c}: 撃ち込み先がキャラクター 3 と違う手順 {n} 個")
+    print(f"完了: {n_set} 個 → {a.lib}")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -185,8 +258,14 @@ def main():
     b.add_argument("--jobs", type=int, default=1)
     b.add_argument("--redo", action="store_true")
     b.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+    c = sub.add_parser("chars", help="キャラクターごとの撃ち込み先（キャラクター 3 と違う分だけ）を入れる")
+    c.add_argument("--rom", required=True)
+    c.add_argument("--bios", required=True)
+    c.add_argument("--lib", default=LIB_PATH)
+    c.add_argument("--chars", default=None, help="このキャラクターの分だけ（既定: 3 以外の全員）")
+    c.add_argument("--jobs", type=int, default=1)
     a = ap.parse_args()
-    cmd_build(a)
+    cmd_chars(a) if a.cmd == "chars" else cmd_build(a)
 
 
 if __name__ == "__main__":
