@@ -545,9 +545,11 @@ static int parse_regs(PyObject *regs, unsigned v[18]) {
 }
 
 /* 止まるまで（または max_insn 命令の目安のクロック数を使い切るまで）実行する */
-static int exec_until_stop(long long max_insn) {
+static int exec_until_stop_cyc(long long left);
+static int exec_until_stop(long long max_insn) { return exec_until_stop_cyc(max_insn * CYC_PER_INSN); }
+/* クロック数 left まで実行する（止まる場所に来たら止まる）。使ったクロック数は g_cycles */
+static int exec_until_stop_cyc(long long left) {
     g_stop = 0; g_fault = 0; g_cycles = 0;
-    long long left = max_insn * CYC_PER_INSN;
     while (left > 0) {
         int chunk = left > (1 << 28) ? (1 << 28) : (int)left;
         int used = m68k_execute(chunk);
@@ -656,9 +658,31 @@ static int score_exec(int frames, long long max_insn_per_frame) {
  *   params: (margin, safe_gap, me_box(4), obj_box(4), hit_states, st_hit, field(xlo, xhi, ylo, yhi), wasted_dist)
  *   share: 0 より大きければ、最初の share フレームの入力が同じ候補は、そこまでを 1 回だけ進め、その状態から続ける
  *          （結果は 1 つずつ先読みした場合と同じ）。
+ *          -1 なら、最初の候補を先に評価し、残りを入力の並びの辞書順に並べ、隣どうしのいちばん長い共通の始まりごとに
+ *          そこまで進めた状態を取っておいて続ける（2026-12-09。結果は同じ。命令数の上限は候補ごとに先読みの始めから数える）。
  *   budget: 0 より大きければ、評価を始めてからこの秒数を過ぎたら、残りの候補を評価しない（結果は None）。
  *           最初の候補は必ず評価する。候補は plans の順に評価する（同じ始まりの候補はまとめて続けて評価する）。
  */
+/* score_exec と同じだが、命令数の上限をクロック数 cyc で与える（share = -1 で、1 回の先読みを区切って進めるとき、
+   区切りごとではなく、先読み全体の上限の残りを渡すため。区切らない場合と同じところで上限に達する） */
+static int score_exec_cyc(int frames, long long cyc) {
+    r_frames = frames; r_nrec = 0; r_pyerr = 0; r_score = 1;
+    g_mode = MODE_RUN;
+    int f = exec_until_stop_cyc(cyc);
+    g_mode = MODE_IDLE;
+    r_score = 0;
+    return f;
+}
+
+/* score の share = -1（共通の始まりを自動で使う）のための、候補の並べ替え（入力の並びの辞書順） */
+static const int *g_sort_seqs; static int g_sort_n;
+static int cmp_seq(const void *a, const void *b) {
+    int i = *(const int *)a, j = *(const int *)b;
+    int c = memcmp(g_sort_seqs + (size_t)i * g_sort_n, g_sort_seqs + (size_t)j * g_sort_n, sizeof(int) * (size_t)g_sort_n);
+    return c ? c : (i < j ? -1 : (i > j));
+}
+static int seq_lcp(const int *a, const int *b, int n) { int k = 0; while (k < n && a[k] == b[k]) k++; return k; }
+
 static PyObject *Core_score(Core *self, PyObject *args) {
     PyObject *regs, *kinds, *plans, *p1, *params;
     int n, prev1, prev2, stop_life, share;
@@ -686,6 +710,8 @@ static PyObject *Core_score(Core *self, PyObject *args) {
     r_sp.bombs0 = self->mem[0x10D021]; r_sp.life0 = self->mem[0x10D014];
     if (n < 1) { PyErr_SetString(PyExc_ValueError, "n must be 1 or more"); return NULL; }
     if (share >= n) share = 0;
+    int autoshare = share < 0;
+    if (autoshare) share = 0;
 
     PyObject *pf = PySequence_Fast(plans, "plans must be a sequence");
     if (!pf) return NULL;
@@ -714,6 +740,95 @@ static PyObject *Core_score(Core *self, PyObject *args) {
     g_waits = &self->waits;
     double t_start = fs_now();
     int evaluated = 0;
+    if (autoshare && np > 0) {
+        /* 共通の始まりを自動で使う（2026-12-09）: 最初の候補を先に評価し、残りは入力の並びの辞書順に評価する。
+           並びが同じ始まりを持つ候補は、分かれる手前までの状態（RAM・CPU・評価の途中の値）を取っておいて、そこから続ける。
+           結果は 1 つずつ先読みした場合と同じ */
+        int *ord = PyMem_Malloc(sizeof(int) * (size_t)np), *lcp = PyMem_Malloc(sizeof(int) * (size_t)np);
+        int *need = PyMem_Malloc(sizeof(int) * (size_t)(n + 1));
+        int cap = n + 1;
+        uint8_t *sram = PyMem_Malloc((size_t)RAM_BYTES * (size_t)cap);
+        unsigned char *sctx = PyMem_Malloc((size_t)g_ctx_size * (size_t)cap);
+        Score *ssc = PyMem_Malloc(sizeof(Score) * (size_t)cap);
+        int *sdep = PyMem_Malloc(sizeof(int) * (size_t)cap * 5);
+        long long *st_cyc = PyMem_Malloc(sizeof(long long) * (size_t)cap);
+        const long long cyc_all = mipf * (long long)n * CYC_PER_INSN;   /* 1 つの先読み全体の上限（区切らない場合と同じ） */
+        if (!ord || !lcp || !need || !sram || !sctx || !ssc || !sdep || !st_cyc) {
+            PyMem_Free(ord); PyMem_Free(lcp); PyMem_Free(need); PyMem_Free(sram); PyMem_Free(sctx); PyMem_Free(ssc); PyMem_Free(sdep);
+            PyMem_Free(st_cyc);
+            PyErr_NoMemory(); goto fail_run;
+        }
+        int *st_t = sdep + cap, *st_p1 = sdep + 2 * cap, *st_p2 = sdep + 3 * cap, *st_end = sdep + 4 * cap;
+        for (Py_ssize_t i = 0; i < np; i++) ord[i] = (int)i;
+        g_sort_seqs = seqs; g_sort_n = n;
+        if (np > 2) qsort(ord + 1, (size_t)(np - 1), sizeof(int), cmp_seq);
+        lcp[0] = 0;
+        for (Py_ssize_t q = 1; q < np; q++) lcp[q] = seq_lcp(seqs + (size_t)ord[q - 1] * n, seqs + (size_t)ord[q] * n, n);
+        int sp = 0;                       /* 取っておいた状態の数（深さの浅い順） */
+        int err = 0;
+        for (Py_ssize_t q = 0; q < np; q++) {
+            if (evaluated > 0 && budget > 0 && fs_now() - t_start > budget) break;
+            int c = ord[q];
+            if (q > 0) while (sp > 0 && sdep[sp - 1] > lcp[q]) sp--;
+            r_in[2].kind = 2; r_in[2].n = n; r_in[2].seq = seqs + (size_t)c * n; r_in[2].fn = NULL;
+            r_stop_life = stop_life;
+            int a = 0, ended = 0;
+            long long used = 0;               /* この候補の先読みで使ったクロック数 */
+            if (sp == 0) {
+                memcpy(self->mem + RAM_BASE_ADDR, ram0, RAM_BYTES);
+                set_regs18(v);
+                r_t = 0; r_first = (v[17] == FRAME_WAIT || v[17] == FRAME_WAIT + 4); r_skip_rec = 0;
+                r_prev[1] = prev1 & 0xFF; r_prev[2] = prev2 & 0xFF;
+                score_reset();
+            } else {
+                int k = sp - 1;
+                a = sdep[k]; ended = st_end[k]; used = st_cyc[k];
+                r_sc = ssc[k];
+                if (!ended) {
+                    memcpy(self->mem + RAM_BASE_ADDR, sram + (size_t)k * RAM_BYTES, RAM_BYTES);
+                    m68k_set_context(sctx + (size_t)k * g_ctx_size);
+                    r_t = st_t[k]; r_prev[1] = st_p1[k]; r_prev[2] = st_p2[k]; r_first = 0; r_skip_rec = 1;
+                }
+            }
+            if (!ended) {
+                /* この候補の後に、ここより深いところで分かれる候補がある深さ（浅い順） */
+                int nn = 0, m = n;
+                for (Py_ssize_t j = q + 1; j < np; j++) {
+                    if (lcp[j] < m) m = lcp[j];
+                    if (m <= a) break;
+                    if (m < n && (nn == 0 || need[nn - 1] != m)) need[nn++] = m;
+                }
+                for (int x = 0; x < nn / 2; x++) { int tmp = need[x]; need[x] = need[nn - 1 - x]; need[nn - 1 - x] = tmp; }
+                for (int x = 0; x <= nn && !ended; x++) {
+                    int d = x < nn ? need[x] : n;
+                    if (d <= a) continue;
+                    int f = score_exec_cyc(d - a, cyc_all - used);
+                    used += g_cycles;
+                    if (f) self->faults++;
+                    ended = f || r_nrec < d - a || used >= cyc_all || (stop_life >= 0 && self->mem[0x10D014] < stop_life);
+                    if (x < nn && sp < cap) {
+                        int k = sp++;
+                        sdep[k] = d; st_end[k] = ended; ssc[k] = r_sc; st_cyc[k] = used;
+                        if (!ended) {
+                            memcpy(sram + (size_t)k * RAM_BYTES, self->mem + RAM_BASE_ADDR, RAM_BYTES);
+                            m68k_get_context(sctx + (size_t)k * g_ctx_size);
+                            st_t[k] = r_t; st_p1[k] = r_prev[1]; st_p2[k] = r_prev[2];
+                        }
+                    }
+                    a = d;
+                    r_first = 0; r_skip_rec = 1;           /* 続きから */
+                }
+            }
+            PyObject *r = score_result();
+            if (!r) { err = 1; break; }
+            PyList_SetItem(res, c, r);
+            done[c] = 1; evaluated++;
+        }
+        PyMem_Free(ord); PyMem_Free(lcp); PyMem_Free(need); PyMem_Free(sram); PyMem_Free(sctx); PyMem_Free(ssc); PyMem_Free(sdep);
+        PyMem_Free(st_cyc);
+        if (err) goto fail_run;
+        np = 0;                           /* 下のふつうの評価はしない */
+    }
     for (Py_ssize_t i = 0; i < np; i++) {
         if (done[i]) continue;
         if (evaluated > 0 && budget > 0 && fs_now() - t_start > budget) break;
@@ -816,6 +931,109 @@ static PyObject *Core_field_objects(Core *self, PyObject *args) {
     return field_list(self->mem, r_kinds, r_kinds_all);
 }
 
+/*
+ * 手順の操作が毎フレーム選ぶ、よける向き（2026-12-09）。Python の計算と同じ結果を返す（先読みの途中で Python の
+ * 計算を何千回も呼ぶと遅いため）。
+ * avoid_pick(mode, px, py, gx, gy, want, speed, look, avoid_r, avoid_att, field(x0, x1, y0, y1), zako_kinds, kinds)
+ *   mode 0: tss_perfect.PlanController._move_bits の avoid の部分。gx / gy は None なら -1。want: 行きたい向き。
+ *           編隊ザコ（zako_kinds）だけを見る。近くにいなければ、または want で avoid_r より近づかなければ want。
+ *   mode 1: tss_perfect_play.EvadeController.__call__。gx / gy は目標（None なら今の位置）。kinds の物体を見る
+ *           （死神 kind 5 は動かないとみなす。半径は編隊ザコなら avoid_r、そのほかは avoid_att）。want は使わない。
+ *   物体はフィールドの 30 枠（$103400 から $100 ごと）。+$28 が 0 でなく、+$7B（種類）が対象のもの。
+ */
+#define AV_OBJ 0x103400u
+static const int av_order[9] = {0, 1, 2, 4, 8, 5, 9, 6, 10};
+static inline long long av_clamp(long long v, long long lo, long long hi) { return v < lo ? lo : (v > hi ? hi : v); }
+static inline long long av_abs(long long v) { return v < 0 ? -v : v; }
+static inline long long av_max(long long a, long long b) { return a > b ? a : b; }
+static int av_kinds(PyObject *seq, unsigned char *mask) {
+    memset(mask, 0, 256);
+    PyObject *f = PySequence_Fast(seq, "kinds must be a sequence");
+    if (!f) return -1;
+    for (Py_ssize_t i = 0; i < PySequence_Fast_GET_SIZE(f); i++) {
+        long k = PyLong_AsLong(PySequence_Fast_GET_ITEM(f, i));
+        if (k == -1 && PyErr_Occurred()) { Py_DECREF(f); return -1; }
+        if (k >= 0 && k < 256) mask[k] = 1;
+    }
+    Py_DECREF(f);
+    return 0;
+}
+
+static PyObject *Core_avoid_pick(Core *self, PyObject *args) {
+    int mode, look;
+    long long px, py, gx, gy, want, speed, avoid_r, avoid_att, x0, x1, y0, y1;
+    PyObject *zk, *ok;
+    if (!PyArg_ParseTuple(args, "iLLLLLLiLL(LLLL)OO", &mode, &px, &py, &gx, &gy, &want, &speed, &look,
+                          &avoid_r, &avoid_att, &x0, &x1, &y0, &y1, &zk, &ok)) return NULL;
+    unsigned char zmask[256], omask[256];
+    if (av_kinds(zk, zmask) < 0 || av_kinds(ok, omask) < 0) return NULL;
+    const uint8_t *m = self->mem;
+    long long ox[30], oy[30], ovx[30], ovy[30], orad[30];
+    int n = 0;
+    for (int i = 0; i < 30; i++) {
+        unsigned o = AV_OBJ + (unsigned)i * 0x100u;
+        unsigned k = rd8(m, o + 0x7B);
+        if (!rd8(m, o + 0x28)) continue;
+        if (mode == 0 ? !zmask[k] : !omask[k]) continue;
+        long long y = rd16(m, o), x = rd16(m, o + 2);
+        long long vx = (int16_t)rd16(m, o + 0x68), vy = (int16_t)rd16(m, o + 0x6A);
+        if (mode == 1 && k == 5) vx = vy = 0;
+        if (mode == 0) {
+            long long reach = avoid_r + (speed + 0x300) * look;
+            if (!(av_abs(x - px) < reach + av_abs(vx) * look && av_abs(y - py) < reach + av_abs(vy) * look)) continue;
+        }
+        ox[n] = x; oy[n] = y; ovx[n] = vx; ovy[n] = vy; orad[n] = zmask[k] ? avoid_r : avoid_att; n++;
+    }
+    if (mode == 0) {
+        if (n == 0) return PyLong_FromLongLong(want);
+        long long bd = 0; int best = -1, bcls = 0;
+        for (int j = -1; j < 9; j++) {
+            int b = j < 0 ? (int)want : av_order[j];
+            long long vx = ((b & 8) ? speed : 0) - ((b & 4) ? speed : 0);
+            long long vy = ((b & 1) ? speed : 0) - ((b & 2) ? speed : 0);
+            long long dmin = 1LL << 30, mx = px, my = py;
+            for (int kk = 1; kk <= look; kk++) {
+                mx = av_clamp(px + vx * kk, x0, x1); my = av_clamp(py + vy * kk, y0, y1);
+                for (int i = 0; i < n; i++) {
+                    long long d = av_max(av_abs(ox[i] + ovx[i] * kk - mx), av_abs(oy[i] + ovy[i] * kk - my));
+                    if (d < dmin) dmin = d;
+                }
+            }
+            if (j < 0) { if (dmin >= avoid_r) return PyLong_FromLongLong(want); continue; }
+            long long gd = av_max(av_abs((gx >= 0 ? gx : mx) - mx), av_abs((gy >= 0 ? gy : my) - my));
+            int cls = dmin >= avoid_r ? 0 : 1;
+            long long v = cls == 0 ? gd : -dmin;
+            if (best < 0 || cls < bcls || (cls == bcls && v < bd)) { best = b; bcls = cls; bd = v; }
+        }
+        return PyLong_FromLong(best);
+    }
+    /* mode 1 */
+    if (gx < 0) gx = px;
+    if (gy < 0) gy = py;
+    int best = -1, bcls = 0; long long b1 = 0, b2 = 0;
+    for (int j = 0; j < 9; j++) {
+        int b = av_order[j];
+        long long vx = ((b & 8) ? speed : 0) - ((b & 4) ? speed : 0);
+        long long vy = ((b & 1) ? speed : 0) - ((b & 2) ? speed : 0);
+        long long margin = 1LL << 30;
+        for (int kk = 1; kk <= look; kk++) {
+            long long mx = av_clamp(px + vx * kk, x0, x1), my = av_clamp(py + vy * kk, y0, y1);
+            for (int i = 0; i < n; i++) {
+                long long d = av_max(av_abs(ox[i] + ovx[i] * kk - mx), av_abs(oy[i] + ovy[i] * kk - my)) - orad[i];
+                if (d < margin) margin = d;
+            }
+        }
+        long long mx = av_clamp(px + vx * look, x0, x1), my = av_clamp(py + vy * look, y0, y1);
+        long long gd = av_max(av_abs(gx - mx), av_abs(gy - my));
+        int cls; long long k1, k2;
+        if (margin >= 0) { cls = 0; k1 = gd; k2 = -margin; } else { cls = 1; k1 = -margin; k2 = gd; }
+        if (best < 0 || cls < bcls || (cls == bcls && (k1 < b1 || (k1 == b1 && k2 < b2)))) {
+            best = b; bcls = cls; b1 = k1; b2 = k2;
+        }
+    }
+    return PyLong_FromLong(best);
+}
+
 static PyObject *Core_coin(Core *self, PyObject *noargs) { return coin_obj(self->mem); }
 
 static PyObject *Core_get_insn(Core *self, void *c) { return PyLong_FromLongLong(g_cycles / CYC_PER_INSN); }
@@ -841,6 +1059,7 @@ static PyMethodDef Core_methods[] = {
     {"hitbox", (PyCFunction)Core_hitbox, METH_VARARGS, "hitbox(obj)"},
     {"field_objects", (PyCFunction)Core_field_objects, METH_VARARGS, "field_objects(kinds=None)"},
     {"coin", (PyCFunction)Core_coin, METH_NOARGS, "coin()"},
+    {"avoid_pick", (PyCFunction)Core_avoid_pick, METH_VARARGS, "手順の操作のよける向き（PlanController / EvadeController と同じ計算）"},
     {NULL}
 };
 

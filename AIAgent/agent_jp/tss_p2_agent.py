@@ -48,7 +48,8 @@ decide() を書き換えて AI を作ります。
                 (つないだ最初に 1 回。Lua の CONFIG.mode・p1_cpu・perfect_demo と、このつながりが操作する側。
                  side = 1 なら、届いた RAM とレジスタの 1P と 2P を入れ替えて見る。README_side.md)
     Python -> MAME
-        A <bits> <frame>   bits: 1=上 2=下 4=左 8=右 16=ショット 32=ボム。frame はどの S への返事か
+        A <bits> <frame> <next>   bits: 1=上 2=下 4=左 8=右 16=ショット 32=ボム。frame はどの S への返事か。
+                           next: 次のフレームに押すと見込む入力（NEXT_HINT。次の返事が遅れたときに MAME の Lua が使う）
 
 座標は内部単位（128 = 1 ドット、Y は上が大きい）。2P のフィールドは
 X = 0x9800..0xD000, Y = 0x5000..0xA000。
@@ -448,6 +449,19 @@ STUN_MASH = True
 # この局面への返事は、次の局面（同じ処理の回の終わり。次のフレームを待つループ）への返事で上書きされるので、考えなくてよい
 MID_LOGIC_SKIP = True
 FRAME_WAIT_PC = (0x00492A, 0x00492F)
+# 返事「A <bits> <frame> <next>」の 3 つ目の数に、次のフレームに押すと見込む入力を付ける（NEXT_HINT）。
+# MAME の Lua は、次のフレームへの返事が py_timeout までに来なかったとき、前の入力のままにする代わりにこれを使う。
+# 見込みは、手順の実行中は PerfectPlayer.next_hint（かわす動きの続き・手順のコントローラーの次の入力）、ふだんは
+# Agent.next_hint（選んだ動きの並びの次の動き）。False（--no-next-hint）なら今の入力と同じ値を付ける（前の入力のままと同じ）
+NEXT_HINT = True
+
+
+def _next_hint(obj, bits):
+    """obj.next_hint(bits)（bits は今返す入力）の値。例外が出たら None（今の入力を返す処理は止めない）"""
+    try:
+        return obj.next_hint(bits)
+    except Exception:
+        return None
 STUN_PATTERN = (0x15, 0x0A)     # 上・左・A / 下・右
 STUN_STATE = 6
 # はじかれた硬直（$105940 = 5）と気絶（6）: この間は動けず、ボムも出せない。体力が少ないとき（2026-12-07 の試験では 4）は、
@@ -1930,11 +1944,13 @@ class Agent:
             if self.plan_seq:
                 self.plan = self.plan_seq.pop(0)
             self.plan_age += 1
-        fire = self.fire_at(1) if self.fire_ok(s) else 0
+        self.fire_on = self.fire_ok(s)
+        fire = self.fire_at(1) if self.fire_on else 0
         if (self.goal is not None and self.goal[2] == "wait"
                 and max(abs(s.x - self.goal[0]), abs(s.y - self.goal[1])) <= self.GOAL_HOLD_FIRE
                 and not any(o.kind in (1, 2, 3) for o in s.objects)):
             fire = 0
+            self.fire_on = False
         bits |= self.plan | fire
         if self.HURT_LOG:
             near = sorted(s.objects, key=lambda o: max(abs(o.x - s.x), abs(o.y - s.y)))[:4]
@@ -1974,6 +1990,13 @@ class Agent:
         return bits
 
     last_first_hit = H + 1
+    fire_on = False
+
+    def next_hint(self, bits=None) -> int:
+        """次のフレームに押すと見込む入力（decide の後に呼ぶ）。選んだ動きの並びの次の動きと、撃つ・撃たないの周期の次の値。
+        ボムは含めない。返事に付けて送り、次のフレームへの返事が遅れたときに Lua が使う"""
+        move = self.plan_seq[0] if self.plan_seq else self.plan
+        return move | (self.fire_at(1) if self.fire_on else 0)
 
 
 class SimpleAgent:
@@ -2068,27 +2091,35 @@ def seq_update(seq, ram: bytes, frame: int):
               file=sys.stderr, flush=True)
 
 
-def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[str] = None,
-          record_rotate: int = 36000, pipe: Optional[str] = None):
-    """MAME からの接続を待ち、毎フレームの状態に入力を返す。
-
-    record_dir: 指定すると、届いた状態をすべて記録する（tss_record.py の形式。接続ごと・
-                record_rotate フレームごとに新しいファイル）。
-    返事は「A <bits> <frame>」。考えるのが遅れて次の状態がもう届いているときは、その状態では考えずに
-    前の入力をすぐ返して追いつく（遅れた返事を MAME が 1 フレームずつ使って遅れが残るのを防ぐ）。
-    """
-    import select
-    agent = Agent()
-    perfect = PERFECT
+def attach_perfect(agent, perfect):
+    """パーフェクトの手順（PerfectPlayer）に、先読みの道具をつなぐ（serve と、記録からの再現の試験で使う）"""
     if perfect is not None and hasattr(perfect, "evaluator"):
-        # かわしてから手順に戻る（--dodge）: 手順の続きと、かわす動きの先読みに使う
-        perfect.evaluator = ((lambda st_, plans_: agent.evaluate_plans(st_, plans_, fire=False))
+        # かわしてから手順に戻る（--dodge）: 手順の続きと、かわす動きの先読みに使う。
+        # share・deadline は evaluate_plans と同じ（共通の始まりの共有と、時間の上限）
+        perfect.evaluator = ((lambda st_, plans_, share=0, deadline=None:
+                              agent.evaluate_plans(st_, plans_, fire=False, share=share, deadline=deadline))
                              if GAME_SIM is not None else None)
         perfect.plan_sim = GAME_SIM
         perfect.path_gap = path_min_gap       # 手順に戻る動きの先読みで、攻撃などとの箱のすき間を測る
         perfect.gap_kinds = DODGE_KINDS
         perfect.agent = agent
         perfect.death_arrival = death_arrival
+
+
+def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[str] = None,
+          record_rotate: int = 36000, pipe: Optional[str] = None):
+    """MAME からの接続を待ち、毎フレームの状態に入力を返す。
+
+    record_dir: 指定すると、届いた状態をすべて記録する（tss_record.py の形式。接続ごと・
+                record_rotate フレームごとに新しいファイル）。
+    返事は「A <bits> <frame> <next>」（next は次のフレームに押すと見込む入力。NEXT_HINT）。
+    考えるのが遅れて次の状態がもう届いているときは、その状態では考えずに
+    前の入力をすぐ返して追いつく（遅れた返事を MAME が 1 フレームずつ使って遅れが残るのを防ぐ）。
+    """
+    import select
+    agent = Agent()
+    perfect = PERFECT
+    attach_perfect(agent, perfect)
     seq = None
     if SEQ_PREDICT:
         from tss_formation_seq import SeqTracker
@@ -2217,6 +2248,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                         agent.observe(st)             # 送られた攻撃の出現・飛び出し（手順の実行中も毎フレーム）
                     except Exception:
                         pass
+                    hint = None        # 次のフレームに押すと見込む入力（返事に付ける。None なら今の入力と同じ）
                     if mode == "record":
                         bits = 0
                     elif nodecide:
@@ -2267,11 +2299,15 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                             last_lc = lc
                             if pb is not None:
                                 bits = pb
+                                if NEXT_HINT and hasattr(perfect, "next_hint"):
+                                    hint = _next_hint(perfect, bits)
                             elif still >= 3:              # 処理落ち（1〜2 フレーム）ではなく、止まっている（メニューを開いているなど）
                                 bits = 0                  # 何も押さない（練習メニューは 2P のボタンでも動くので、押したままにしない）
                             else:
                                 agent.goal = perfect.prep_goal(st) if hasattr(perfect, "prep_goal") else None
                                 bits = agent.decide(st)
+                                if NEXT_HINT and hasattr(agent, "next_hint"):
+                                    hint = _next_hint(agent, bits)
                             last_bits = bits
                         except Exception:
                             errors += 1
@@ -2286,14 +2322,17 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                         # 気絶中は連打だけ（遅れて考えなかったフレームも、押す・離すが交互になるように）
                         bits = STUN_PATTERN[0] if last_bits != STUN_PATTERN[0] else STUN_PATTERN[1]
                         last_bits = bits
+                        hint = STUN_PATTERN[1] if bits == STUN_PATTERN[0] else STUN_PATTERN[0]
                     if perfect is not None:
                         for addr, data in perfect.pop_writes():
                             for i, v in enumerate(data):
                                 a = addr + i if side == 2 else swap_addr(addr + i)
                                 f.write(b"W %d %d\n" % (a, v))
                     if not nodecide or pipe:
-                        # FBNeo の Lua は読むのを待たずに戻れないので、X の状態にも A の行を返す（Lua は A の行まで読んで入力は使わない）
-                        f.write(b"A %d %d\n" % (bits, st.frame))
+                        # FBNeo の Lua は読むのを待たずに戻れないので、X の状態にも A の行を返す（Lua は A の行まで読んで入力は使わない）。
+                        # 3 つ目の数は次のフレームに押すと見込む入力（NEXT_HINT）。MAME の Lua は、次のフレームへの返事が py_timeout
+                        # までに来なかったとき、前の入力の代わりにこれを使う（古い版の Lua は 3 つ目の数を読まない）
+                        f.write(b"A %d %d %d\n" % (bits, st.frame, bits if hint is None else hint))
                     nodecide = False
                     if record_dir:
                         if rec is None:
@@ -2453,6 +2492,8 @@ def main():
                     help="候補の先読みを、2P の体力が減ったフレームで打ち切るのをやめる（打ち切ると速い。tss_fastsim のときだけ）")
     ap.add_argument("--no-boss-check", action="store_true",
                     help="パーフェクトの手順を始める前に、ボスが手順の通り道に来るかを確かめるのをやめる（来るなら手順を始めない）")
+    ap.add_argument("--no-next-hint", action="store_true",
+                    help="返事に次のフレームの見込みの入力を付けない（今の入力と同じ値を付ける。NEXT_HINT を止める）")
     ap.add_argument("--no-mid-logic-skip", action="store_true",
                     help="ゲームの処理の途中で届いた局面（処理落ちのとき）でも考える（2026-12-04 までの動き。MID_LOGIC_SKIP を止める）")
     ap.add_argument("--no-death-escape", action="store_true",
@@ -2608,11 +2649,12 @@ def main():
     Agent.CENTER_HOLD = a.center_hold
     if a.bomb_frames is not None:
         Agent.DANGER_BOMB = a.bomb_frames
-    global STUN_MASH, MID_LOGIC_SKIP, HIT_STATES_REAL, INV_DEATH
+    global STUN_MASH, MID_LOGIC_SKIP, HIT_STATES_REAL, INV_DEATH, NEXT_HINT
     INV_DEATH = not a.no_inv_death
     STUN_MASH = not a.no_stun_mash
     HIT_STATES_REAL = not a.no_stun_hit
     MID_LOGIC_SKIP = not a.no_mid_logic_skip
+    NEXT_HINT = not a.no_next_hint
     Agent.LURE = not a.no_lure
     Agent.DEATH_LOG = a.death_log
     global SEQ_PREDICT

@@ -73,13 +73,20 @@ class _U:
 
 
 # 先読みでは飛ばす、画面の表示だけのための処理（入口に RTS を置く。2026-12-04）。
-# ゲーム中の 1 フレームの 68000 の命令の約 6 割がこれらで、飛ばしても 2P の盤面の物体・自機・当たり判定の箱・コイン・
-# ボムの数・体力は変わらない（README_fastsim.md の「表示の処理を飛ばす」）。
+# ゲーム中の 1 フレームの 68000 の命令の約 6 割がこれらで（2026-12-09 に加えた分で、残りのさらに約 3 割）、
+# 飛ばしても 2P の盤面の物体・自機・当たり判定の箱・コイン・ボムの数・体力は変わらない（README_fastsim.md の「表示の処理を飛ばす」）。
 SKIP_DISPLAY = (
     0x0021B0,   # 物体を表示の順に並べ替える（$108500 の一覧）
     0x00307A,   # スプライトの表示（映像の部品 $3C0000 へ書く）
     0x002FE8,   # 文字の面（FIX）への転送
     0x004744,   # 色の計算（$109000〜 の色の表）
+    # 2026-12-09 に加えたもの（これで先読みの 1 フレームの命令が約 7,700 → 約 5,600）
+    0x01AB5C,   # 各プレイヤーの状態の表示（表示用の欄 $10C015・$10C060〜 / $10D015・$10D060〜、$10BB70〜、文字の面）
+    0x0051B6,   # 背景の面のスクロールの値を映像の部品へ書く（$0051A8 / $0051AE / $0051B4 の共通の部分）
+    0x01780A,   # 背景のスクロールを進め、新しく見えた部分を描く（$108200〜 の表示の位置、$004A3C / $004A30）
+    0x00CDDC,   # 文字の並びを文字の面へ書く
+    0x00C358,   # クレジットの表示（「次のフレームを待つ」処理 $0048EA から呼ばれる）
+    0x00C48E,   # 同上
 )
 
 
@@ -125,6 +132,10 @@ class FastSim:
         c.mem_write(0xC04200, rng)
         self.u = _U(c)
         self.max_insn_per_frame = 300000
+        # 最初のフレームの区切りまで進まない局面（2026-12-09）: (ram, regs, 進まなかった命令数)。先読みが命令数の上限まで
+        # 空回りした局面から、同じ上限以下で先読みするときは、すぐに同じ結果（1 フレームも進まない）を返す
+        self._stuck = None
+        self.stuck_skips = 0
         self.record_boxes = False
         self.last_boxes = []
         self.last_player_path = []
@@ -176,13 +187,37 @@ class FastSim:
         整数（ずっと同じ値）も受け付ける。並びや整数なら、先読みの途中で Python を呼ばないので速い。
         stop_on_hit: 2P の体力（$10D014）が減ったフレームまでで止める（戻り値はそのフレームまでの一覧）"""
         c = self.core
+        cap = self.max_insn_per_frame * max(1, frames)
+        if self._stuck_hit(ram, regs, cap):
+            self.last_player_path, self.last_boxes = [], []
+            return []
         c.mem_write(RAM_BASE, bytes(ram))
         out, ppos, boxes, _ = c.run(tuple(regs), frames, kinds, p2_input, p1_input, ram[0xFD96], ram[0xFD9C],
                                     self.max_insn_per_frame * max(1, frames), bool(self.record_boxes),
                                     ram[0xD014] if stop_on_hit else -1)
         self.last_player_path = ppos
         self.last_boxes = boxes if boxes is not None else []
+        if not out and c.last_insn >= cap:
+            self._stuck_note(ram, regs, c.last_insn)
         return out
+
+    # ---- 最初のフレームの区切りまで進まない局面 ----
+    # 先読みの入力（2P・1P）は、フレームの区切りで入れる（C の next_frame）。最初の区切りまでは、どの入力を与えても
+    # 動きは同じなので、ある命令数で区切りに届かなかった局面は、それ以下の上限ではどの入力でも 1 フレームも進まない。
+    # 記録の局面のおよそ 0.2% がこれに当たり（Lua が状態を取ったときの CPU の位置による）、先読み 1 回が上限の
+    # 720 万命令（約 48 ms）まで空回りして、1 フレームで 100 ms を超えることがあった。
+    # 同じ局面は、エージェントが 1 フレームの間に渡す同じ ram（bytes）と regs で見分ける（ram を持っておくので、
+    # 同じ id が別の局面に使われることはない）
+    def _stuck_hit(self, ram, regs, cap: int) -> bool:
+        st = self._stuck
+        if st is not None and st[0] is ram and st[1] == tuple(regs) and cap <= st[2]:
+            self.stuck_skips += 1
+            return True
+        return False
+
+    def _stuck_note(self, ram, regs, insn: int):
+        if isinstance(ram, bytes):
+            self._stuck = (ram, tuple(regs), insn)
 
     # 候補をまとめて C の中で評価できること（score_plans。tss_p2_agent.score_candidate と同じ結果）
     FAST_SCORE = True
@@ -194,9 +229,16 @@ class FastSim:
         記録（物体の一覧・箱など）を Python の値として作らず、C の中でフレームごとに評価するので速い。
         params: (margin, safe_gap, me_box, obj_box, hit_states, st_hit, (xlo, xhi, ylo, yhi), wasted_dist)
         share: 最初の share フレームの入力が同じ候補は、そこまでを 1 回だけ進め、その状態から続ける（結果は同じ）。
+        share = -1 なら、候補を入力の並びの順に並べ、隣どうしで同じ入力が続く長さ（いちばん長い共通の頭）ごとに、
+        そこまで進めた状態を取っておき、そこから続ける（2026-12-09。結果は同じ。最初の候補は先に評価する）。
+        命令数の上限（max_insn_per_frame × frames）は、候補ごとに、共通の頭の分も含めて先読みの始めから数える（1 つずつ
+        先読みした場合と同じ）。
         budget: 0 より大きければ、この秒数を過ぎたら残りの候補を評価しない（その結果は None。最初の候補は必ず評価する）。
         p1_input は整数か None。学習済みの評価（score_candidate の value）は 0.0。"""
         c = self.core
+        if self._stuck_hit(ram, regs, self.max_insn_per_frame * max(1, frames)):
+            # 1 フレームも進まない: どの候補も、評価を始めたときの値のまま（C の score_reset と score_result と同じ）
+            return [(frames + 1, params[1], False, False, 0, 0.0, frames + 1, 0) for _ in plans]
         c.mem_write(RAM_BASE, bytes(ram))
         return c.score(tuple(regs), frames, kinds, plans, p1_input, ram[0xFD96], ram[0xFD9C],
                        self.max_insn_per_frame, ram[0xD014] if stop_on_hit else -1, params, share, float(budget))

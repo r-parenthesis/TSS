@@ -107,6 +107,11 @@ class EvadeController(P.PlanController):
         self.frame += 1
         self.prev_fire = False
         py, px = struct.unpack(">HH", bytes(self.sim.u.mem_read(0x105900, 4)))
+        core = getattr(self.sim, "core", None) if P.AVOID_C else None
+        if core is not None and hasattr(core, "avoid_pick"):
+            gx, gy = self.goal if self.goal else (-1, -1)
+            return core.avoid_pick(1, px, py, gx, gy, 0, self.SPEED, self.LOOK, self.AVOID_R, self.AVOID_ATT, self.FIELD,
+                                   P.ZAKO_KINDS, self.KINDS)
         gx, gy = self.goal if self.goal else (px, py)
         blk = bytes(self.sim.u.mem_read(0x100000 + P.P2F, 30 * 0x100))
         objs = []
@@ -405,10 +410,13 @@ class PerfectPlayer:
         self.n_dodges = 0
         self.safe_until = -1     # known that "continuing the plan does not get hit" up to this frame
         self.dodge_log = None
-        self.dodge_stats = {"continue": 0, "dodge": 0, "none": 0}
+        self.dodge_stats = {"continue": 0, "dodge": 0, "none": 0, "eval_cut": 0, "carried": 0}
+        self.dodge_carry = None      # (key, t, [(direction, k), ...]): dodge candidates not evaluated in the previous frame because of the time limit
         self.rescue_stats = {"tried": 0, "rescued": 0, "evade": 0, "dodge_checked": 0, "dodge_kept": 0,
                              "out_of_time": 0, "carried": 0}
         self.frame_deadline = None   # reply deadline for this frame (time.time(); none if FRAME_BUDGET is None)
+        self.soft_deadline = None    # this frame's soft deadline (FRAME_SOFT; used for work that can be put off)
+        self.soft_on = False         # while True, _time_left returns the time left until the soft deadline
         self.rescue_resume = None    # when rescue candidates could not all be checked in time: (key, last t checked, candidate number, time used)
         self.aim_stats = {"checked": 0, "danger": 0, "shift": 0, "no_shift": 0, "cancelled": 0, "deferred": 0}
         self.move_stats = {"checked": 0, "stopped": 0}
@@ -584,23 +592,54 @@ class PerfectPlayer:
 
     def _lure_try(self, s, key, t):
         """Whether moving to the edge position now without firing keeps the perfect and avoids hits. If so, (name, (x, y), next waiting position or None, leave time).
-        If the next formation's waiting position is known, check candidates farthest from it first, and head to it in time for the next formation"""
+        If the next formation's waiting position is known, check candidates farthest from it first, and head to it in time for the next formation
+        (runs _lure_job to the end at once)"""
+        self.lure_ctx = (s, t)
+        job = self._lure_job(key)
+        try:
+            while True:
+                next(job)
+        except StopIteration as e:
+            return e.value
+
+    def _run_lure_job(self):
+        """Advance lure_job until the soft time (FRAME_SOFT) is used up (at least one lookahead). (result, finished)"""
+        job = self.lure_job
+        try:
+            while True:
+                next(job)
+                if self._soft_left() <= 0:
+                    return None, False
+        except StopIteration as e:
+            return e.value, True
+        except Exception as e:
+            self.log(f"[perfect] lure check failed ({e})")
+            return None, True
+
+    def _lure_job(self, key):
+        """The body of _lure_try (a generator). Yields after each lookahead. The state and time are taken from
+        self.lure_ctx's (s, t) each time (when the work is spread over several frames, it looks ahead from that frame's state)"""
         ok = lambda r: r[0] is not None and not r[1] and r[2][0] > 0 and r[2][1] + 1 == r[2][0]
+        s, t = self.lure_ctx
         nw = self._next_wait(s) if self.LURE_NEXT else None
         if nw is not None:
-            g = self._lure_try_next(s, t, nw, ok)
+            g = yield from self._lure_try_next(nw, ok)
             if g is not None:
                 return g
         # next waiting position unknown, or no candidate fits it: fixed order (bottom left -> top right)
         for name, gx, gy in self.LURE_GOALS:
+            s, t = self.lure_ctx
             r = self._lure_sim(s, t, LureController(self.plan_sim, (gx, gy)))
             if ok(r):
                 return name, (gx, gy), None, None
+            yield
         return None
 
-    def _lure_try_next(self, s, t, nw, ok):
-        """Check candidates in order of distance from the next waiting position nw = (x, y, key). Same form as _lure_try if found, else None"""
+    def _lure_try_next(self, nw, ok):
+        """Check candidates in order of distance from the next waiting position nw = (x, y, key) (a generator; yields after
+        each lookahead). Same form as _lure_try if found, else None"""
         wx, wy, nkey = nw
+        s, t = self.lure_ctx
         v = max(1, self.cur_speed(s.ram))
         cheb = lambda ax, ay, bx, by: max(abs(ax - bx), abs(ay - by))
         cands = sorted(self.LURE_CANDS, key=lambda c: -cheb(c[1], c[2], wx, wy))
@@ -609,7 +648,9 @@ class PerfectPlayer:
             if away < self.LURE_MIN_AWAY:
                 break
             # first, look ahead staying at the destination until the formation ends
+            s, t = self.lure_ctx
             r = self._lure_sim(s, t, LureController(self.plan_sim, (gx, gy)))
+            yield
             if not ok(r):
                 continue
             arrive = -(-cheb(s.x, s.y, gx, gy) // v)            # until reaching the destination
@@ -619,7 +660,9 @@ class PerfectPlayer:
                 continue                                          # too little time to stay (little diverting effect)
             if leave < t + r[0]:
                 # leave before the formation ends: check that this movement also keeps the perfect and avoids hits
+                s, t = self.lure_ctx
                 r2 = self._lure_sim(s, t, LureController(self.plan_sim, (gx, gy), (wx, wy), leave))
+                yield
                 if not ok(r2):
                     continue
             return name, (gx, gy), (wx, wy, nkey), leave
@@ -648,6 +691,7 @@ class PerfectPlayer:
         self.prev_t, self.prev_bits = None, None
         self.last_lives = (ram[LIFE1], ram[LIFE])
         self.lure, self.lure_next, self.lure_tries = None, 0, 0
+        self.lure_job, self.lure_ctx = None, None
         self.lure_wait, self.lure_wait_plan = None, None
         self.dodging, self.n_dodges, self.safe_until, self.dodge_log = None, 0, -1, None
         self.aim_checked, self.pre_dodge = set(), None
@@ -696,6 +740,9 @@ class PerfectPlayer:
         if ram is None:
             return None
         self.frame_deadline = (time.time() + self.FRAME_BUDGET) if self.FRAME_BUDGET else None
+        self.soft_deadline = (time.time() + self.FRAME_SOFT) if (self.FRAME_BUDGET and self.FRAME_SOFT) else None
+        self.soft_on = False
+        self.hint_t = None
         self.cur_ticks = getattr(s, "ticks", None)
         self.shim.ram = ram
         in_round = ram[0x5928] != 0 and ram[0x597A] == 1
@@ -711,6 +758,7 @@ class PerfectPlayer:
                 t = (self._logic(ram, s.frame) - self.lc0) & 0xFFFF
             else:
                 t = s.frame - f0
+            self.hint_t = t
             # End of round: either life reached 0 (2 frames later the zako in the scene disappear and the control flag $10597A becomes 0),
             # left the round, or the game logic count went back (the next round started; t becomes large).
             # The result kind $10BB04 keeps its previous value, so it is not used. Who won is decided by the life values at the frame life reached 0,
@@ -814,17 +862,22 @@ class PerfectPlayer:
                     # shorten the end wait (hundreds of frames) so the game chooses the next formation at once (= judges the perfect and adds the bonus)
                     self.shim.u.mem_write(0x100000 + S2 + 0x502, b"\0\x08")
             else:
-                if (self.lure is None and self.LURE and not self.demo and self.plan_sim is not None and s.regs is not None
-                        and t >= self.lure_next and self.lure_tries < self.LURE_TRIES
+                if (self.lure is None and self.lure_job is None and self.LURE and not self.demo and self.plan_sim is not None
+                        and s.regs is not None and t >= self.lure_next and self.lure_tries < self.LURE_TRIES
                         and ram[S2 + 0x50F] > 0 and ram[S2 + 0x50A] != 0):
-                    # the chain has started and all zako have appeared: look ahead whether moving to the edge without firing still gives a perfect
+                    # the chain has started and all zako have appeared: look ahead whether moving to the edge without firing
+                    # still gives a perfect. The check is split per lookahead (up to LURE_CHECK_MAX frames); once the soft
+                    # time (FRAME_SOFT) has passed, it continues in the next frame (2026-12-09: 8 lookaheads in a row in
+                    # one frame once took 77 ms)
                     self.lure_next = t + self.LURE_RETRY
                     self.lure_tries += 1
-                    try:
-                        g = self._lure_try(s, key, t)
-                    except Exception as e:
-                        g = None
-                        self.log(f"[perfect] lure check failed ({e})")
+                    self.lure_job = self._lure_job(key)
+                g = None
+                if self.lure_job is not None and self.lure is None and s.regs is not None:
+                    self.lure_ctx = (s, t)
+                    g, done = self._run_lure_job()
+                    if done:
+                        self.lure_job = None
                     if g:
                         name, goal, nw, leave = g
                         self.lure = LureController(self.shim, goal, nw[:2] if nw else None, leave)
@@ -1577,6 +1630,42 @@ class PerfectPlayer:
     CONTINUE_GAP = 1 * DOT
     PLAYER_SPEED = 0xD0        # player movement per frame (for estimates without --rom)
 
+    hint_t = None
+
+    def next_hint(self, bits=None):
+        """The input expected to be returned in the next frame (plan time t + 1). None when no plan is running (the
+        agent's guess is used). While dodging, side-stepping or waiting, the input that continues that movement. Otherwise
+        the input of a copy of the plan's controller advanced by one frame (without the shot check _filter_fire). The
+        controller is shown the player moved by one frame with the current input bits (from the current position it cannot
+        foresee left/right flips or stops around its target). Call after step"""
+        if not self.active or self.hint_t is None:
+            return None
+        tn = self.hint_t + 1
+        if self.dodging is not None:
+            dir_, until, back = self.dodging[:3]
+            if tn < until:
+                return dir_
+            if tn < back:
+                return 0
+        if self.pre_dodge is not None and tn >= self.pre_dodge[0]:
+            return self.pre_dodge[1]
+        from tss_dodge import clone_controller
+        c = clone_controller(self.lure if self.lure is not None else self.active[2])
+        ram0 = self.shim.ram
+        if bits and bits & 0x0F and ram0 is not None and len(ram0) >= 0x10000:
+            v = self.cur_speed(ram0)
+            y, x = struct.unpack(">HH", ram0[0x5900:0x5904])
+            x0, x1, y0, y1 = P.PlanController.FIELD
+            x = min(max(x + (v if bits & 8 else 0) - (v if bits & 4 else 0), x0), x1)
+            y = min(max(y + (v if bits & 1 else 0) - (v if bits & 2 else 0), y0), y1)
+            m = bytearray(ram0)
+            m[0x5900:0x5904] = struct.pack(">HH", y, x)
+            self.shim.ram = bytes(m)
+        try:
+            return plan_bits(c, tn)[0]
+        finally:
+            self.shim.ram = ram0
+
     def _plan_inputs(self, s, ctl, t, n):
         """Inputs for the next n frames if the plan continues as is (obtained by running a copy of the controller in the simulator)"""
         from tss_dodge import clone_controller
@@ -1766,6 +1855,7 @@ class PerfectPlayer:
     # the plan check came in the same frame, and the reply was 2 frames late)
     AIM_PER_FRAME = 1
     AIM_MIN_LEFT = 0.015
+    AIM_MIN_SOFT = 0.008       # if less than this is left of the soft time (FRAME_SOFT), put it off to the next frame (2026-12-09)
 
     def _shift_hits_now(self, s, ctl, t, d, k):
         """whether life drops when pressing d for k frames from now (plan frame t) and then going back to the plan
@@ -1812,7 +1902,7 @@ class PerfectPlayer:
         ag = self.agent
         if ag is None or self.plan_sim is None or s.regs is None or self.dodge_table is None or self.pre_dodge is not None:
             return
-        if self.AIM_PER_FRAME and self._time_left() < self.AIM_MIN_LEFT:
+        if self.AIM_PER_FRAME and (self._time_left() < self.AIM_MIN_LEFT or self._soft_left() < self.AIM_MIN_SOFT):
             self.aim_stats["deferred"] += 1
             return
         n_checked = 0
@@ -1995,13 +2085,22 @@ class PerfectPlayer:
         H = self.DODGE_H
         use_sim = self.evaluator is not None and self.plan_sim is not None and s.regs is not None
         if use_sim:
+            # evaluate first the candidates that were not evaluated in the previous frame because of the time limit
+            carry = self.dodge_carry
+            self.dodge_carry = None
+            first = [dk for dk in carry[2] if dk in allowed] if carry and carry[0] == key and carry[1] == t - 1 else []
+            rest = [dk for dk in allowed if dk not in first]
+            seqs = lambda lst: [[d] * min(k, H) + [0] * max(0, H - k) for d, k in lst]
             try:
                 plan_seq = self._plan_inputs(s, ctl, t, H)
-                cands = [plan_seq] + [[d] * min(k, H) + [0] * max(0, H - k) for d, k in allowed]
-                evs = self.evaluator(s, cands)
+                evs = self._eval_dodges(s, [[plan_seq] + seqs(first), seqs(rest)])
             except Exception as e:
                 self.log(f"[perfect] dodge: prediction failed ({e}); stop the plan")
                 return None
+            ev_of = dict(zip(first + rest, evs[1:]))
+            cut = [dk for dk in allowed if ev_of.get(dk) is None]
+            if cut:
+                self.dodge_stats["eval_cut"] += 1
             real_hit = lambda ev: ev[6]
             if real_hit(evs[0]) > H and (not self.CONTINUE_MARGIN or evs[0][1] > self.CONTINUE_GAP):
                 self.safe_until = t + 3            # re-check every 3 frames
@@ -2012,16 +2111,21 @@ class PerfectPlayer:
                 return "continue"
             best = None
             safe = []
-            for (d, k), ev in zip(allowed, evs[1:]):
-                if real_hit(ev) <= H:
+            for (d, k) in allowed:
+                ev = ev_of.get((d, k))
+                if ev is None or real_hit(ev) <= H:
                     continue
                 sc = (ev[0], ev[1], -k)            # boxes approach later, larger gap, shorter
                 safe.append((sc, (d, k)))
                 if best is None or sc > best[0]:
                     best = (sc, (d, k))
+            # if the hit when following the plan is still some frames away (it can be carried to the next frame), the rescue
+            # lookaheads are cut at the soft time (FRAME_SOFT)
+            soft = real_hit(evs[0]) > self.RESCUE_CARRY_MIN
             if best is not None and self.RESCUE and self.RESCUE_DODGE_CHECK:
                 # look ahead dodge candidates to the formation end after returning to the plan, and choose those that keep the perfect
-                r = self._rescue(s, key, ctl, t, why, dodges=[dk for _sc, dk in sorted(safe, reverse=True)], only_dodges=True)
+                r = self._rescue_soft(soft, s, key, ctl, t, why, dodges=[dk for _sc, dk in sorted(safe, reverse=True)],
+                                      only_dodges=True)
                 if r is not None and r != "pending":
                     return r
             if best is not None and self.DODGE_VERIFY:
@@ -2029,6 +2133,13 @@ class PerfectPlayer:
                 # for k + DODGE_TAIL frames and choose, best first, those that really do not hit (2026-12-04 test play:
                 # after dodging down for 20 frames, returning to the plan moved toward a boss coming straight down and hit it at the bottom of the screen)
                 best = self._verify_dodges(s, ctl, t, [dk for _sc, dk in sorted(safe, reverse=True)], key)
+            if best is None and cut and real_hit(evs[0]) > self.RESCUE_CARRY_MIN:
+                # some candidates were left unevaluated by the time limit: if the hit when following the plan is still
+                # some frames away, follow the plan for one more frame and evaluate the rest first in the next frame
+                # (the same idea as the rescue's "pending")
+                self.dodge_carry = (key, t, cut)
+                self.dodge_stats["carried"] += 1
+                return "continue"
             if best is None:
                 self.dodge_stats["none"] += 1
                 if allowed:
@@ -2037,7 +2148,7 @@ class PerfectPlayer:
                     # following the plan hits soon: skip the time-consuming rescue lookahead and leave it to normal evasion at once (do not delay the reply)
                     return None
                 if self.RESCUE:
-                    r = self._rescue(s, key, ctl, t, why, dodges=list(allowed))
+                    r = self._rescue_soft(soft, s, key, ctl, t, why, dodges=list(allowed))
                     if r == "pending":
                         # candidates could not all be checked within this frame's time. If the hit when following the plan is still further ahead,
                         # continue the plan for just one frame and check the remaining candidates on the next frame
@@ -2073,6 +2184,36 @@ class PerfectPlayer:
         self.dodge_log = (key, "dodge", t)
         self.log(f"[perfect] formation {key}: t={t} dodge {DIR_NAME.get(d, d)} for {k} frames, then back to the plan")
         return (d, k)
+
+    # evaluating dodge candidates (2026-12-09): in the C evaluation, candidates whose inputs begin the same way (such as
+    # pressing the same direction for k frames) run that part only once (DODGE_SHARE = -1; same results). The evaluation
+    # stops after DODGE_EVAL_BUDGET seconds (or earlier if little of this frame's time is left; the follow-the-plan
+    # candidate is always evaluated). Candidates left unevaluated are evaluated first in the next frame. Before, there was
+    # no limit; one evaluation took 14-20 ms, and the reply often missed the frame
+    DODGE_EVAL_BUDGET = 0.010
+    DODGE_SHARE = -1
+
+    def _eval_dodges(self, s, batches):
+        """batches: a list of groups of candidate input sequences (evaluated from the first group). Returns the results
+        in the concatenated order (None for candidates not evaluated)"""
+        import time
+        lim = self.DODGE_EVAL_BUDGET or None
+        if self.frame_deadline is not None:
+            left = max(0.0, self._time_left() - 0.003)
+            lim = left if lim is None else min(lim, left)
+        dl = None if lim is None else time.perf_counter() + lim
+        out = []
+        for i, b in enumerate(batches):
+            if not b:
+                continue
+            if out and dl is not None and time.perf_counter() >= dl:
+                out += [None] * len(b)
+                continue
+            try:
+                out += self.evaluator(s, b, share=self.DODGE_SHARE, deadline=dl)
+            except TypeError:                    # an evaluator that does not take share or deadline (old wiring)
+                out += self.evaluator(s, b)
+        return out
 
     DODGE_VERIFY = True
     # after dodging and returning to the plan, also confirm no hit for this many frames. 16 -> 32 (same reason as SHIFT_AFTER).
@@ -2217,10 +2358,32 @@ class PerfectPlayer:
     # continue the plan for one frame and check the remaining candidates on the next frame (up to RESCUE_BUDGET seconds in total)
     FRAME_BUDGET = None
     RESCUE_CARRY_MIN = 6
+    # FRAME_SOFT: the soft time for one frame (seconds; 2026-12-09). Work that can be carried to the next frame (rescue
+    # lookaheads while the hit when following the plan is still some frames away, the aim-shift check, the check of moving
+    # to the edge to lure attacks) is cut at this time. Using up to FRAME_BUDGET makes the reply miss the frame (16.7 ms)
+    # and slows the game down. Not used when FRAME_BUDGET is None
+    FRAME_SOFT = 0.012
 
     def _time_left(self):
         import time
-        return 1e9 if self.frame_deadline is None else self.frame_deadline - time.time()
+        if self.frame_deadline is None:
+            return 1e9
+        dl = min(self.frame_deadline, self.soft_deadline) if (self.soft_on and self.soft_deadline) else self.frame_deadline
+        return dl - time.time()
+
+    def _rescue_soft(self, soft, *a, **k):
+        """The same as _rescue. If soft, the lookaheads are cut at the soft time (FRAME_SOFT; the rest continues in the
+        next frame)"""
+        self.soft_on = bool(soft)
+        try:
+            return self._rescue(*a, **k)
+        finally:
+            self.soft_on = False
+
+    def _soft_left(self):
+        """Time left until the soft deadline (FRAME_SOFT), in seconds"""
+        import time
+        return 1e9 if self.soft_deadline is None else self.soft_deadline - time.time()
 
     def _full_check(self, s, key, ctl, entry, t, dodge=None, ids=None, delta=0, alt=None):
         """From now (plan frame t), dodge with dodge = (direction, k) (None: no dodge), shift shots ids by delta,
@@ -2242,7 +2405,7 @@ class PerfectPlayer:
         st = {"res": None, "prev": None, "chain": None, "lost": 0}
         out = []
 
-        dl = self.frame_deadline
+        dl = None if self.frame_deadline is None else time.time() + self._time_left()
 
         def inp(i):
             tt = t + i - 1

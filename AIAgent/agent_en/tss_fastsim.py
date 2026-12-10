@@ -73,13 +73,20 @@ class _U:
 
 
 # Routines that exist only for drawing the screen; skipped in the lookahead (an RTS is placed at the entry; 2026-12-04).
-# They take about 60% of the 68000 instructions of one in-game frame; skipping them does not change 2P's field objects, player, hitboxes, coin,
-# bomb count or life (README_fastsim.md, "Skipping the display routines").
+# They take about 60% of the 68000 instructions of one in-game frame (the ones added on 2026-12-09 take about 30% of the rest);
+# skipping them does not change 2P's field objects, player, hitboxes, coin, bomb count or life (README_fastsim.md, "Skipping the display routines").
 SKIP_DISPLAY = (
     0x0021B0,   # sort objects into drawing order (the list at $108500)
     0x00307A,   # sprite display (writes to the video hardware at $3C0000)
     0x002FE8,   # transfer to the text layer (FIX)
     0x004744,   # color calculation (color tables from $109000)
+    # added on 2026-12-09 (one lookahead frame goes from about 7,700 to about 5,600 instructions)
+    0x01AB5C,   # each player's status display (display fields $10C015, $10C060- / $10D015, $10D060-, $10BB70-, text layer)
+    0x0051B6,   # write the background layers' scroll values to the video hardware (shared part of $0051A8 / $0051AE / $0051B4)
+    0x01780A,   # advance the background scroll and draw the newly visible part ($108200- display positions, $004A3C / $004A30)
+    0x00CDDC,   # write a string to the text layer
+    0x00C358,   # credit display (called from the "wait for the next frame" routine $0048EA)
+    0x00C48E,   # same as above
 )
 
 
@@ -125,6 +132,11 @@ class FastSim:
         c.mem_write(0xC04200, rng)
         self.u = _U(c)
         self.max_insn_per_frame = 300000
+        # states that never reach the first frame boundary (2026-12-09): (ram, regs, instructions run without reaching it).
+        # When a lookahead from such a state spun up to its instruction cap, a later lookahead from the same state with
+        # the same or a smaller cap returns the same result (not even one frame advances) right away
+        self._stuck = None
+        self.stuck_skips = 0
         self.record_boxes = False
         self.last_boxes = []
         self.last_player_path = []
@@ -176,13 +188,38 @@ class FastSim:
         and integers (the same value throughout). With sequences or integers, Python is not called during the lookahead, so it is faster.
         stop_on_hit: stop at the frame where 2P's life ($10D014) decreases (the return value lists frames up to that frame)"""
         c = self.core
+        cap = self.max_insn_per_frame * max(1, frames)
+        if self._stuck_hit(ram, regs, cap):
+            self.last_player_path, self.last_boxes = [], []
+            return []
         c.mem_write(RAM_BASE, bytes(ram))
         out, ppos, boxes, _ = c.run(tuple(regs), frames, kinds, p2_input, p1_input, ram[0xFD96], ram[0xFD9C],
                                     self.max_insn_per_frame * max(1, frames), bool(self.record_boxes),
                                     ram[0xD014] if stop_on_hit else -1)
         self.last_player_path = ppos
         self.last_boxes = boxes if boxes is not None else []
+        if not out and c.last_insn >= cap:
+            self._stuck_note(ram, regs, c.last_insn)
         return out
+
+    # ---- states that never reach the first frame boundary ----
+    # The lookahead inputs (2P and 1P) are applied at frame boundaries (next_frame in C). Up to the first boundary the run
+    # is the same whatever the inputs, so a state that did not reach a boundary within some number of instructions will
+    # not advance even one frame with any inputs under the same or a smaller cap.
+    # About 0.2% of recorded states are like this (it depends on where the CPU was when Lua took the state); each lookahead
+    # from them spun up to the cap of 7.2 million instructions (about 48 ms), and a frame could take more than 100 ms.
+    # The same state is recognized by the same ram (bytes) and regs that the agent passes during one frame (the ram is
+    # kept, so the same id is never reused for another state)
+    def _stuck_hit(self, ram, regs, cap: int) -> bool:
+        st = self._stuck
+        if st is not None and st[0] is ram and st[1] == tuple(regs) and cap <= st[2]:
+            self.stuck_skips += 1
+            return True
+        return False
+
+    def _stuck_note(self, ram, regs, insn: int):
+        if isinstance(ram, bytes):
+            self._stuck = (ram, tuple(regs), insn)
 
     # candidates can be evaluated together inside C (score_plans; same results as tss_p2_agent.score_candidate)
     FAST_SCORE = True
@@ -195,10 +232,18 @@ class FastSim:
         params: (margin, safe_gap, me_box, obj_box, hit_states, st_hit, (xlo, xhi, ylo, yhi), wasted_dist)
         share: candidates with the same inputs for the first share frames run that part only once and continue from that
         state (same results).
+        With share = -1, the candidates are sorted by their input sequences, and for each length that neighbours share
+        (the longest common prefix) the state reached there is kept and the later candidates continue from it (2026-12-09;
+        same results; the first candidate is evaluated first). The instruction cap (max_insn_per_frame x frames) is
+        counted per candidate from the start of the lookahead, including the shared prefix (the same as running each alone).
         budget: if more than 0, the remaining candidates are not evaluated after this many seconds (their result is None;
         the first candidate is always evaluated).
         p1_input is an integer or None. The learned value (value in score_candidate) is 0.0."""
         c = self.core
+        if self._stuck_hit(ram, regs, self.max_insn_per_frame * max(1, frames)):
+            # not even one frame advances: every candidate keeps the values it had when the evaluation began
+            # (the same as score_reset and score_result in C)
+            return [(frames + 1, params[1], False, False, 0, 0.0, frames + 1, 0) for _ in plans]
         c.mem_write(RAM_BASE, bytes(ram))
         return c.score(tuple(regs), frames, kinds, plans, p1_input, ram[0xFD96], ram[0xFD9C],
                        self.max_insn_per_frame, ram[0xD014] if stop_on_hit else -1, params, share, float(budget))

@@ -421,14 +421,18 @@ end
 --   受信: A <bits> <frame>   bits: 1=上 2=下 4=左 8=右 16=ショット 32=ボム
 --         W <番地> <値>       CONFIG.perfect_demo が true のときだけ、その番地に 1 バイト書く（A の行より前に来る）
 --         frame: どの S の行（そのフレームの番号）への返事か。省略すると今のフレームへの返事とみなす
+--         A の行の 3 つ目の数（省略できる）: 次のフレームに押すと見込む入力。次のフレームへの返事が py_timeout までに
+--         来なかったとき、前の入力の代わりに使う（2026-12-09）
 --   数値はすべて 10 進。座標は内部単位（128 = 1 ドット、Y は上が大きい）。
 -- ---------------------------------------------------------------------------
 -- Python とのつながりは、AI が操作する側ごとに 1 つ（new_conn）。
 --   最初に「M <mode> <p1_cpu 0/1> <perfect_demo 0/1> <side>」を送る。side = 1 なら、Python は届いた RAM とレジスタの
 --   1P と 2P を入れ替えて見る（古い版の Python は side を読まないので、1P 側には tss_side_proxy.py を間に入れる）
 local function new_conn(port, sd)
-  return { port = port, sd = sd, sock = nil, ok = false, retry = 0, rbuf = "", last = {},
-           stats = { replies = 0, late = 0 } }   -- late: このフレームへの返事が py_timeout までに来なかった回数
+  return { port = port, sd = sd, sock = nil, ok = false, retry = 0, rbuf = "", last = {}, nxt = nil,
+           -- late: このフレームへの返事が py_timeout までに来なかった回数。
+           -- hinted: そのうち、前のフレームへの返事に付いていた「次のフレームの入力」を使った回数
+           stats = { replies = 0, late = 0, hinted = 0 } }
 end
 
 local function connect(c)
@@ -486,7 +490,8 @@ local function decode(bits)
            fire = bits & 16 ~= 0, bomb = bits & 32 ~= 0 }
 end
 
--- 届いた行を読む。W の行は書き換え、A の行は c.last に入れる。今のフレーム（frame）への返事があれば true
+-- 届いた行を読む。W の行は書き換え、A の行は c.last に入れる。今のフレーム（frame）への返事があれば true。
+-- A の行の 3 つ目の数（あれば）は、Python が見込む次のフレームの入力。c.nxt に入れ、次のフレームへの返事が遅れたときに使う
 local function read_replies(c, frame)
   local got_now = false
   while true do
@@ -497,10 +502,11 @@ local function read_replies(c, frame)
     if wa and CONFIG.perfect_demo then
       wr8(tonumber(wa), tonumber(wv))      -- パーフェクトのデモ: 編隊を出すための書き換え
     end
-    local bits, fr = line:match("^A%s+(%d+)%s*(%d*)")
-    bits, fr = tonumber(bits), tonumber(fr)
+    local bits, fr, nx = line:match("^A%s+(%d+)%s*(%d*)%s*(%d*)")
+    bits, fr, nx = tonumber(bits), tonumber(fr), tonumber(nx)
     if bits and frame then
       c.last = decode(bits)
+      c.nxt = (fr and nx) and { frame = fr + 1, a = decode(nx) } or nil
       c.stats.replies = c.stats.replies + 1
       if fr == nil or fr == frame then got_now = true end
     end
@@ -520,15 +526,23 @@ local function remote_decide(c, s)
   if not ensure_conn(c) then return local_decide(s) end
   local ok = pcall(function() c.sock:write(encode(s)) end)
   if not ok then c.ok = false; return local_decide(s) end
-  -- 返事は「A <bits> <frame>」。遅れて届いた古い返事も含め、届いている返事をすべて読み、いちばん新しいものを使う。
-  -- このフレームへの返事が来たらすぐ戻る。py_timeout を過ぎたら、それまでで一番新しい返事のまま進む
+  -- 返事は「A <bits> <frame> [<次のフレームの bits>]」。遅れて届いた古い返事も含め、届いている返事をすべて読み、
+  -- いちばん新しいものを使う。このフレームへの返事が来たらすぐ戻る。py_timeout を過ぎたら、いちばん新しい返事が
+  -- 前のフレームへのもので、次のフレームの入力が付いていればそれを、なければいちばん新しい返事のまま進む
   -- （遅れた返事を 1 フレームに 1 つずつ使うと、遅れがずっと残るため）。
   local t0 = os.clock()
   while true do
     local d = c.sock:read(4096)
     if d and #d > 0 then c.rbuf = c.rbuf .. d end
     if read_replies(c, s.frame) then return c.last end
-    if os.clock() - t0 > CONFIG.py_timeout then c.stats.late = c.stats.late + 1; return c.last end
+    if os.clock() - t0 > CONFIG.py_timeout then
+      c.stats.late = c.stats.late + 1
+      if c.nxt and c.nxt.frame == s.frame then
+        c.stats.hinted = c.stats.hinted + 1
+        return c.nxt.a
+      end
+      return c.last
+    end
   end
 end
 
@@ -680,11 +694,11 @@ emu.register_frame_done(function()
         local a = remote_decide(c, s)
         apply(sd, a)
         if log and s.frame % CONFIG.log_every == 0 then
-          log:write(string.format("%dP f=%d x=%04x y=%04x slowed=%s shots=%d gauge=%04x/%04x charging=%s bombs=%d bombing=%s boss=%s bshots=%d deaths=%d objs=%d in=%s%s%s%s%s%s late=%d\n",
+          log:write(string.format("%dP f=%d x=%04x y=%04x slowed=%s shots=%d gauge=%04x/%04x charging=%s bombs=%d bombing=%s boss=%s bshots=%d deaths=%d objs=%d in=%s%s%s%s%s%s late=%d hinted=%d\n",
             sd.n, s.frame, s.x, s.y, tostring(s.slowed), s.shots, s.gauge, s.gauge_max, tostring(s.charging), s.bombs, tostring(s.bombing),
             s.boss and string.format("%04x,%04x,hp%d", s.boss.x, s.boss.y, s.boss.hp) or "-", #s.boss_shots, #s.deaths, #s.objects,
             a.up and "U" or "-", a.down and "D" or "-", a.left and "L" or "-", a.right and "R" or "-",
-            a.fire and "F" or "-", a.bomb and "B" or "-", c.stats.late))
+            a.fire and "F" or "-", a.bomb and "B" or "-", c.stats.late, c.stats.hinted))
           log:flush()
         end
       else

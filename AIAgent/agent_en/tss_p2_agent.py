@@ -48,7 +48,9 @@ Protocol (one line at a time, newline separated, numbers in decimal):
                 (once at connection. Lua's CONFIG.mode, p1_cpu, perfect_demo, and the side this connection controls.
                  With side = 1, 1P and 2P of the received RAM and registers are swapped. README_side.md)
     Python -> MAME
-        A <bits> <frame>   bits: 1=up 2=down 4=left 8=right 16=shot 32=bomb. frame: which S this replies to
+        A <bits> <frame> <next>   bits: 1=up 2=down 4=left 8=right 16=shot 32=bomb. frame: which S this replies to.
+                           next: the input expected to be pressed in the next frame (NEXT_HINT; MAME's Lua uses it when
+                           the next reply is late)
 
 Coordinates are internal units (128 = 1 dot, Y larger toward the top). 2P's field is
 X = 0x9800..0xD000, Y = 0x5000..0xA000.
@@ -448,6 +450,20 @@ STUN_MASH = True
 # The reply to this state is overwritten by the reply to the next state (the end of the same logic run, in the wait loop)
 MID_LOGIC_SKIP = True
 FRAME_WAIT_PC = (0x00492A, 0x00492F)
+# Append to the reply "A <bits> <frame> <next>" a third number: the input expected to be pressed in the next frame
+# (NEXT_HINT). When the reply for the next frame does not arrive within py_timeout, MAME's Lua uses it instead of keeping the
+# previous input. The guess is PerfectPlayer.next_hint while a plan runs (the rest of the dodging move, the plan
+# controller's next input), otherwise Agent.next_hint (the next move of the chosen move sequence). With False
+# (--no-next-hint) the current input is sent there (the same as keeping the previous input)
+NEXT_HINT = True
+
+
+def _next_hint(obj, bits):
+    """The value of obj.next_hint(bits) (bits: the input returned now). None if it raises (the reply is still sent)"""
+    try:
+        return obj.next_hint(bits)
+    except Exception:
+        return None
 STUN_PATTERN = (0x15, 0x0A)     # up, left, A / down, right
 STUN_STATE = 6
 # Knocked-back stiffness ($105940 = 5) and stun (6): the player cannot move and cannot bomb. With low life (4 in the 2026-12-07
@@ -1943,11 +1959,13 @@ class Agent:
             if self.plan_seq:
                 self.plan = self.plan_seq.pop(0)
             self.plan_age += 1
-        fire = self.fire_at(1) if self.fire_ok(s) else 0
+        self.fire_on = self.fire_ok(s)
+        fire = self.fire_at(1) if self.fire_on else 0
         if (self.goal is not None and self.goal[2] == "wait"
                 and max(abs(s.x - self.goal[0]), abs(s.y - self.goal[1])) <= self.GOAL_HOLD_FIRE
                 and not any(o.kind in (1, 2, 3) for o in s.objects)):
             fire = 0
+            self.fire_on = False
         bits |= self.plan | fire
         if self.HURT_LOG:
             near = sorted(s.objects, key=lambda o: max(abs(o.x - s.x), abs(o.y - s.y)))[:4]
@@ -1987,6 +2005,14 @@ class Agent:
         return bits
 
     last_first_hit = H + 1
+    fire_on = False
+
+    def next_hint(self, bits=None) -> int:
+        """The input expected to be pressed in the next frame (call after decide): the next move of the chosen move
+        sequence and the next value of the fire cycle. No bomb. Sent with the reply; Lua uses it when the reply for the
+        next frame is late"""
+        move = self.plan_seq[0] if self.plan_seq else self.plan
+        return move | (self.fire_at(1) if self.fire_on else 0)
 
 
 class SimpleAgent:
@@ -2081,27 +2107,34 @@ def seq_update(seq, ram: bytes, frame: int):
               file=sys.stderr, flush=True)
 
 
-def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[str] = None,
-          record_rotate: int = 36000, pipe: Optional[str] = None):
-    """Wait for a connection from MAME and return input for each frame's state.
-
-    record_dir: if given, record all received states (tss_record.py format; a new file per connection
-                and every record_rotate frames).
-    The reply is "A <bits> <frame>". If thinking is late and the next state has already arrived, do not think about that state;
-    return the previous input at once to catch up (prevents MAME from using late replies one per frame and keeping the delay).
-    """
-    import select
-    agent = Agent()
-    perfect = PERFECT
+def attach_perfect(agent, perfect):
+    """Connect the lookahead tools to the perfect plans (PerfectPlayer) (used by serve and by replay tests from records)"""
     if perfect is not None and hasattr(perfect, "evaluator"):
-        # dodge and return to the plan (--dodge): used to look ahead the rest of the plan and the dodging move
-        perfect.evaluator = ((lambda st_, plans_: agent.evaluate_plans(st_, plans_, fire=False))
+        # dodge and return to the plan (--dodge): used to look ahead the rest of the plan and the dodging move.
+        # share and deadline are those of evaluate_plans (sharing common prefixes, and the time limit)
+        perfect.evaluator = ((lambda st_, plans_, share=0, deadline=None:
+                              agent.evaluate_plans(st_, plans_, fire=False, share=share, deadline=deadline))
                              if GAME_SIM is not None else None)
         perfect.plan_sim = GAME_SIM
         perfect.path_gap = path_min_gap       # measures the boxes' gap to attacks etc. when looking ahead the move back to the plan
         perfect.gap_kinds = DODGE_KINDS
         perfect.agent = agent
         perfect.death_arrival = death_arrival
+
+
+def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[str] = None,
+          record_rotate: int = 36000, pipe: Optional[str] = None):
+    """Wait for a connection from MAME and return input for each frame's state.
+
+    record_dir: if given, record all received states (tss_record.py format; a new file per connection
+                and every record_rotate frames).
+    The reply is "A <bits> <frame> <next>" (next: the input expected to be pressed in the next frame; NEXT_HINT). If thinking is late and the next state has already arrived, do not think about that state;
+    return the previous input at once to catch up (prevents MAME from using late replies one per frame and keeping the delay).
+    """
+    import select
+    agent = Agent()
+    perfect = PERFECT
+    attach_perfect(agent, perfect)
     seq = None
     if SEQ_PREDICT:
         from tss_formation_seq import SeqTracker
@@ -2230,6 +2263,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                         agent.observe(st)             # appearance and launch of sent attacks (every frame, also while running plans)
                     except Exception:
                         pass
+                    hint = None        # input expected in the next frame (sent with the reply; None: the same as now)
                     if mode == "record":
                         bits = 0
                     elif nodecide:
@@ -2280,11 +2314,15 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                             last_lc = lc
                             if pb is not None:
                                 bits = pb
+                                if NEXT_HINT and hasattr(perfect, "next_hint"):
+                                    hint = _next_hint(perfect, bits)
                             elif still >= 3:              # not slowdown (1-2 frames) but stopped (e.g. menu open)
                                 bits = 0                  # press nothing (the practice menu also responds to 2P's buttons, so do not keep them pressed)
                             else:
                                 agent.goal = perfect.prep_goal(st) if hasattr(perfect, "prep_goal") else None
                                 bits = agent.decide(st)
+                                if NEXT_HINT and hasattr(agent, "next_hint"):
+                                    hint = _next_hint(agent, bits)
                             last_bits = bits
                         except Exception:
                             errors += 1
@@ -2299,14 +2337,17 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                         # stunned: only mash (alternate press/release even across frames skipped due to delay)
                         bits = STUN_PATTERN[0] if last_bits != STUN_PATTERN[0] else STUN_PATTERN[1]
                         last_bits = bits
+                        hint = STUN_PATTERN[1] if bits == STUN_PATTERN[0] else STUN_PATTERN[0]
                     if perfect is not None:
                         for addr, data in perfect.pop_writes():
                             for i, v in enumerate(data):
                                 a = addr + i if side == 2 else swap_addr(addr + i)
                                 f.write(b"W %d %d\n" % (a, v))
                     if not nodecide or pipe:
-                        # FBNeo's Lua cannot read without waiting, so also answer X states with an A line (Lua reads up to it and ignores the input)
-                        f.write(b"A %d %d\n" % (bits, st.frame))
+                        # FBNeo's Lua cannot read without waiting, so also answer X states with an A line (Lua reads up to it and ignores the input).
+                        # The third number is the input expected in the next frame (NEXT_HINT). MAME's Lua uses it instead of the
+                        # previous input when the reply for the next frame does not arrive within py_timeout (older Lua ignores it)
+                        f.write(b"A %d %d %d\n" % (bits, st.frame, bits if hint is None else hint))
                     nodecide = False
                     if record_dir:
                         if rec is None:
@@ -2467,6 +2508,8 @@ def main():
                     help="do not cut off candidate lookahead at the frame 2P's life drops (cutting off is faster; tss_fastsim only)")
     ap.add_argument("--no-boss-check", action="store_true",
                     help="before starting a perfect plan, do not check whether the boss comes into the plan's path (if it does, the plan is not started)")
+    ap.add_argument("--no-next-hint", action="store_true",
+                    help="do not send the expected input for the next frame with the reply (send the current input; disables NEXT_HINT)")
     ap.add_argument("--no-mid-logic-skip", action="store_true",
                     help="also think on states that arrive in the middle of the game's logic (during slowdown; the behaviour up to 2026-12-04)")
     ap.add_argument("--no-death-escape", action="store_true",
@@ -2623,11 +2666,12 @@ def main():
     Agent.CENTER_HOLD = a.center_hold
     if a.bomb_frames is not None:
         Agent.DANGER_BOMB = a.bomb_frames
-    global STUN_MASH, MID_LOGIC_SKIP, HIT_STATES_REAL, INV_DEATH
+    global STUN_MASH, MID_LOGIC_SKIP, HIT_STATES_REAL, INV_DEATH, NEXT_HINT
     INV_DEATH = not a.no_inv_death
     STUN_MASH = not a.no_stun_mash
     HIT_STATES_REAL = not a.no_stun_hit
     MID_LOGIC_SKIP = not a.no_mid_logic_skip
+    NEXT_HINT = not a.no_next_hint
     Agent.LURE = not a.no_lure
     Agent.DEATH_LOG = a.death_log
     global SEQ_PREDICT
