@@ -50,6 +50,45 @@ ROM は含まれていません。各自の `twinspri.zip`（と `neogeo.zip`）
    `--sim unicorn` で今までの版、`--sim fast` で高速版だけ（なければエラー）を使います。
    高速版だけを使うなら、unicorn は入れなくても動きます。
 
+## Linux での使い方
+
+エージェントの一式（zip）に入っている高速版は Windows 用の `.pyd` だけです。Linux では、同梱のソース（`fastsim_src`）から
+一度ビルドしてください。高速版がなくてもエージェントは起動しますが、先読みに unicorn 版を使うので
+（`pip install unicorn` が必要）、4〜5 倍遅くなります。
+
+1. ビルドに使うものを入れます（gcc と、Python の開発用ヘッダ）。例: Debian・Ubuntu では
+   `sudo apt install build-essential python3-dev`。
+
+2. `tss_p2_agent.py` と同じフォルダでビルドします。
+
+   ```
+   python3 setup_fastsim.py build_ext --inplace
+   ```
+
+   `_tss_fastsim.cpython-313-x86_64-linux-gnu.so` のようなファイルができます（名前は Python のバージョンで変わります）。
+   Python のバージョンを変えたときは、ビルドし直してください。
+
+3. 動作を確かめます。
+
+   ```
+   python3 check_fastsim.py --rom twinspri.zip --bios neogeo.zip
+   ```
+
+   最後に `OK` が出れば正しく動いています（確かめる中身は Windows の 2 と同じ）。
+
+4. エージェントを起動します。起動時に `[agent] lookahead: tss_fastsim.FastSim` と出れば、高速版を使っています。
+
+   ```
+   python3 tss_p2_agent.py --rom twinspri.zip --bios neogeo.zip --workers 3
+   ```
+
+   `.bat` のファイル（`plan_tool.bat`・`search_failures.bat`・`search_faster.bat`）は Windows 用です。Linux では、中に書いてある
+   `python` のコマンド（`python3 tss_plan_faster.py ...` など）を直接実行してください。
+
+確かめたこと（2026-12-11、1.3.1 の zip を展開したフォルダ、Linux・Python 3.13）: ビルドでき、`check_fastsim.py` は `OK`
+（先読み 1 回 0.65 ms）。MAME とつないで 150 秒動かし（キャラクター 4、8/0@19・8/1@19 のデモ）、高速版で動いて
+パーフェクト 16/16、エラーなし。
+
 ## 自分でビルドする
 
 - Linux / macOS: `python3 setup_fastsim.py build_ext --inplace`
