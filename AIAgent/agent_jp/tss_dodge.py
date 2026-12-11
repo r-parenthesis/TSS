@@ -203,6 +203,12 @@ def summarize(prof):
 # ---------------------------------------------------------------------------------------------
 # 実行時（tss_perfect_play.PerfectPlayer から使う）
 
+def alt_key(key, entry):
+    """キー key の手順のうち、表の主な手順（usable_entry）以外の手順の表を置く名前（tss_plan_faster.py が足した手順など）。
+    手順の note の先頭 60 文字で区別する"""
+    return f"{key}|{entry.get('note', '')[:60]}"
+
+
 class DodgeTable:
     def __init__(self, path=PROFILE_PATH):
         self.prof = json.load(open(path)) if path and os.path.exists(path) else {}
@@ -210,10 +216,12 @@ class DodgeTable:
     def allowed(self, key, t, entry=None):
         """手順 key の t フレーム目から始めてよい (方向, k) の一覧。前後の調べた時刻の両方で許されるものだけ。
         entry: 今使っている手順。表を作ったときの手順と違えば（ライブラリを更新した後など）、表は使わない"""
-        p = self.prof.get(key)
+        p = self.prof.get(alt_key(key, entry)) if entry is not None else None
+        if p is None:
+            p = self.prof.get(key)
+            if p and entry is not None and p.get("entry_note") is not None and p["entry_note"] != entry.get("note", "")[:60]:
+                return []
         if not p or not p.get("ok"):
-            return []
-        if entry is not None and p.get("entry_note") is not None and p["entry_note"] != entry.get("note", "")[:60]:
             return []
         step = p.get("step", STEP)
         a0 = (t // step) * step

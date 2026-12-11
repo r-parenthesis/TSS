@@ -10,8 +10,14 @@ At run time (tss_perfect_play.PerfectPlayer), when the plan is about to fire a s
 is at or below "life before the hit in the plan - 1" (= already at the target life after the shot).
 This handles formation zako that appear with reduced life, e.g. early in stage 1.
 
+The order in which zako appear (the indices of zako appearing at about the same time) can change with the character. With the shot_targets found
+from character 3's start state, another character may compare against the wrong zako's life and hold back a shot it needs.
+chars finds the shot targets from each character's start state (perfect/char_bases/base_c<number>.tssrec) and, only for plans where they
+differ from the same check with character 3, adds "shot_targets_by_char": {"<character>": [...]} (used first at run time).
+
 Usage:
     python3 tss_shot_targets.py build --rom twinspri.zip --bios neogeo.zip [--jobs 4] [--keys ...] [--redo]
+    python3 tss_shot_targets.py chars --rom twinspri.zip --bios neogeo.zip [--jobs 4] [--chars 1,2,4]
 """
 import argparse
 import json
@@ -172,6 +178,73 @@ def merge(lib_path, res):
     json.dump(lib, open(lib_path, "w"), ensure_ascii=False)
 
 
+CHARS = (1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12)    # all but character 3 (character 0 is the same as 10: PerfectPlayer.CHAR_ALIAS)
+
+
+def _entries(lib):
+    """Plans that have shot targets [(where, key, K (orb mark of an orb plan; None for a normal plan), index, plan)]"""
+    out = []
+    for key, pl in lib["plans"].items():
+        for ei, e in enumerate(pl):
+            if e.get("shot_targets") and not e.get("hurt_at"):
+                out.append(("plans", key, None, ei, e))
+    for key, v in lib.get("orb_plans", {}).items():
+        for K, pl in v.items():
+            for ei, e in enumerate(pl):
+                if e.get("shot_targets") and not e.get("hurt_at"):
+                    out.append(("orb_plans", key, K, ei, e))
+    return out
+
+
+def _chars_worker(args):
+    rom, bios, lib_path, ch = args
+    from tss_human_ref import Sim
+    import tss_perfect_play as PP
+    lib = json.load(open(lib_path, encoding="utf-8"))
+    base = os.path.join(HERE, "perfect", "base_state.tssrec") if ch == 3 else \
+        os.path.join(HERE, "perfect", "char_bases", f"base_c{ch}.tssrec")
+    h = Sim(rom, bios, [base])
+    res = {}
+    for where, key, K, ei, e in _entries(lib):
+        fc = e.get("for_chars")
+        if fc and ch != 3 and ch not in fc:
+            continue
+        sc, d, sp = PP.PerfectPlayer.parse_key(key, lib["speed"])
+        ram = h.env.start_script(h.base.ram, sc, d, px=e.get("px", 0xB400), py=max(0x5000, e.get("py", 0x5800)), speed=sp,
+                                 orb=None if K is None else int(K))
+        ctl = PP.make_controller(e, h.sim, demo=True, robust=True)
+        res[f"{where}|{key}|{K}|{ei}"] = trace(h.env, h.sim, ram, h.base.regs, ctl)[1]
+    return ch, res
+
+
+def cmd_chars(a):
+    from concurrent.futures import ProcessPoolExecutor
+    chars = [int(c) for c in a.chars.split(",")] if a.chars else list(CHARS)
+    with ProcessPoolExecutor(max(1, a.jobs)) as ex:
+        out = dict(ex.map(_chars_worker, [(a.rom, a.bios, a.lib, c) for c in [3] + chars]))
+    ref = out.pop(3)
+    lib = json.load(open(a.lib, encoding="utf-8"))
+    n_set = 0
+    for where, key, K, ei, e in _entries(lib):
+        tag = f"{where}|{key}|{K}|{ei}"
+        by = {k: v for k, v in e.get("shot_targets_by_char", {}).items() if int(k) not in chars}
+        for c in chars:
+            tg = out[c].get(tag)
+            if tg is not None and tg != ref.get(tag):
+                by[str(c)] = tg
+        n_set += len(by)
+        if by:
+            e["shot_targets_by_char"] = by
+        else:
+            e.pop("shot_targets_by_char", None)
+    with open(a.lib, "w", encoding="utf-8") as f:
+        json.dump(lib, f, ensure_ascii=False)
+    for c in chars:
+        n = sum(1 for _, _, _, _, e in _entries(lib) if str(c) in e.get("shot_targets_by_char", {}))
+        print(f"character {c}: {n} plans whose shot targets differ from character 3")
+    print(f"done: {n_set} lists -> {a.lib}")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -185,8 +258,14 @@ def main():
     b.add_argument("--jobs", type=int, default=1)
     b.add_argument("--redo", action="store_true")
     b.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+    c = sub.add_parser("chars", help="add per-character shot targets (only where they differ from character 3)")
+    c.add_argument("--rom", required=True)
+    c.add_argument("--bios", required=True)
+    c.add_argument("--lib", default=LIB_PATH)
+    c.add_argument("--chars", default=None, help="only these characters (default: all but 3)")
+    c.add_argument("--jobs", type=int, default=1)
     a = ap.parse_args()
-    cmd_build(a)
+    cmd_chars(a) if a.cmd == "chars" else cmd_build(a)
 
 
 if __name__ == "__main__":

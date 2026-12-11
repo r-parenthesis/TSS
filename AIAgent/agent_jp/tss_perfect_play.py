@@ -107,6 +107,11 @@ class EvadeController(P.PlanController):
         self.frame += 1
         self.prev_fire = False
         py, px = struct.unpack(">HH", bytes(self.sim.u.mem_read(0x105900, 4)))
+        core = getattr(self.sim, "core", None) if P.AVOID_C else None
+        if core is not None and hasattr(core, "avoid_pick"):
+            gx, gy = self.goal if self.goal else (-1, -1)
+            return core.avoid_pick(1, px, py, gx, gy, 0, self.SPEED, self.LOOK, self.AVOID_R, self.AVOID_ATT, self.FIELD,
+                                   P.ZAKO_KINDS, self.KINDS)
         gx, gy = self.goal if self.goal else (px, py)
         blk = bytes(self.sim.u.mem_read(0x100000 + P.P2F, 30 * 0x100))
         objs = []
@@ -251,11 +256,31 @@ def shift_shots(ctl, ids, delta, t=None):
     return False
 
 
-def shift_shot_targets(entry, ctl, t, used, ids, delta):
+def entry_shot_targets(entry, char=None):
+    """そのキャラクターで使う shot_targets。ザコの出る順（同じフレームに近く出るザコの番号）はキャラクターで変わることがあり、
+    キャラクター 3 で調べた shot_targets と違うキャラクターの分は "shot_targets_by_char"（tss_shot_targets.py chars）にある"""
+    by = entry.get("shot_targets_by_char")
+    if by and char is not None:
+        tg = by.get(str(PerfectPlayer.CHAR_ALIAS.get(char, char)))
+        if tg is not None:
+            return tg
+    return entry.get("shot_targets")
+
+
+def shot_char(pp):
+    """ショットの撃ち込み先（entry_shot_targets）に使うキャラクター。体力がそろう編隊とフィーバー中は、キャラクター 3 の
+    shot_targets を使う（None）。shot_targets_by_char は通常の編隊の始まりで作ったもので、ザコの出る順の違うこれらの編隊では
+    合わず、ずらさない開始で失敗する手順が多かった（2026-12-11）。pp: PerfectPlayer（または同じ属性を持つもの）"""
+    if getattr(pp, "cur_even", False) or getattr(pp, "cur_fever", False):
+        return None
+    return getattr(pp, "agent_char", None)
+
+
+def shift_shot_targets(entry, ctl, t, used, ids, delta, char=None):
     """shot_targets（_filter_fire が使う、各ショットの撃ち込み先と、撃つ前の体力）の時刻も、ずらしたショットに合わせて
     ずらした手順の写しを返す。まだ使っていない shot_targets と、これから撃つショット（plan_shots）をフレームの順に
-    1 対 1 で対応させる（数が違えば、少ないほうに合わせて前から）"""
-    tg = entry.get("shot_targets")
+    1 対 1 で対応させる（数が違えば、少ないほうに合わせて前から）。char: キャラクター（entry_shot_targets）"""
+    tg = entry_shot_targets(entry, char)
     if not tg:
         return entry
     shots = [i for i, _f in plan_shots(ctl, t)]
@@ -266,6 +291,7 @@ def shift_shot_targets(entry, ctl, t, used, ids, delta):
         if i in ids:
             tg2[j][0] += delta
     e["shot_targets"] = tg2
+    e.pop("shot_targets_by_char", None)          # ずらした写しは、このキャラクターの分だけを持つ
     return e
 
 
@@ -404,10 +430,13 @@ class PerfectPlayer:
         self.n_dodges = 0
         self.safe_until = -1     # このフレームまでは「手順を続けても当たらない」と分かっている
         self.dodge_log = None
-        self.dodge_stats = {"continue": 0, "dodge": 0, "none": 0}
+        self.dodge_stats = {"continue": 0, "dodge": 0, "none": 0, "eval_cut": 0, "carried": 0}
+        self.dodge_carry = None      # (キー, t, [(方向, k), ...]): 前のフレームで時間の上限のため評価しなかった、かわし方の候補
         self.rescue_stats = {"tried": 0, "rescued": 0, "evade": 0, "dodge_checked": 0, "dodge_kept": 0,
                              "out_of_time": 0, "carried": 0}
         self.frame_deadline = None   # このフレームの返事の締め切り（time.time()。FRAME_BUDGET が None なら無し）
+        self.soft_deadline = None    # このフレームの目安の締め切り（FRAME_SOFT。後回しにできる計算に使う）
+        self.soft_on = False         # True の間は、_time_left が目安の締め切りまでの時間を返す
         self.rescue_resume = None    # 時間切れで救済の候補を調べ切れなかったとき: (キー, 最後に調べた t, 候補の番号, 使った時間)
         self.aim_stats = {"checked": 0, "danger": 0, "shift": 0, "no_shift": 0, "cancelled": 0, "deferred": 0}
         self.move_stats = {"checked": 0, "stopped": 0}
@@ -583,23 +612,54 @@ class PerfectPlayer:
 
     def _lure_try(self, s, key, t):
         """今から撃たずに端の位置へ動いても、パーフェクトのままで被弾しないか。よければ (名前, (x, y), 次の待つ位置 or None, 離れる時刻)。
-        次の編隊の待つ位置が分かれば、待つ位置から遠い候補から順に確かめ、次の編隊に間に合う時刻に待つ位置へ向かう"""
+        次の編隊の待つ位置が分かれば、待つ位置から遠い候補から順に確かめ、次の編隊に間に合う時刻に待つ位置へ向かう
+        （_lure_job を 1 回で最後まで進める）"""
+        self.lure_ctx = (s, t)
+        job = self._lure_job(key)
+        try:
+            while True:
+                next(job)
+        except StopIteration as e:
+            return e.value
+
+    def _run_lure_job(self):
+        """lure_job を、目安の時間（FRAME_SOFT）まで進める（先読みは少なくとも 1 回）。(結果, 終わったか)"""
+        job = self.lure_job
+        try:
+            while True:
+                next(job)
+                if self._soft_left() <= 0:
+                    return None, False
+        except StopIteration as e:
+            return e.value, True
+        except Exception as e:
+            self.log(f"[perfect] lure check failed ({e})")
+            return None, True
+
+    def _lure_job(self, key):
+        """_lure_try の中身（generator）。先読み 1 回ごとに yield する。局面と時刻は、そのつど self.lure_ctx の (s, t) を使う
+        （複数のフレームに分けて進めるとき、そのフレームの局面から先読みする）"""
         ok = lambda r: r[0] is not None and not r[1] and r[2][0] > 0 and r[2][1] + 1 == r[2][0]
+        s, t = self.lure_ctx
         nw = self._next_wait(s) if self.LURE_NEXT else None
         if nw is not None:
-            g = self._lure_try_next(s, t, nw, ok)
+            g = yield from self._lure_try_next(nw, ok)
             if g is not None:
                 return g
         # 次の編隊の待つ位置が分からないか、それに合う候補がない: 決まった順（左下 → 右上）
         for name, gx, gy in self.LURE_GOALS:
+            s, t = self.lure_ctx
             r = self._lure_sim(s, t, LureController(self.plan_sim, (gx, gy)))
             if ok(r):
                 return name, (gx, gy), None, None
+            yield
         return None
 
-    def _lure_try_next(self, s, t, nw, ok):
-        """次の編隊の待つ位置 nw = (x, y, キー) から遠い候補から順に確かめる。よければ _lure_try と同じ形、なければ None"""
+    def _lure_try_next(self, nw, ok):
+        """次の編隊の待つ位置 nw = (x, y, キー) から遠い候補から順に確かめる（generator。先読み 1 回ごとに yield）。
+        よければ _lure_try と同じ形、なければ None"""
         wx, wy, nkey = nw
+        s, t = self.lure_ctx
         v = max(1, self.cur_speed(s.ram))
         cheb = lambda ax, ay, bx, by: max(abs(ax - bx), abs(ay - by))
         cands = sorted(self.LURE_CANDS, key=lambda c: -cheb(c[1], c[2], wx, wy))
@@ -608,7 +668,9 @@ class PerfectPlayer:
             if away < self.LURE_MIN_AWAY:
                 break
             # まず、移動先にとどまったまま、編隊が終わるまで先読みする
+            s, t = self.lure_ctx
             r = self._lure_sim(s, t, LureController(self.plan_sim, (gx, gy)))
+            yield
             if not ok(r):
                 continue
             arrive = -(-cheb(s.x, s.y, gx, gy) // v)            # 移動先に着くまで
@@ -618,7 +680,9 @@ class PerfectPlayer:
                 continue                                          # とどまれる時間が短い（そらす効果が小さい）
             if leave < t + r[0]:
                 # 編隊が終わる前に離れる: その動きでも、パーフェクトのままで被弾しないか確かめる
+                s, t = self.lure_ctx
                 r2 = self._lure_sim(s, t, LureController(self.plan_sim, (gx, gy), (wx, wy), leave))
+                yield
                 if not ok(r2):
                     continue
             return name, (gx, gy), (wx, wy, nkey), leave
@@ -647,6 +711,7 @@ class PerfectPlayer:
         self.prev_t, self.prev_bits = None, None
         self.last_lives = (ram[LIFE1], ram[LIFE])
         self.lure, self.lure_next, self.lure_tries = None, 0, 0
+        self.lure_job, self.lure_ctx = None, None
         self.lure_wait, self.lure_wait_plan = None, None
         self.dodging, self.n_dodges, self.safe_until, self.dodge_log = None, 0, -1, None
         self.aim_checked, self.pre_dodge = set(), None
@@ -695,6 +760,9 @@ class PerfectPlayer:
         if ram is None:
             return None
         self.frame_deadline = (time.time() + self.FRAME_BUDGET) if self.FRAME_BUDGET else None
+        self.soft_deadline = (time.time() + self.FRAME_SOFT) if (self.FRAME_BUDGET and self.FRAME_SOFT) else None
+        self.soft_on = False
+        self.hint_t = None
         self.cur_ticks = getattr(s, "ticks", None)
         self.shim.ram = ram
         in_round = ram[0x5928] != 0 and ram[0x597A] == 1
@@ -710,6 +778,7 @@ class PerfectPlayer:
                 t = (self._logic(ram, s.frame) - self.lc0) & 0xFFFF
             else:
                 t = s.frame - f0
+            self.hint_t = t
             # ラウンドの終わり: どちらかの体力が 0 になった（2 フレーム後に場面のザコが消え、操作の印 $10597A が 0 になる）、
             # ラウンドの外に出た、またはゲームの処理の回数が戻った（次のラウンドが始まった。t が大きな値になる）。
             # 決着の種類 $10BB04 は前の値が残っているので使わない。どちらが勝ったかは、体力が 0 になったフレームの値か、
@@ -812,17 +881,21 @@ class PerfectPlayer:
                     # 終わりの待ち（数百フレーム）を縮めて、ゲームがすぐ次の編隊を選ぶ（= パーフェクトの判定と加点をする）ようにする
                     self.shim.u.mem_write(0x100000 + S2 + 0x502, b"\0\x08")
             else:
-                if (self.lure is None and self.LURE and not self.demo and self.plan_sim is not None and s.regs is not None
-                        and t >= self.lure_next and self.lure_tries < self.LURE_TRIES
+                if (self.lure is None and self.lure_job is None and self.LURE and not self.demo and self.plan_sim is not None
+                        and s.regs is not None and t >= self.lure_next and self.lure_tries < self.LURE_TRIES
                         and ram[S2 + 0x50F] > 0 and ram[S2 + 0x50A] != 0):
-                    # 連爆が始まり、ザコが出そろった: 撃たずに端へ動いてもパーフェクトになるか、先読みで確かめる
+                    # 連爆が始まり、ザコが出そろった: 撃たずに端へ動いてもパーフェクトになるか、先読みで確かめる。
+                    # 先読み 1 回（最大 LURE_CHECK_MAX フレーム）ごとに区切り、目安の時間（FRAME_SOFT）を過ぎたら次のフレームで
+                    # 続きから確かめる（2026-12-09: 1 フレームで続けて 8 回先読みし、77 ms かかったことがあった）
                     self.lure_next = t + self.LURE_RETRY
                     self.lure_tries += 1
-                    try:
-                        g = self._lure_try(s, key, t)
-                    except Exception as e:
-                        g = None
-                        self.log(f"[perfect] lure check failed ({e})")
+                    self.lure_job = self._lure_job(key)
+                g = None
+                if self.lure_job is not None and self.lure is None and s.regs is not None:
+                    self.lure_ctx = (s, t)
+                    g, done = self._run_lure_job()
+                    if done:
+                        self.lure_job = None
                     if g:
                         name, goal, nw, leave = g
                         self.lure = LureController(self.shim, goal, nw[:2] if nw else None, leave)
@@ -1004,12 +1077,12 @@ class PerfectPlayer:
             self.demo_i += 1
             plans = self.lib["plans"][key]
             # うまくいかなかった編隊は、次に出すときライブラリの次の手順を使う
+            # 2P のキャラクターで使える手順だけを使う（ほかのキャラクター用に足した手順 "for_chars" などは使わない。2026-12-11）。
             # --perfect-fever / --perfect-even: その編隊として確かめた手順（chars_fever / chars_even）だけを使う
-            if self.DEMO_FEVER or self.DEMO_EVEN:
-                sc_, d_, sp_ = self.parse_key(key, self.lib["speed"])
-                fev = self.DEMO_FEVER and not self.DEMO_EVEN and self.bubble_last(sc_, sp_) > 0
-                plans = [e for e in plans if not e.get("star_at") and not e.get("hurt_at")
-                         and self.char_ok(e, self.DEMO_EVEN, fev)] or plans
+            sc_, d_, sp_ = self.parse_key(key, self.lib["speed"])
+            fev = self.DEMO_FEVER and not self.DEMO_EVEN and self.bubble_last(sc_, sp_) > 0
+            plans = [e for e in plans if not e.get("star_at") and not e.get("hurt_at")
+                     and self.char_ok(e, self.DEMO_EVEN, fev)] or plans
             entry = plans[self.fails.get(key, 0) % len(plans)]
             self._inject(key, entry)
             self.pending_start = (key, entry, s.frame)
@@ -1569,6 +1642,41 @@ class PerfectPlayer:
     CONTINUE_GAP = 1 * DOT
     PLAYER_SPEED = 0xD0        # 自機の 1 フレームの移動量（--rom がないときの見積もり用）
 
+    hint_t = None
+
+    def next_hint(self, bits=None):
+        """次のフレーム（手順の時刻 t + 1）に返すと見込む入力。手順を実行していないときは None（エージェントの見込みを使う）。
+        かわしている・ずれている・待っている最中は、その動きを続ける入力。それ以外は手順のコントローラーの写しを 1 フレーム
+        進めた入力（ショットを撃つかの確かめ _filter_fire はしない）。コントローラーには、自機が今の入力 bits で 1 フレーム
+        動いた位置を見せる（今の位置のままだと、目標の前後で左右が入れ替わる・止まる動きを見込めない）。step の後に呼ぶ"""
+        if not self.active or self.hint_t is None:
+            return None
+        tn = self.hint_t + 1
+        if self.dodging is not None:
+            dir_, until, back = self.dodging[:3]
+            if tn < until:
+                return dir_
+            if tn < back:
+                return 0
+        if self.pre_dodge is not None and tn >= self.pre_dodge[0]:
+            return self.pre_dodge[1]
+        from tss_dodge import clone_controller
+        c = clone_controller(self.lure if self.lure is not None else self.active[2])
+        ram0 = self.shim.ram
+        if bits and bits & 0x0F and ram0 is not None and len(ram0) >= 0x10000:
+            v = self.cur_speed(ram0)
+            y, x = struct.unpack(">HH", ram0[0x5900:0x5904])
+            x0, x1, y0, y1 = P.PlanController.FIELD
+            x = min(max(x + (v if bits & 8 else 0) - (v if bits & 4 else 0), x0), x1)
+            y = min(max(y + (v if bits & 1 else 0) - (v if bits & 2 else 0), y0), y1)
+            m = bytearray(ram0)
+            m[0x5900:0x5904] = struct.pack(">HH", y, x)
+            self.shim.ram = bytes(m)
+        try:
+            return plan_bits(c, tn)[0]
+        finally:
+            self.shim.ram = ram0
+
     def _plan_inputs(self, s, ctl, t, n):
         """手順をそのまま続けた場合の、この先 n フレームの入力（シミュレーターでコントローラーの写しを動かして求める）"""
         from tss_dodge import clone_controller
@@ -1757,6 +1865,7 @@ class PerfectPlayer:
     # 手順の確認が同じフレームに重なり、返事が 2 フレーム遅れた）
     AIM_PER_FRAME = 1
     AIM_MIN_LEFT = 0.015
+    AIM_MIN_SOFT = 0.008       # 目安の時間（FRAME_SOFT）の残りがこれより少なければ、次のフレームへ回す（2026-12-09）
 
     def _shift_hits_now(self, s, ctl, t, d, k):
         """今（手順の t フレーム目）から d を k フレーム押して手順に戻る動きで、体力が減るか（返事が MOVE_START_LAG フレーム
@@ -1803,7 +1912,7 @@ class PerfectPlayer:
         ag = self.agent
         if ag is None or self.plan_sim is None or s.regs is None or self.dodge_table is None or self.pre_dodge is not None:
             return
-        if self.AIM_PER_FRAME and self._time_left() < self.AIM_MIN_LEFT:
+        if self.AIM_PER_FRAME and (self._time_left() < self.AIM_MIN_LEFT or self._soft_left() < self.AIM_MIN_SOFT):
             self.aim_stats["deferred"] += 1
             return
         n_checked = 0
@@ -1986,13 +2095,22 @@ class PerfectPlayer:
         H = self.DODGE_H
         use_sim = self.evaluator is not None and self.plan_sim is not None and s.regs is not None
         if use_sim:
+            # 前のフレームで時間の上限のため評価しなかった候補を、先に評価する
+            carry = self.dodge_carry
+            self.dodge_carry = None
+            first = [dk for dk in carry[2] if dk in allowed] if carry and carry[0] == key and carry[1] == t - 1 else []
+            rest = [dk for dk in allowed if dk not in first]
+            seqs = lambda lst: [[d] * min(k, H) + [0] * max(0, H - k) for d, k in lst]
             try:
                 plan_seq = self._plan_inputs(s, ctl, t, H)
-                cands = [plan_seq] + [[d] * min(k, H) + [0] * max(0, H - k) for d, k in allowed]
-                evs = self.evaluator(s, cands)
+                evs = self._eval_dodges(s, [[plan_seq] + seqs(first), seqs(rest)])
             except Exception as e:
                 self.log(f"[perfect] dodge: prediction failed ({e}); stop the plan")
                 return None
+            ev_of = dict(zip(first + rest, evs[1:]))
+            cut = [dk for dk in allowed if ev_of.get(dk) is None]
+            if cut:
+                self.dodge_stats["eval_cut"] += 1
             real_hit = lambda ev: ev[6]
             if real_hit(evs[0]) > H and (not self.CONTINUE_MARGIN or evs[0][1] > self.CONTINUE_GAP):
                 self.safe_until = t + 3            # 3 フレームごとに確かめ直す
@@ -2003,16 +2121,20 @@ class PerfectPlayer:
                 return "continue"
             best = None
             safe = []
-            for (d, k), ev in zip(allowed, evs[1:]):
-                if real_hit(ev) <= H:
+            for (d, k) in allowed:
+                ev = ev_of.get((d, k))
+                if ev is None or real_hit(ev) <= H:
                     continue
                 sc = (ev[0], ev[1], -k)            # 箱が近づくのが遅い・すき間が大きい・短い
                 safe.append((sc, (d, k)))
                 if best is None or sc > best[0]:
                     best = (sc, (d, k))
+            # 救済の先読みは、手順どおりでの被弾がまだ先（次のフレームへ持ち越せる）なら、目安の時間（FRAME_SOFT）で区切る
+            soft = real_hit(evs[0]) > self.RESCUE_CARRY_MIN
             if best is not None and self.RESCUE and self.RESCUE_DODGE_CHECK:
                 # かわす候補を、手順に戻った後の編隊の終わりまで先読みし、パーフェクトのままのものを選ぶ
-                r = self._rescue(s, key, ctl, t, why, dodges=[dk for _sc, dk in sorted(safe, reverse=True)], only_dodges=True)
+                r = self._rescue_soft(soft, s, key, ctl, t, why, dodges=[dk for _sc, dk in sorted(safe, reverse=True)],
+                                      only_dodges=True)
                 if r is not None and r != "pending":
                     return r
             if best is not None and self.DODGE_VERIFY:
@@ -2020,6 +2142,12 @@ class PerfectPlayer:
                 # k + DODGE_TAIL フレーム先読みし、本当に当たらないものを、よい方から選ぶ（2026-12-04 のテストプレイ:
                 # 下へ 20 フレームかわした後、手順に戻って、真下へ降りてくるボスの方へ動き、画面の下端で当たった）
                 best = self._verify_dodges(s, ctl, t, [dk for _sc, dk in sorted(safe, reverse=True)], key)
+            if best is None and cut and real_hit(evs[0]) > self.RESCUE_CARRY_MIN:
+                # 時間の上限で評価しきれなかった候補がある: 手順どおりでの被弾がまだ先なら、1 フレームだけ手順を続け、
+                # 次のフレームで残りの候補から評価する（救済の "pending" と同じ考え方）
+                self.dodge_carry = (key, t, cut)
+                self.dodge_stats["carried"] += 1
+                return "continue"
             if best is None:
                 self.dodge_stats["none"] += 1
                 if allowed:
@@ -2028,7 +2156,7 @@ class PerfectPlayer:
                     # 手順どおりではすぐ当たる: 時間のかかる救済の先読みをせず、すぐふだんの避け方に任せる（返事を遅らせない）
                     return None
                 if self.RESCUE:
-                    r = self._rescue(s, key, ctl, t, why, dodges=list(allowed))
+                    r = self._rescue_soft(soft, s, key, ctl, t, why, dodges=list(allowed))
                     if r == "pending":
                         # このフレームの持ち時間では候補を調べ切れなかった。手順どおりでの被弾がまだ先なら、
                         # 1 フレームだけ手順を続け、次のフレームで残りの候補を調べる
@@ -2064,6 +2192,34 @@ class PerfectPlayer:
         self.dodge_log = (key, "dodge", t)
         self.log(f"[perfect] formation {key}: t={t} dodge {DIR_NAME.get(d, d)} for {k} frames, then back to the plan")
         return (d, k)
+
+    # かわし方の候補の評価（2026-12-09）: C の評価で、入力の始まりが同じ候補（同じ向きに k フレーム押す候補など）は、
+    # 分かれる手前までを 1 回だけ進める（DODGE_SHARE = -1。結果は同じ）。評価は DODGE_EVAL_BUDGET 秒（このフレームの
+    # 持ち時間の残りが少なければ、それまで）で打ち切る（手順どおりの候補は必ず評価する）。評価しきれなかった候補は、
+    # 次のフレームで先に評価する。以前は上限がなく、1 回 14〜20 ms かかって、返事が 1 フレームに間に合わないことが多かった
+    DODGE_EVAL_BUDGET = 0.010
+    DODGE_SHARE = -1
+
+    def _eval_dodges(self, s, batches):
+        """batches: 候補の入力の並びの組の並び（前の組から評価する）。結果の並び（つなげた順。評価しなかった候補は None）"""
+        import time
+        lim = self.DODGE_EVAL_BUDGET or None
+        if self.frame_deadline is not None:
+            left = max(0.0, self._time_left() - 0.003)
+            lim = left if lim is None else min(lim, left)
+        dl = None if lim is None else time.perf_counter() + lim
+        out = []
+        for i, b in enumerate(batches):
+            if not b:
+                continue
+            if out and dl is not None and time.perf_counter() >= dl:
+                out += [None] * len(b)
+                continue
+            try:
+                out += self.evaluator(s, b, share=self.DODGE_SHARE, deadline=dl)
+            except TypeError:                    # share・deadline を受け取らない評価（古いつなぎ方）
+                out += self.evaluator(s, b)
+        return out
 
     DODGE_VERIFY = True
     # かわした後、手順に戻ってからも、これだけのフレームは当たらないことを確かめる。16 → 32（SHIFT_AFTER と同じ理由）。
@@ -2207,10 +2363,30 @@ class PerfectPlayer:
     # 手順を 1 フレーム続け、次のフレームで続きの候補から調べる（合わせて RESCUE_BUDGET 秒まで）
     FRAME_BUDGET = None
     RESCUE_CARRY_MIN = 6
+    # FRAME_SOFT: 1 フレームの目安の時間（秒。2026-12-09）。次のフレームへ持ち越せる計算（手順どおりでの被弾がまだ先のときの
+    # 救済の先読み、攻撃の狙いをそらす検討、端へ動いて攻撃を誘う動きの確認）は、この時間で区切る。FRAME_BUDGET まで使うと、
+    # 返事が 1 フレーム（16.7 ms）に間に合わず、ゲームの進みが遅れるため。FRAME_BUDGET が None なら使わない
+    FRAME_SOFT = 0.012
 
     def _time_left(self):
         import time
-        return 1e9 if self.frame_deadline is None else self.frame_deadline - time.time()
+        if self.frame_deadline is None:
+            return 1e9
+        dl = min(self.frame_deadline, self.soft_deadline) if (self.soft_on and self.soft_deadline) else self.frame_deadline
+        return dl - time.time()
+
+    def _rescue_soft(self, soft, *a, **k):
+        """_rescue と同じ。soft なら、先読みを目安の時間（FRAME_SOFT）で区切る（残りは次のフレームで続きから）"""
+        self.soft_on = bool(soft)
+        try:
+            return self._rescue(*a, **k)
+        finally:
+            self.soft_on = False
+
+    def _soft_left(self):
+        """目安の締め切り（FRAME_SOFT）までの時間（秒）"""
+        import time
+        return 1e9 if self.soft_deadline is None else self.soft_deadline - time.time()
 
     def _full_check(self, s, key, ctl, entry, t, dodge=None, ids=None, delta=0, alt=None):
         """今（手順の t フレーム目）から、dodge = (方向, k) をかわし（None ならかわさない）、ids のショットを delta ずらして
@@ -2223,16 +2399,18 @@ class PerfectPlayer:
         c.sim = sim
         e2 = entry
         if ids:
-            e2 = shift_shot_targets(entry, c, t, self.st_used, ids, delta)
+            e2 = shift_shot_targets(entry, c, t, self.st_used, ids, delta, shot_char(self))
             if not shift_shots(c, ids, delta, t):
                 return None
         fp = types.SimpleNamespace(zorder=list(self.zorder), zorder_seen=set(self.zorder_seen), st_used=set(self.st_used),
-                                   SHOT_CHECK=self.SHOT_CHECK, log=lambda *a: None)
+                                   SHOT_CHECK=self.SHOT_CHECK, agent_char=self.agent_char,
+                                   cur_even=getattr(self, "cur_even", False), cur_fever=getattr(self, "cur_fever", False),
+                                   log=lambda *a: None)
         life0 = s.ram[LIFE]
         st = {"res": None, "prev": None, "chain": None, "lost": 0}
         out = []
 
-        dl = self.frame_deadline
+        dl = None if self.frame_deadline is None else time.time() + self._time_left()
 
         def inp(i):
             tt = t + i - 1
@@ -2398,7 +2576,7 @@ class PerfectPlayer:
             self.lure_wait_plan = None
             self.rescue_stats["evade"] += 1
         if ids:
-            self.active[1] = shift_shot_targets(entry, ctl, t, self.st_used, ids, dl)
+            self.active[1] = shift_shot_targets(entry, ctl, t, self.st_used, ids, dl, shot_char(self))
             shift_shots(ctl, ids, dl, t)
         if eg is not False:
             what = (f"dodge {DIR_NAME.get(dk[0], dk[0])} for {dk[1]} frames, " if dk else "") + desc
@@ -2448,7 +2626,7 @@ class PerfectPlayer:
         self.safe_until = t + 2
         return "continue"
 
-    # 撃ち込み先の体力の確認（tss_shot_targets.py が手順に入れた shot_targets を使う）
+    # 撃ち込み先の体力の確認（tss_shot_targets.py が手順に入れた shot_targets を使う。キャラクターで違う分は shot_targets_by_char）
     SHOT_CHECK = True
 
     def _filter_fire(self, bits, t, key, entry, ram):
@@ -2461,7 +2639,7 @@ class PerfectPlayer:
                 self.zorder.append(z[0])
         if not (bits & 16) or not self.SHOT_CHECK:
             return bits
-        tg = entry.get("shot_targets")
+        tg = entry_shot_targets(entry, shot_char(self))
         if not tg:
             return bits
         rec = None

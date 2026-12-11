@@ -203,6 +203,12 @@ def summarize(prof):
 # ---------------------------------------------------------------------------------------------
 # Run time (used from tss_perfect_play.PerfectPlayer)
 
+def alt_key(key, entry):
+    """Name under which the table of a plan of key other than the table's main plan (usable_entry) is kept (e.g. plans added by
+    tss_plan_faster.py). Plans are told apart by the first 60 characters of their note"""
+    return f"{key}|{entry.get('note', '')[:60]}"
+
+
 class DodgeTable:
     def __init__(self, path=PROFILE_PATH):
         self.prof = json.load(open(path)) if path and os.path.exists(path) else {}
@@ -210,10 +216,12 @@ class DodgeTable:
     def allowed(self, key, t, entry=None):
         """List of (direction, k) allowed when starting at frame t of plan key. Only those allowed at both checked times before and after.
         entry: the plan in use now. If it differs from the plan the table was built from (e.g. after updating the library), the table is not used"""
-        p = self.prof.get(key)
+        p = self.prof.get(alt_key(key, entry)) if entry is not None else None
+        if p is None:
+            p = self.prof.get(key)
+            if p and entry is not None and p.get("entry_note") is not None and p["entry_note"] != entry.get("note", "")[:60]:
+                return []
         if not p or not p.get("ok"):
-            return []
-        if entry is not None and p.get("entry_note") is not None and p["entry_note"] != entry.get("note", "")[:60]:
             return []
         step = p.get("step", STEP)
         a0 = (t // step) * step

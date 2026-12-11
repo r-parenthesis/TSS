@@ -421,14 +421,18 @@ end
 --   received: A <bits> <frame>   bits: 1=up 2=down 4=left 8=right 16=shot 32=bomb
 --         W <address> <value>  only when CONFIG.perfect_demo is true, write 1 byte to that address (comes before the A line)
 --         frame: which S line (frame number) this replies to. If omitted, treated as a reply to the current frame
+--         a third number on the A line (optional): the input expected to be pressed in the next frame. Used instead of
+--         the previous input when the reply for the next frame does not arrive within py_timeout (2026-12-09)
 --   All numbers are decimal. Coordinates are internal units (128 = 1 dot, Y larger toward the top).
 -- ---------------------------------------------------------------------------
 -- One connection to Python per side controlled by the AI (new_conn).
 --   First sends "M <mode> <p1_cpu 0/1> <perfect_demo 0/1> <side>". With side = 1, Python swaps 1P and 2P in the received
 --   RAM and registers (older Python versions do not read side, so put tss_side_proxy.py in between for 1P)
 local function new_conn(port, sd)
-  return { port = port, sd = sd, sock = nil, ok = false, retry = 0, rbuf = "", last = {},
-           stats = { replies = 0, late = 0 } }   -- late: number of times the reply for this frame did not arrive within py_timeout
+  return { port = port, sd = sd, sock = nil, ok = false, retry = 0, rbuf = "", last = {}, nxt = nil,
+           -- late: number of times the reply for this frame did not arrive within py_timeout.
+           -- hinted: of those, the times the "input for the next frame" sent with the previous frame's reply was used
+           stats = { replies = 0, late = 0, hinted = 0 } }
 end
 
 local function connect(c)
@@ -486,7 +490,9 @@ local function decode(bits)
            fire = bits & 16 ~= 0, bomb = bits & 32 ~= 0 }
 end
 
--- Read the received lines. W lines are applied, A lines go to c.last. Returns true if there is a reply to the current frame (frame)
+-- Read the received lines. W lines are applied, A lines go to c.last. Returns true if there is a reply to the current frame (frame).
+-- The third number of an A line (if any) is the input Python expects for the next frame. It goes to c.nxt and is used when
+-- the reply for the next frame is late
 local function read_replies(c, frame)
   local got_now = false
   while true do
@@ -497,10 +503,11 @@ local function read_replies(c, frame)
     if wa and CONFIG.perfect_demo then
       wr8(tonumber(wa), tonumber(wv))      -- perfect demo: rewrites to spawn formations
     end
-    local bits, fr = line:match("^A%s+(%d+)%s*(%d*)")
-    bits, fr = tonumber(bits), tonumber(fr)
+    local bits, fr, nx = line:match("^A%s+(%d+)%s*(%d*)%s*(%d*)")
+    bits, fr, nx = tonumber(bits), tonumber(fr), tonumber(nx)
     if bits and frame then
       c.last = decode(bits)
+      c.nxt = (fr and nx) and { frame = fr + 1, a = decode(nx) } or nil
       c.stats.replies = c.stats.replies + 1
       if fr == nil or fr == frame then got_now = true end
     end
@@ -520,15 +527,23 @@ local function remote_decide(c, s)
   if not ensure_conn(c) then return local_decide(s) end
   local ok = pcall(function() c.sock:write(encode(s)) end)
   if not ok then c.ok = false; return local_decide(s) end
-  -- Replies are "A <bits> <frame>". Read all replies that have arrived, including late old ones, and use the newest.
-  -- Return as soon as the reply for this frame arrives. After py_timeout, continue with the newest reply so far
+  -- Replies are "A <bits> <frame> [<bits for the next frame>]". Read all replies that have arrived, including late old
+  -- ones, and use the newest. Return as soon as the reply for this frame arrives. After py_timeout, if the newest reply is
+  -- for the previous frame and carries the input for the next frame, use that; otherwise continue with the newest reply
   -- (using late replies one per frame would keep the delay forever).
   local t0 = os.clock()
   while true do
     local d = c.sock:read(4096)
     if d and #d > 0 then c.rbuf = c.rbuf .. d end
     if read_replies(c, s.frame) then return c.last end
-    if os.clock() - t0 > CONFIG.py_timeout then c.stats.late = c.stats.late + 1; return c.last end
+    if os.clock() - t0 > CONFIG.py_timeout then
+      c.stats.late = c.stats.late + 1
+      if c.nxt and c.nxt.frame == s.frame then
+        c.stats.hinted = c.stats.hinted + 1
+        return c.nxt.a
+      end
+      return c.last
+    end
   end
 end
 
@@ -681,11 +696,11 @@ emu.register_frame_done(function()
         local a = remote_decide(c, s)
         apply(sd, a)
         if log and s.frame % CONFIG.log_every == 0 then
-          log:write(string.format("%dP f=%d x=%04x y=%04x slowed=%s shots=%d gauge=%04x/%04x charging=%s bombs=%d bombing=%s boss=%s bshots=%d deaths=%d objs=%d in=%s%s%s%s%s%s late=%d\n",
+          log:write(string.format("%dP f=%d x=%04x y=%04x slowed=%s shots=%d gauge=%04x/%04x charging=%s bombs=%d bombing=%s boss=%s bshots=%d deaths=%d objs=%d in=%s%s%s%s%s%s late=%d hinted=%d\n",
             sd.n, s.frame, s.x, s.y, tostring(s.slowed), s.shots, s.gauge, s.gauge_max, tostring(s.charging), s.bombs, tostring(s.bombing),
             s.boss and string.format("%04x,%04x,hp%d", s.boss.x, s.boss.y, s.boss.hp) or "-", #s.boss_shots, #s.deaths, #s.objects,
             a.up and "U" or "-", a.down and "D" or "-", a.left and "L" or "-", a.right and "R" or "-",
-            a.fire and "F" or "-", a.bomb and "B" or "-", c.stats.late))
+            a.fire and "F" or "-", a.bomb and "B" or "-", c.stats.late, c.stats.hinted))
           log:flush()
         end
       else

@@ -780,6 +780,22 @@ python3 tss_shot_targets.py build --rom twinspri.zip --bios neogeo.zip --jobs 4
 
 After adding plans to the library, run it again (only plans without `shot_targets` are processed).
 
+**Per-character shot targets (2026-12-10)**
+- The index of zako that appear at about the same time can change with the character.
+  With the shot targets found with character 3, the agent could compare against the wrong zako's HP and hold back a shot it needed
+  (with character 0, the current plan lost the perfect in 18 formations).
+- Shot targets were found from each character's start state, and only for plans where they differ from the same check with character 3,
+  they were added as `shot_targets_by_char` (`{"<character>": [...]}`). At run time, the agent's own character's list is used if there is one.
+  In formations with even health and during fever, however, character 3's targets (`shot_targets`) are used (2026-12-11;
+  `shot_targets_by_char` were found from the start of normal formations and do not fit these formations, whose zako appear in a
+  different order, so many plans failed from the unshifted start; `tss_perfect_play.shot_char`).
+- For the plans the agent picks first (938 keys), the successes from the unshifted start, summed over all characters but 3, went from 10,876 to 11,161
+  (the 3 places that got worse — 22/1@13 for character 8, 5/0@14 and 21/1@17 for character 11 — keep character 3's shot targets).
+
+```bash
+python3 tss_shot_targets.py chars --rom twinspri.zip --bios neogeo.zip --jobs 4
+```
+
 **Check at run time**
 
 When the plan is about to fire a shot, the zako targeted by that shot is examined, and the shot is not fired when:
@@ -1988,3 +2004,81 @@ In this version, since only one aim check runs per frame, the check of the slot-
 position after the delay it found that "every side-step that helps would touch a zako", so it did not side-step. In the 2-frame-delay
 tests, the perfect of this formation was not taken in any case (before, it was lost to the hit as well). In the 1-frame-delay tests,
 the formation did not end within the 100 frames.
+
+
+## Making the reply in time for the frame (2026-12-09)
+
+The states of two records (`20261208_224930` and `20261208_232635`, up to frame 12,000 each) were given to the agent in order
+(the game follows the record), and the time of each decision was measured. In the previous version, 260 and 232 decisions took
+longer than one frame (16.7 ms), and the longest took 332 ms and 549 ms. The long ones were the evaluation of dodge candidates
+while a plan runs (14-20 ms each), the rescue lookaheads, the aim-shift check, the check of moving to the edge to lure
+attacks (sometimes 8 lookaheads in a row in one frame), and lookaheads from states that advance no frame.
+
+1. **Compute the avoiding direction of plan controllers in C** (`Core.avoid_pick`, `tss_perfect.AVOID_C`). The avoid part of
+   `PlanController._move_bits` and `EvadeController` are called every frame during lookaheads. The results are the same as the
+   Python code (11,705 calls from recorded states and 80,000 random cases; the `avoid` line of `check_fastsim.py` also checks
+   this). However, the time spent calling Python during lookaheads was in fact much smaller than the profiler's estimate (about
+   0.2 s over 9,000 frames of one record), so the gain from this is small.
+2. **Give the evaluation of dodge candidates a time limit, and run shared starts only once** (`DODGE_EVAL_BUDGET` 10 ms,
+   `DODGE_SHARE = -1`). `share = -1` was added to the C evaluation (`score_plans`): the candidates are sorted by their inputs,
+   and for each length that neighbours share, the state reached there (RAM, CPU, the scores so far) is kept and the later
+   candidates continue from it (candidates such as pressing the same direction for k frames share their start). The results
+   are the same as looking ahead one by one (all equal over 3,781 evaluations and 78,315 candidates). The follow-the-plan
+   candidate is always evaluated. If some candidates were left unevaluated by the time limit and the hit when following the
+   plan is still some frames away (later than `RESCUE_CARRY_MIN` frames), the plan goes on for one more frame and those
+   candidates are evaluated first in the next frame (`eval_cut` and `carried` in the final stats).
+3. **Cut work at the soft time `FRAME_SOFT` (12 ms)**. Work that can be carried to the next frame (rescue lookaheads while the
+   hit when following the plan is still some frames away, the aim-shift check, the check of moving to the edge to lure
+   attacks) is cut at this time instead of `--frame-budget` (30 ms). The aim-shift check is put off to the next frame when less
+   than `AIM_MIN_SOFT` (8 ms) of the soft time is left. The check of moving to the edge is split per lookahead and continues
+   from the next frame's state (`lure_job`).
+4. **Do not repeat lookaheads from states that advance no frame** (`_stuck` in `tss_fastsim.FastSim`). Depending on where the
+   CPU was when Lua took the state, about 0.2% of recorded states never reach the first frame boundary. The lookahead inputs
+   are applied at frame boundaries, so a state that did not reach a boundary within some number of instructions does not
+   advance under the same or a smaller cap with any inputs. Before, each such lookahead spun up to the cap of 7.2 million
+   instructions (about 48 ms). From the second time on, for the same state in the same frame, the same result is returned at
+   once (the results were equal in 54 comparisons on 18 states).
+5. **Send the expected input for the next frame with the reply** (`NEXT_HINT`; `--no-next-hint` disables it). The reply
+   becomes "`A <bits> <frame> <next>`", and when the reply for the next frame does not arrive within `py_timeout` (50 ms),
+   MAME's Lua uses `next` instead of keeping the previous input (`hinted` in the Lua log: of the `late` frames, those that used
+   `next`). The guess is `PerfectPlayer.next_hint` while a plan runs (the rest of the dodging, side-stepping or waiting move,
+   or the input of a copy of the plan's controller advanced by one frame with the player moved by one frame with the current
+   input) and `Agent.next_hint` otherwise (the next move of the chosen move sequence and the next value of the fire cycle; no
+   bomb). Older Lua ignores the third number and older Python does not send it, so any combination works.
+6. **Skip more display-only routines in the lookahead** (6 entries added to `tss_fastsim.SKIP_DISPLAY`; README_fastsim.md,
+   "Skipping display processing"): each player's status display, the background scroll, writing to the text layer, and the
+   credit display. One lookahead frame goes from about 7,700 to about 5,600 instructions, and the lookahead results are the
+   same as before the addition (21,511 runs from 1,475 states).
+
+Time of one decision (ms):
+
+| Record | Version | Mean | 90% | 99% | Max | Over 16.7 ms | Over 50 ms |
+|---|---|---|---|---|---|---|---|
+| 20261208_224930 (10,534 decisions) | before | 2.62 | 10.9 | 30.8 | 331.6 | 260 | 11 |
+| | now | 2.25 | 10.8 | 15.7 | 74.8 | 91 | 1 |
+| 20261208_232635 (12,333 decisions) | before | 1.98 | 10.4 | 30.2 | 548.6 | 232 | 3 |
+| | now | 1.56 | 10.3 | 13.1 | 62.4 | 26 | 1 |
+| 20261208_224930 | 1-5 (measured again) | 2.24 | 10.8 | 16.3 | 75.0 | 99 | 1 |
+| | 1-6 | 1.92 | 9.8 | 14.7 | 72.3 | 82 | 1 |
+| 20261208_232635 | 1-5 (measured again) | 1.54 | 10.2 | 13.0 | 48.8 | 28 | 0 |
+| | 1-6 | 1.21 | 6.3 | 11.8 | 46.4 | 10 | 0 |
+
+The last 4 rows measure the versions before and after 6 one after the other under the same conditions. Some frames return
+a different input before and after 6 (11.5% and 1.4%). The differences start at frames where the candidate evaluation hit
+its time limit (`EVAL_BUDGET_MS` 10 ms and others); being faster, more candidates get evaluated.
+
+Most of the long decisions left are rescues where the hit when following the plan is within 6 frames, which use up to
+`--frame-budget` (30 ms) by design. Lookaheads from states that need 0.3-6 million instructions to reach the first frame
+boundary also remain.
+
+How often the expected input for the next frame equalled the input actually returned in the next frame (from the same
+recorded states; in brackets, keeping the previous input):
+
+| | Record | Movement | Movement and shot |
+|---|---|---|---|
+| While a plan runs | 20261208_224930 | 91.3% (previous input 75.1%) | 89.8% (73.0%) |
+| | 20261208_232635 | 91.8% (72.3%) | 91.0% (70.2%) |
+| Otherwise | 20261208_224930 | 86.1% (85.6%) | 84.5% (52.3%) |
+| | 20261208_232635 | 86.7% (86.5%) | 85.1% (59.2%) |
+
+Computing the guess takes 0.05-0.07 ms on average while a plan runs, and 0.004 ms otherwise.

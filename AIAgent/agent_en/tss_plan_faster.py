@@ -1,0 +1,964 @@
+#!/usr/bin/env python3
+"""
+Twinkle Star Sprites  Tool that searches offline for plans that finish the perfect earlier than the current ones, and merges them
+into the agent under development
+
+  1. Search (on your own PC. It can run for hours. If you stop it, running the same command again continues where it stopped)
+       python tss_plan_faster.py search --rom twinspri.zip --bios neogeo.zip --chars 3 --jobs 3
+     The result is faster_<date>_<time>.json (change it with -o). For each character and formation that has a current plan:
+       - measure the frame where the perfect is decided with the current plan (the plan the agent uses for that character)
+       - make candidates: other plans of the same formation, mirrored plans of the other-direction formation, human play
+         records (--records), and the simulator search (in order of earliest detonation; only times that could end earlier
+         than the current plan are tried)
+       - check the candidates the same way the agent runs them (with the shot target check) and keep only plans that end at
+         least --min-gain frames earlier than the current plan, whose robustness (successes out of 3 and out of 6 shifted
+         starts) is at least the current plan's, that get orb formations whenever the current plan does, and whose safety when
+         the detonating shot misses does not get worse (if the current plan is safe), and whose successes when started right
+         after being hit (6 starts) are not more than --dmg-tol below the current plan's
+  2. Upload the result file (faster_....json) to the Claude Code conversation and ask it to merge the plans
+  3. Merge in Claude Code (where the agent under development is)
+       python tss_plan_faster.py merge faster_20261210_0130.json --rom twinspri.zip --bios neogeo.zip
+     Before merging, every plan is checked again on the spot (compared again with the current plan even if the library changed).
+     A new plan is put at the head of the formation's plans so that only that character uses it ("for_chars").
+     The player paths (tss_plan_paths.json) are rebuilt, and the table of times when dodging during a plan is allowed
+     (tss_dodge_profiles.json) is built for the new plans only. The library before merging is kept in perfect/backup.
+
+  Also:
+       python tss_plan_faster.py show faster_....json        list of the results (to look at before uploading)
+       python tss_plan_faster.py nominal --rom twinspri.zip --bios neogeo.zip --jobs 4
+           Checks the plan the agent picks for each character with the unshifted start (exactly at the plan's waiting position);
+           a plan that fails is not used for that character ("chars" etc. set to 0). The library's "chars" is the number of
+           successes out of 3 sideways-shifted starts and a plan is used at 2 or more, so plans failing from the unshifted start
+           could be used (2026-12-11)
+
+Key: "script/direction" (speed 9) or "script/direction@speed". Character numbers are 0-12 (0 uses the plans of 10).
+"""
+import argparse
+import copy
+import datetime
+import glob
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import types
+import zipfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+LIB_PATH = os.path.join(HERE, "perfect", "tss_perfect_lib.json")
+BASE_STATE = os.path.join(HERE, "perfect", "base_state.tssrec")     # character 3 (the character the library was made with)
+BASE_DIR = os.path.join(HERE, "perfect", "char_bases")
+BACKUP_DIR = os.path.join(HERE, "perfect", "backup")
+DODGE_PATH = os.path.join(HERE, "perfect", "tss_dodge_profiles.json")
+HIT_STATES = os.path.join(HERE, "perfect", "hit_states.json")   # the player right after being hit ($105904-$1059FF), 0-48 frames after the hit
+FORMAT = "tss-faster-1"
+TOOL_VERSION = "2026-12-11"
+CHAR_ALIAS = {0: 10}               # same as tss_perfect_play.PerfectPlayer.CHAR_ALIAS
+SHIFTS = (0, 0x400, -0x400)        # character check ("chars"): 3 starts shifted sideways
+MIN_OK = 2                         # only plans with at least this many successes out of 3 are used (PerfectPlayer.CHAR_MIN_OK)
+MIN_GAIN = 6                       # only plans that end at least this many frames earlier than the current plan are taken
+DMG_TOL = 2                        # plans whose successes when started right after being hit (6 starts) are more than this below the
+                                   # current plan's are not taken (in a real match, a formation often comes right after the player is hit
+                                   #   by a 1P attack. The player moves differently right after a hit, and some plans fail. In the
+                                   #   2026-12-10 comparison, 10-20% of the faster plans were clearly weaker)
+SIM_HOLDS = (0xA400, 0xB400, 0xC400)          # where the player waits in the simulator search (same as tss_perfect.HOLD_XS)
+SIM_HOLDS_WIDE = (0x9C00, 0xA400, 0xAC00, 0xB400, 0xBC00, 0xC400, 0xCC00)   # with --wide
+SIM_WINDOWS = 40                   # detonation candidates turned into shot sequences per waiting position (earliest first)
+                                   # (raised from 6 on 2026-12-11: for 24 character-1 formations the usable ones were ranked 26th-34th)
+SIM_DET_TOLS = (3, 6, 10)          # frames before/after the window in which the detonating zako may be hit; each can give different shots, so all are tried
+REFINE_CANDS = 4                   # fast candidates slightly short on robustness to try fixing by shifting shot times/positions (per formation)
+REFINE_VARIANTS = 24               # shifted plans tried per candidate
+# when making candidates, everything but the plan itself (check results etc.) is dropped
+META = ("chars", "chars_even", "chars_fever", "for_chars", "robust", "mame", "perfect_at", "shot_targets", "found",
+        "shot_targets_by_char",
+        "even_from", "faster", "orb_k", "star_at", "hurt_at", "char_speed")
+
+
+def jp_now():
+    return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def load_lib(path):
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def expand(paths):
+    """The Windows command prompt does not expand *, so expand it here"""
+    out = []
+    for p in paths or []:
+        g = sorted(glob.glob(p))
+        out += g if g else [p]
+    return out
+
+
+def parse_key(key, base_speed):
+    import tss_perfect_play as PP
+    return PP.PerfectPlayer.parse_key(key, base_speed)
+
+
+def key_of(sc, d, sp, base_speed):
+    return f"{sc}/{d}" + ("" if sp == base_speed else f"@{sp}")
+
+
+def file_sha1(path):
+    h = hashlib.sha1()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def rom_sha1(rom):
+    """SHA-1 of the P ROM (224-p1.p1) in twinspri.zip. Checks that the searching PC and the merging PC use the same ROM"""
+    with zipfile.ZipFile(rom) as z:
+        name = next((n for n in z.namelist() if n.lower().endswith("224-p1.p1")), None)
+        if name is None:
+            return None
+        return hashlib.sha1(z.read(name)).hexdigest()
+
+
+def base_for(ch):
+    c = CHAR_ALIAS.get(ch, ch)
+    p = BASE_STATE if c == 3 else os.path.join(BASE_DIR, f"base_c{c}.tssrec")
+    if not os.path.exists(p):
+        raise SystemExit(f"No start state for character {ch}: {p}")
+    return p
+
+
+def strip(e):
+    """Keep only the plan itself (drop check results etc.)"""
+    e = copy.deepcopy(e)
+    for k in META:
+        e.pop(k, None)
+    return e
+
+
+def content_sig(e):
+    """Identity of a plan's content (the note and source are not looked at)"""
+    k = ("type", "actions", "shots", "steer", "hold", "px", "py", "avoid", "approach", "ytol", "target", "start", "tol",
+         "steps", "lead", "shot_targets")
+    return json.dumps({x: e.get(x) for x in k}, sort_keys=True)
+
+
+# ---------------------------------------------------------------------------------------------
+# Checking plans (run the same way as the agent)
+
+class Checker:
+    """Simulator for one character. Plans run as in the agent: demo=False, with the shot target check
+    (tss_perfect_play.PerfectPlayer._filter_fire). Character 3 uses perfect/base_state.tssrec, and for formations whose first
+    script wait is 0 also checks a start one frame late (same as "3" in the library's "chars")"""
+
+    def __init__(self, rom, bios, ch, lib):
+        from tss_human_ref import Sim
+        import tss_perfect_play as PP
+        self.PP = PP
+        self.ch = CHAR_ALIAS.get(ch, ch)
+        self.lib = lib
+        self.h = Sim(rom, bios, [base_for(ch)])
+        self.env, self.sim, self.P = self.h.env, self.h.sim, self.h.P
+        self.pp = PP.PerfectPlayer(lib, log=lambda *a: None)
+        self.pp.agent_char = self.ch
+        self._full = {}
+        self._hit = None
+        self.rom, self.bios = rom, bios
+
+    def hit_states(self):
+        """The player right after being hit ({frames after the hit: bytes of $105904-$1059FF}, []). Made from a hit of that
+        character recorded in MAME (character 3: "states", others: "states_by_char"). Empty if there is none (no check right
+        after a hit). (Until 2026-12-11, character 3's record was used with the character-specific bytes written back, but with
+        characters 1, 2, 4, 6, 8 and 11 the player could not move, so it was not measured correctly)"""
+        if self._hit is None:
+            doc = json.load(open(HIT_STATES, encoding="utf-8"))
+            st = doc["states"] if self.ch == 3 else doc.get("states_by_char", {}).get(str(self.ch))
+            self._hit = ({int(k): bytes.fromhex(v) for k, v in (st or {}).items()}, [])
+        return self._hit
+
+    def run(self, sc, d, sp, e, dx=0, dy=0, late=False, even=False, fever=False, orb=None, hit=None):
+        """Returns (perfect without being hit, frame where it ended). hit: start with the player this many frames after a hit
+        (hit_states)"""
+        PP, P, env, h = self.PP, self.P, self.env, self.h
+        ram = env.start_script(h.base.ram, sc, d, px=e.get("px", 0xB400) + dx, py=max(0x5000, e.get("py", 0x5800) + dy),
+                               speed=sp, even=even, fever=fever, orb=orb)
+        if hit is not None:
+            states, keep = self.hit_states()
+            r = bytearray(ram)
+            kept = {i: r[i] for i in keep}
+            r[0x5904:0x5A00] = states[hit]          # the position ($105900-$105903) stays at this plan's start
+            for i, v in kept.items():
+                r[i] = v
+            ram = bytes(r)
+        regs = h.base.regs
+        life0 = ram[0xD014]
+        ctl = PP.make_controller(e, self.sim, demo=False, robust=True)
+        ns = types.SimpleNamespace(zorder=[], zorder_seen=set(), st_used=set(), SHOT_CHECK=True, agent_char=self.ch,
+                                   cur_even=even, cur_fever=fever and not even,
+                                   log=lambda m: None)
+        sim = self.sim
+
+        def inp(t):
+            b = ctl(t)
+            return PP.PerfectPlayer._filter_fire(ns, b, getattr(ctl, "frame", t), "", e, bytes(sim.u.mem_read(0x100000, 0x10000)))
+        if late:
+            ram, regs = env.step(ram, regs, 1, lambda t: 0)
+            if hasattr(ctl, "frame"):
+                ctl.frame = 1
+            ns.zorder = [z[0] for z in P.Env.zako(ram)]
+            ns.zorder_seen = set(ns.zorder)
+        ok, n, c, t = env.run_to_end(ram, regs, max_frames=900, chunk=3, p2_input=inp)
+        hurt = bytes(sim.u.mem_read(0x10D014, 1))[0] < life0
+        return bool(ok and not hurt), t
+
+    def count(self, sc, d, sp, e, early=True, **mode):
+        """Successes out of 3 shifted starts, and the frame where the unshifted start ended (None if it failed).
+        early: if the unshifted start fails, the rest are not tried"""
+        n, t0 = 0, None
+        for i, dx in enumerate(SHIFTS):
+            ok, t = self.run(sc, d, sp, e, dx=dx, **mode)
+            if i == 0:
+                t0 = t if ok else None
+                if not ok and early:
+                    return 0, None
+            n += ok
+        if self.ch == 3 and self.lib["script_waits"][sc] == 0:
+            nl = sum(self.run(sc, d, sp, e, dx=dx, late=True, **mode)[0] for dx in SHIFTS)
+            n = min(n, nl)
+        return n, t0
+
+    def dmg6(self, sc, d, sp, e):
+        """Successes out of 6 starts right after being hit (0-48 frames after the hit). None if there are no hit states"""
+        states = self.hit_states()[0]
+        if not states:
+            return None
+        return sum(self.run(sc, d, sp, e, hit=k)[0] for k in sorted(states))
+
+    def robust6(self, sc, d, sp, e):
+        """Successes out of 6 shifted starts (tss_human_ref.PERTURB)"""
+        from tss_human_ref import PERTURB
+        return sum(self.run(sc, d, sp, e, dx=dx, dy=dy)[0] for dx, dy in PERTURB)
+
+    def full_count(self, sc, d, sp):
+        """Number of zako in the formation when nothing is done (to see whether a human record is of an incomplete formation)"""
+        k = (sc, d, sp)
+        if k not in self._full:
+            ram = self.env.start_script(self.h.base.ram, sc, d, px=0xB400, py=0x5800, speed=sp)
+            ok, n, c, t = self.env.run_to_end(ram, self.h.base.regs, max_frames=1500, chunk=15)
+            self._full[k] = n
+        return self._full[k]
+
+    def current(self, sc, d, sp):
+        """The plan the agent uses for this character, (key, plan) (as a normal formation)"""
+        return self.pp.lookup(sc, d, sp)
+
+    def orb_keys(self, key, sc):
+        """K values for which orb formations use the normal plan (left out when this character has an orb plan, which is used instead)"""
+        marks = self.lib.get("orb_marks", {}).get(str(sc), 0)
+        out = []
+        for K in range(marks):
+            ent = self.lib.get("orb_plans", {}).get(key, {}).get(str(K), [])
+            if any(not e.get("star_at") and not e.get("hurt_at") and self.pp.char_ok(e) for e in ent):
+                continue
+            out.append(K)
+        return out
+
+    def shot_targets(self, sc, d, sp, e):
+        """Target of each shot of the plan (tss_shot_targets.trace, from this character's start state)"""
+        import tss_shot_targets as ST
+        ram = self.env.start_script(self.h.base.ram, sc, d, px=e.get("px", 0xB400), py=max(0x5000, e.get("py", 0x5800)), speed=sp)
+        ctl = self.PP.make_controller(e, self.sim, demo=False, robust=True)
+        ok, tg = ST.trace(self.env, self.sim, ram, self.h.base.regs, ctl)
+        return tg
+
+    def measure(self, key, sc, d, sp, e, fever_too, orb_ks, early=True):
+        """Measure a plan's robustness and speed. Returns a dict (t = None if the unshifted start fails)"""
+        n, t = self.count(sc, d, sp, e, early=early)
+        m = {"ok": n, "t": t}
+        if t is None:
+            return m
+        m["n6"] = self.robust6(sc, d, sp, e)
+        if sc < 32:
+            m["even"] = self.count(sc, d, sp, e, early=False, even=True)[0]
+        if fever_too:
+            m["fever"] = self.count(sc, d, sp, e, early=False, fever=True)[0]
+        m["orb"] = {str(K): self.count(sc, d, sp, e, early=False, orb=K)[0] for K in orb_ks}
+        dm = self.dmg6(sc, d, sp, e)
+        if dm is not None:
+            m["dmg"] = dm
+        ms = self.h.miss_safety(sc, d, sp, e) if e.get("type") == "act" else None
+        if ms is not None:
+            m["miss_safe"] = not ms["hurt"]
+        return m
+
+
+def dmg_txt(m):
+    """Display of the successes out of the starts right after a hit"""
+    return f"{m['dmg']}/6" if m and m.get("dmg") is not None else "not measured"
+
+
+def better(new, cur, min_gain, dmg_tol=DMG_TOL):
+    """Whether to take the new plan. A reason string (when not taken) or None"""
+    if new.get("t") is None:
+        return "fails from the unshifted start"
+    if new["t"] > cur["t"] - min_gain:
+        return f"not faster ({new['t']} F, now {cur['t']} F)"
+    if new["ok"] < max(MIN_OK, cur["ok"]):
+        return f"{new['ok']} successes out of 3 shifted starts (now {cur['ok']})"
+    if new.get("n6", 0) < cur.get("n6", 0):
+        return f"{new.get('n6')} successes out of 6 shifted starts (now {cur.get('n6')})"
+    for K, o in cur.get("orb", {}).items():
+        if o >= MIN_OK and new.get("orb", {}).get(K, 0) < MIN_OK:
+            return f"fails with an orb (K = {K}) (the current plan succeeds)"
+    if cur.get("miss_safe") and new.get("miss_safe") is False:
+        return "if the detonating shot misses, the player is hit at the detonation position (not with the current plan)"
+    if dmg_tol is not None and "dmg" in cur and "dmg" in new and new["dmg"] < cur["dmg"] - dmg_tol:
+        return f"{new.get('dmg')}/6 successes when started right after being hit (now {cur['dmg']}/6)"
+    return None
+
+
+# ---------------------------------------------------------------------------------------------
+# Making candidates
+
+def cands_lib(lib, key, cur_entry):
+    """Other plans of the same formation"""
+    out = []
+    for e in lib["plans"].get(key, []):
+        if e is cur_entry or e.get("star_at") or e.get("hurt_at"):
+            continue
+        c = strip(e)
+        c["source_note"] = "another plan of the same formation"
+        out.append(c)
+    return out
+
+
+def cands_mirror(lib, sc, d, sp):
+    """Plans of the other-direction formation, mirrored"""
+    import tss_perfect_play as PP
+    k2 = key_of(sc, 1 - d, sp, lib["speed"])
+    out = []
+    for e in lib["plans"].get(k2, []):
+        if e.get("star_at") or e.get("hurt_at") or e.get("mirrored"):
+            continue
+        c = PP.mirror_entry(strip(e))
+        c["source_note"] = f"mirrored plan of the other direction ({k2})"
+        out.append(c)
+    return out
+
+
+def cands_human(chk, refs, sc, d, sp, log):
+    """Made from human play records (same as human in tss_plan_tool)"""
+    import tss_plan_tool as T
+    out = []
+    for e in T._search_human(chk.h, refs, sc, d, sp, log):
+        e["source_note"] = "human play"
+        out.append(e)
+    return out
+
+
+def refine_variants(e, limit=REFINE_VARIANTS):
+    """Plans with one firing action shifted in time (+-2, +-4 frames) or horizontally (+-$180) (generator)"""
+    acts = e.get("actions") or []
+    fires = [i for i, a in enumerate(acts) if a[3]]
+    frames = {a[0] for a in acts}
+    n = 0
+    for kind, delta in (("f", 2), ("f", -2), ("f", 4), ("f", -4), ("x", 0x180), ("x", -0x180)):
+        for i in reversed(fires):                 # later shots (closer to the detonation) first
+            a = list(acts[i])
+            if kind == "f":
+                a[0] += delta
+                if a[0] < 1 or a[0] in frames:
+                    continue
+            else:
+                a[1] += delta
+            v = copy.deepcopy(e)
+            v["actions"] = [list(x) for x in acts]
+            v["actions"][i] = a
+            v["actions"].sort(key=lambda x: x[0])
+            v["source_note"] = e.get("source_note", "") + f" (fixed: {kind} {delta:+d})"
+            yield v
+            n += 1
+            if n >= limit:
+                return
+
+
+def cands_sim(chk, sc, d, sp, t_limit, holds, n_windows, log):
+    """Simulator search. For each waiting position, find detonation candidates (destroying k at t gives a perfect) and turn
+    them into shot sequences, earliest detonation first. Detonations after t_limit are not tried (they cannot end earlier than
+    the current plan). Yields one at a time (generator)"""
+    P, env = chk.P, chk.env
+    base = chk.h.base
+    for hx in holds:
+        ram = env.start_script(base.ram, sc, d, px=hx, py=0x5800, speed=sp)
+        try:
+            wins, mon0 = P.find_windows(env, ram, base.regs, t_max=t_limit())
+        except Exception as ex:
+            log(f"    waiting position {hx:#06x}: could not find detonation candidates ({ex})")
+            continue
+        order = sorted(mon0.seen, key=lambda s_: mon0.seen[s_])
+        wins = sorted(wins, key=lambda w: (w[0], len(w[2])))
+        log(f"    waiting position {hx:#06x}: {len(wins)} detonation candidates up to {t_limit()} F")
+        tried = 0
+        for w in wins:
+            if tried >= n_windows or w[0] > t_limit():
+                break
+            tried += 1
+            hold = [(0, hx, 0x5800)]
+            plans = []
+            for tol in SIM_DET_TOLS:            # a different hit width for the detonating zako (tol frames around the window) can give different shots; try every distinct one
+                try:
+                    plan = P.realize_planned(env, ram, base.regs, w, hold=hold, order=order, det_tol=tol)
+                except Exception:
+                    plan = None
+                if plan and all(plan["actions"] != p_["actions"] for p_ in plans):
+                    plans.append(plan)
+            t, k, preps, hp_k, delay = w
+            for plan in plans:
+                yield {"type": "act", "actions": plan["actions"], "hold": [list(h) for h in hold], "avoid": plan.get("avoid", False),
+                       "approach": plan.get("approach"), "px": hx, "py": 0x5800,
+                       "note": f"simulator search (sim): detonate by destroying zako #{k + 1} around {t} F, {len(preps)} preparations, "
+                               f"{sum(1 for x in plan['actions'] if x[3])} shots",
+                       "source": "sim", "source_note": "simulator search"}
+
+
+# ---------------------------------------------------------------------------------------------
+# search (a worker process checks one character and key)
+
+_W = {}
+
+
+def _checker(rom, bios, ch, lib_path):
+    k = (ch, lib_path)
+    if k not in _W:
+        _W[k] = Checker(rom, bios, ch, load_lib(lib_path))
+    return _W[k]
+
+
+def search_task(args):
+    rom, bios, lib_path, ch, key, refs, mirror_refs, opt = args
+    lines = []
+    log = lines.append
+    t0 = time.time()
+    chk = _checker(rom, bios, ch, lib_path)
+    lib = chk.lib
+    bs = lib["speed"]
+    sc, d, sp = parse_key(key, bs)
+    k_used, cur_e = chk.current(sc, d, sp)
+    res = {"char": ch, "key": key}
+    if cur_e is None or k_used != key:
+        res["status"] = "no_plan"
+        log("  no current plan (none usable for this character)")
+        return ch, key, res, lines
+    fever_too = any("chars_fever" in e for e in lib["plans"].get(key, []))
+    orb_ks = chk.orb_keys(key, sc)
+    cur = chk.measure(key, sc, d, sp, cur_e, fever_too, orb_ks, early=False)
+    res["cur"] = dict(cur, note=cur_e.get("note", "")[:80])
+    if cur["t"] is None:
+        res["status"] = "cur_fails"
+        log(f"  the current plan fails when run as in the agent ({cur['ok']} of 3 starts). Not searched")
+        return ch, key, res, lines
+    log(f"  current plan: {cur['t']} F ({cur['ok']} of 3, {cur['n6']} of 6, right after a hit {dmg_txt(cur)}): "
+        f"{cur_e.get('note', '')[:50]}")
+    min_gain = opt["min_gain"]
+    best = [None]                    # (t, -ok, -n6, plan, measurements)
+    seen = set()
+    n_tried = [0]
+    n_refined = [0]
+
+    def t_limit():
+        tb = best[0][0] if best[0] else cur["t"]
+        return tb - min_gain
+
+    def consider(e, refine=True):
+        e = copy.deepcopy(e)
+        try:
+            e["shot_targets"] = chk.shot_targets(sc, d, sp, e)
+        except Exception:
+            e.pop("shot_targets", None)
+        sig = content_sig(e)
+        if sig in seen:
+            return
+        seen.add(sig)
+        n_tried[0] += 1
+        ok0, t = chk.count(sc, d, sp, e)
+        if t is None or t > t_limit():
+            return
+        m = chk.measure(key, sc, d, sp, e, fever_too, orb_ks)
+        why = better(m, cur, min_gain, opt.get("dmg_tol", DMG_TOL))
+        src = e.get("source_note", e.get("source", ""))
+        if why:
+            log(f"    candidate ({src}): {why}")
+            # a fast plan that only lacks successes from shifted starts: try shifting its shot times/positions a little
+            weak = m["ok"] < max(MIN_OK, cur["ok"]) or m.get("n6", 0) < cur.get("n6", 0)
+            if (refine and weak and e.get("type") == "act" and e.get("actions") and n_refined[0] < opt.get("refine", REFINE_CANDS)
+                    and m["t"] <= t_limit()):
+                n_refined[0] += 1
+                for v in refine_variants(e):
+                    consider(v, refine=False)
+            return
+        cand = (m["t"], -m["ok"], -m["n6"], e, m)
+        if best[0] is None or cand[:3] < best[0][:3]:
+            best[0] = cand
+            log(f"    candidate ({src}): {m['t']} F ({m['ok']} of 3, {m['n6']} of 6, right after a hit {dmg_txt(m)})"
+                " <- fastest so far")
+
+    methods = opt["methods"]
+    if "lib" in methods:
+        for e in cands_lib(lib, key, cur_e):
+            consider(e)
+        for e in cands_mirror(lib, sc, d, sp):
+            consider(e)
+    if "human" in methods and (refs or mirror_refs):
+        full = chk.full_count(sc, d, sp)
+        good = lambda r: r["perfect"] and not r.get("contaminated") and not r.get("star") and r["n"] >= full
+        rs = [r for r in refs if good(r)][:opt["max_refs"]]
+        ms = [r for r in mirror_refs if good(r)][:opt["max_refs"]]
+        for e in cands_human(chk, rs, sc, d, sp, log):
+            consider(e)
+        if ms:
+            import tss_perfect_play as PP
+            for e in cands_human(chk, ms, sc, 1 - d, sp, log):
+                m_ = PP.mirror_entry(e)
+                m_["source_note"] = "human play (mirrored from the other direction)"
+                consider(m_)
+    if "sim" in methods and t_limit() > 0:
+        for e in cands_sim(chk, sc, d, sp, t_limit, opt["holds"], opt["windows"], log):
+            consider(e)
+    if best[0] is None:
+        res["status"] = "none"
+        log(f"  -> no faster plan found ({n_tried[0]} candidates, {time.time() - t0:.0f} s)")
+        return ch, key, res, lines
+    t, _, _, e, m = best[0]
+    e.pop("source_note", None)
+    res["status"] = "faster"
+    res["new"] = dict(m, entry=e)
+    res["gain"] = cur["t"] - t
+    log(f"  -> {cur['t']} F -> {t} F ({cur['t'] - t} F earlier; {n_tried[0]} candidates, {time.time() - t0:.0f} s)")
+    return ch, key, res, lines
+
+
+def _init_worker(here):
+    if here not in sys.path:
+        sys.path.insert(0, here)
+
+
+def read_targets(a, lib):
+    bs = lib["speed"]
+    chars = [int(c) for c in a.chars.split(",")] if a.chars else [3]
+    keys = None
+    if a.keys:
+        keys = [k.strip() for k in a.keys.split(",") if k.strip()]
+    pairs = []
+    if a.from_file:
+        with open(a.from_file, encoding="utf-8") as f:
+            for ln in f:
+                ln = ln.split("#", 1)[0].strip()
+                if ln:
+                    p = ln.split()
+                    pairs.append((int(p[0]), p[1]))
+    else:
+        ks = keys if keys is not None else sorted(lib["plans"])
+        pairs = [(c, k) for c in chars for k in ks]
+    lo, hi = 8, 20
+    if a.speeds:
+        x = a.speeds.split("-")
+        lo, hi = int(x[0]), int(x[-1])
+    out = []
+    for c, k in pairs:
+        sc, d, sp = parse_key(k, bs)
+        if lo <= sp <= hi and k in lib["plans"]:
+            out.append((c, k))
+    return out
+
+
+def cmd_search(a):
+    import tss_human_ref as H
+    lib = load_lib(a.lib)
+    bs = lib["speed"]
+    pairs = read_targets(a, lib)
+    out_path = a.out or datetime.datetime.now().strftime("faster_%Y%m%d_%H%M.json")
+    doc = None
+    if os.path.exists(out_path):
+        doc = json.load(open(out_path, encoding="utf-8"))
+        if doc.get("format") != FORMAT:
+            raise SystemExit(f"{out_path} is not a result file of this tool")
+        print(f"Continuing {out_path} (skipping the {len(doc['checked'])} pairs already checked; use another -o to start over)")
+    else:
+        doc = {"format": FORMAT, "tool": TOOL_VERSION, "created": jp_now(), "rom_sha1": rom_sha1(a.rom),
+               "lib_sha1": file_sha1(a.lib), "settings": {}, "checked": {}, "found": []}
+    doc["settings"] = {"min_gain": a.min_gain, "dmg_tol": a.dmg_tol, "refine": a.refine, "methods": a.method, "windows": a.windows, "wide": a.wide, "chars": a.chars,
+                       "speeds": a.speeds, "records": len(expand(a.records))}
+    pairs = [p for p in pairs if f"{p[0]} {p[1]}" not in doc["checked"]]
+    # check formations whose current perfect frame (perfect_at in the library) is late first (more room to shorten)
+    if a.order == "slow":
+        def est(p):
+            sc, d, sp = parse_key(p[1], bs)
+            pl = lib["plans"].get(p[1], [])
+            return -(pl[0].get("perfect_at") or 0) if pl else 0
+        pairs.sort(key=est)
+    if a.limit:
+        pairs = pairs[:a.limit]
+    methods = {"all": ("lib", "human", "sim"), "quick": ("lib", "human")}.get(a.method, tuple(a.method.split(",")))
+    refs_by_key = {}
+    if "human" in methods:
+        recs = [p for p in expand(a.records) if os.path.isfile(p)]
+        for p in recs:
+            for ref in H.scan_file(p, lib["script_ptrs"], sides=(1, 2)):
+                if ref["perfect"]:
+                    refs_by_key.setdefault(key_of(ref["sc"], ref["d"], ref["speed"], bs), []).append(ref)
+        if recs:
+            print(f"human play records: {len(recs)} files, {sum(len(v) for v in refs_by_key.values())} perfect formations"
+                  " (those where the star coin was taken or the formation was incomplete are not used)")
+    opt = {"min_gain": a.min_gain, "dmg_tol": a.dmg_tol, "refine": a.refine, "methods": methods, "holds": SIM_HOLDS_WIDE if a.wide else SIM_HOLDS, "windows": a.windows,
+           "max_refs": a.max_refs}
+    tasks = []
+    for ch, key in pairs:
+        sc, d, sp = parse_key(key, bs)
+        refs = refs_by_key.get(key, [])
+        mirror = refs_by_key.get(key_of(sc, 1 - d, sp, bs), [])
+        tasks.append((os.path.abspath(a.rom), os.path.abspath(a.bios) if a.bios else None, os.path.abspath(a.lib), ch, key,
+                      refs, mirror, opt))
+    print(f"pairs to check (character, formation): {len(tasks)} (methods: {', '.join(methods)}, jobs {a.jobs}) -> {out_path}", flush=True)
+    t0 = time.time()
+    deadline = t0 + a.hours * 3600 if a.hours else None
+    n_done = [0]
+
+    def save():
+        doc["updated"] = jp_now()
+        tmp = out_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(doc, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, out_path)
+
+    def done(r):
+        ch, key, res, lines = r
+        n_done[0] += 1
+        print(f"[{n_done[0]}/{len(tasks)}] character {ch} {key}", flush=True)
+        for ln in lines:
+            print(ln, flush=True)
+        doc["checked"][f"{ch} {key}"] = {x: res.get(x) for x in ("status", "gain")} | {"cur_t": (res.get("cur") or {}).get("t")}
+        if res.get("status") == "faster":
+            doc["found"] = [x for x in doc["found"] if not (x["char"] == ch and x["key"] == key)] + [res]
+        save()
+
+    save()
+    if a.jobs > 1:
+        import multiprocessing as mp
+        from concurrent.futures import ProcessPoolExecutor, FIRST_COMPLETED, wait
+        with ProcessPoolExecutor(max_workers=a.jobs, initializer=_init_worker, initargs=(HERE,),
+                                 mp_context=mp.get_context("spawn")) as ex:
+            it = iter(tasks)
+            running = set()
+            while True:
+                while len(running) < a.jobs * 2 and (deadline is None or time.time() < deadline):
+                    t = next(it, None)
+                    if t is None:
+                        break
+                    running.add(ex.submit(search_task, t))
+                if not running:
+                    break
+                fin, running = wait(running, return_when=FIRST_COMPLETED)
+                for fu in fin:
+                    done(fu.result())
+    else:
+        for t in tasks:
+            if deadline is not None and time.time() >= deadline:
+                break
+            done(search_task(t))
+    left = len(tasks) - n_done[0]
+    print(f"\n{'stopped at the time limit (' + str(left) + ' pairs left; the same command continues)' if left else 'done'}: "
+          f"{len(doc['found'])} faster plans ({time.time() - t0:.0f} s) -> {out_path}")
+    print("Upload this file to the Claude Code conversation and ask it to merge the plans.")
+
+
+# ---------------------------------------------------------------------------------------------
+# show
+
+def cmd_show(a):
+    doc = json.load(open(a.file, encoding="utf-8"))
+    if doc.get("format") != FORMAT:
+        raise SystemExit("not a result file of this tool")
+    st = {}
+    for v in doc["checked"].values():
+        st[v.get("status")] = st.get(v.get("status"), 0) + 1
+    print(f"{a.file}: created {doc.get('created')}, updated {doc.get('updated')}, tool {doc.get('tool')}")
+    print(f"pairs checked {len(doc['checked'])} (faster plan {st.get('faster', 0)}, none {st.get('none', 0)}, "
+          f"current plan fails {st.get('cur_fails', 0)}, no plan {st.get('no_plan', 0)})")
+    rows = sorted(doc["found"], key=lambda r: -r["gain"])
+    for r in rows:
+        c, n = r["cur"], r["new"]
+        print(f"  character {r['char']:2d} {r['key']:10s} {c['t']:4d} F -> {n['t']:4d} F ({r['gain']:3d} F earlier)"
+              f"  robustness {c['ok']}/3, {c['n6']}/6 -> {n['ok']}/3, {n['n6']}/6"
+              + (f", right after a hit {c['dmg']}/6 -> {n['dmg']}/6" if "dmg" in c and "dmg" in n else "")
+              + f"  {n['entry'].get('note', '')[:40]}")
+    if rows:
+        print(f"total frames saved {sum(r['gain'] for r in rows)}")
+
+
+# ---------------------------------------------------------------------------------------------
+# merge (run where the agent under development is)
+
+def cmd_merge(a):
+    doc = json.load(open(a.file, encoding="utf-8"))
+    if doc.get("format") != FORMAT:
+        raise SystemExit("not a result file of this tool")
+    rs = rom_sha1(a.rom)
+    if doc.get("rom_sha1") and rs and doc["rom_sha1"] != rs and not a.force:
+        raise SystemExit("the ROM (224-p1.p1) differs from the one used for the search (--force to continue)")
+    lib = load_lib(a.lib)
+    bs = lib["speed"]
+    found = doc["found"]
+    if a.chars:
+        cs = {int(c) for c in a.chars.split(",")}
+        found = [r for r in found if r["char"] in cs]
+    print(f"{a.file}: checking {len(found)} faster plans again (created {doc.get('created')})", flush=True)
+    checkers = {}
+    acc = []                         # (key, char, plan, new measurements, current measurements)
+    report = []
+    for i, r in enumerate(found):
+        ch, key = r["char"], r["key"]
+        if ch not in checkers:
+            checkers[ch] = Checker(a.rom, a.bios, ch, lib)
+        chk = checkers[ch]
+        sc, d, sp = parse_key(key, bs)
+        k_used, cur_e = chk.current(sc, d, sp)
+        head = f"[{i + 1}/{len(found)}] character {ch} {key}"
+        if cur_e is None or k_used != key:
+            print(f"{head}: the current library has no plan of this formation for this character (skipped)")
+            report.append((ch, key, None, None, "no current plan"))
+            continue
+        fever_too = any("chars_fever" in e for e in lib["plans"].get(key, []))
+        orb_ks = chk.orb_keys(key, sc)
+        cur = chk.measure(key, sc, d, sp, cur_e, fever_too, orb_ks, early=False)
+        e = copy.deepcopy(r["new"]["entry"])
+        e["shot_targets"] = chk.shot_targets(sc, d, sp, e)
+        if e["shot_targets"] != r["new"]["entry"].get("shot_targets"):
+            print(f"{head}: note: the shot targets differ from the search (the ones computed here are used)")
+        m = chk.measure(key, sc, d, sp, e, fever_too, orb_ks)
+        if cur["t"] is None:
+            why = None if m.get("t") is not None and m["ok"] >= MIN_OK else "the new plan fails too"
+        else:
+            why = better(m, cur, a.min_gain, a.dmg_tol)
+        same = (m.get("t") == r["new"].get("t") and m.get("ok") == r["new"].get("ok"))
+        if why:
+            print(f"{head}: not taken ({why})")
+            report.append((ch, key, cur, m, why))
+            continue
+        print(f"{head}: {cur['t']} F -> {m['t']} F (of 3: {cur['ok']} -> {m['ok']}, of 6: {cur['n6']} -> {m['n6']}, "
+              f"right after a hit: {dmg_txt(cur)} -> {dmg_txt(m)})"
+              + ("" if same else "  * differs from the search result"), flush=True)
+        acc.append((key, ch, e, m, cur))
+        report.append((ch, key, cur, m, None))
+    if not acc:
+        print("No plans to merge")
+        return
+    if a.dry_run:
+        print(f"--dry-run: {len(acc)} plans can be merged (the library was not changed)")
+        return
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    bak = os.path.join(BACKUP_DIR, f"tss_perfect_lib_{stamp}.json")
+    shutil.copyfile(a.lib, bak)
+    print(f"backup: {bak}")
+    # plans with the same content become one entry listing the characters that use it
+    groups = {}
+    for key, ch, e, m, cur in acc:
+        groups.setdefault((key, content_sig(e)), []).append((ch, e, m, cur))
+    today = datetime.date.today().isoformat()
+    new_entries = []
+    for (key, sig), lst in groups.items():
+        chars = sorted({CHAR_ALIAS.get(ch, ch) for ch, _, _, _ in lst})
+        e = copy.deepcopy(lst[0][1])
+        h8 = hashlib.sha1(sig.encode()).hexdigest()[:8]
+        src = e.pop("source_note", None)
+        e["note"] = f"faster plan ({today}, character {','.join(map(str, chars))}, {h8}): " + e.get("note", "")
+        e["source"] = e.get("source") or "faster"
+        e["for_chars"] = chars
+        e["chars"] = {str(CHAR_ALIAS.get(ch, ch)): m["ok"] for ch, _, m, _ in lst}
+        if any("even" in m for _, _, m, _ in lst):
+            e["chars_even"] = {str(CHAR_ALIAS.get(ch, ch)): m["even"] for ch, _, m, _ in lst if "even" in m}
+        if any("fever" in m for _, _, m, _ in lst):
+            e["chars_fever"] = {str(CHAR_ALIAS.get(ch, ch)): m["fever"] for ch, _, m, _ in lst if "fever" in m}
+        e["robust"] = f"{min(m['n6'] for _, _, m, _ in lst)}/6"
+        e["perfect_at"] = min(m["t"] for _, _, m, _ in lst)
+        e["faster"] = {str(CHAR_ALIAS.get(ch, ch)): {"from": cur["t"], "to": m["t"], "from_note": cur.get("note", "")[:60]}
+                       for ch, _, m, cur in lst}
+        e["found"] = today
+        lib["plans"][key].insert(0, e)
+        new_entries.append((key, e, lst))
+        # orb formations: update the list of characters whose normal plan fails (orb_fail) to the new plan's results
+        for ch, _, m, _ in lst:
+            c = CHAR_ALIAS.get(ch, ch)
+            for K, o in m.get("orb", {}).items():
+                fl = lib.get("orb_fail", {}).get(key, {}).get(K, [])
+                if o >= MIN_OK and c in fl:
+                    fl.remove(c)
+                elif o < MIN_OK and c not in fl:
+                    fl = lib.setdefault("orb_fail", {}).setdefault(key, {}).setdefault(K, [])
+                    fl.append(c)
+                    fl.sort()
+        print(f"{key}: put the plan for characters {chars} at the head")
+    with open(a.lib, "w", encoding="utf-8") as f:
+        json.dump(lib, f, ensure_ascii=False)
+    keys = sorted({k for k, _, _ in new_entries})
+    print(f"-> {a.lib} ({len(new_entries)} plans, {len(keys)} keys)")
+    if not a.no_paths:
+        cmd = [sys.executable, os.path.join(HERE, "tss_plan_paths.py"), "build", "--rom", a.rom, "--keys", ",".join(keys),
+               "--redo", "--lib", a.lib] + (["--bios", a.bios] if a.bios else [])
+        print("Rebuilding the player paths (tss_plan_paths.json)...", flush=True)
+        subprocess.run(cmd, check=False)
+    if not a.no_dodge:
+        import tss_dodge as DG
+        prof = json.load(open(a.dodge, encoding="utf-8")) if os.path.exists(a.dodge) else {}
+        print(f"Building the tables of times when dodging during a plan is allowed, for the {len(new_entries)} new plans...", flush=True)
+        for j, (key, e, lst) in enumerate(new_entries):
+            chk = checkers[lst[0][0]]
+            t1 = time.time()
+            res = DG.build_one(chk.h, key, e, bs, log=lambda *x: None)
+            if res is None:
+                res = {"step": DG.STEP, "t_end": None, "ok": {}, "base_fail": True}
+            res["entry_note"] = e["note"][:60]
+            prof[DG.alt_key(key, e)] = res
+            free = sum(1 for v in res["ok"].values() if v)
+            print(f"  [{j + 1}/{len(new_entries)}] {key}: dodging allowed at {free} of {len(res['ok'])} times"
+                  f" ({time.time() - t1:.0f} s)", flush=True)
+            tmp = a.dodge + ".tmp"
+            json.dump(prof, open(tmp, "w"))
+            os.replace(tmp, a.dodge)
+    rep = os.path.join(BACKUP_DIR, f"faster_merge_{stamp}.md")
+    with open(rep, "w", encoding="utf-8") as f:
+        f.write(f"# Merging faster plans ({jp_now()}, {os.path.basename(a.file)})\n\n")
+        f.write("| Character | Key | Current plan | New plan | Result |\n|---|---|---|---|---|\n")
+        for ch, key, cur, m, why in report:
+            ct = f"{cur['t']} F ({cur['ok']}/3, {cur['n6']}/6, right after a hit {dmg_txt(cur)})" \
+                if cur and cur.get("t") is not None else "-"
+            nt = f"{m['t']} F ({m['ok']}/3, {m.get('n6')}/6, right after a hit {dmg_txt(m)})" if m and m.get("t") is not None else "-"
+            f.write(f"| {ch} | {key} | {ct} | {nt} | {why or 'merged'} |\n")
+    print(f"report: {rep}")
+    print(f"To undo, copy {bak} over {a.lib} (the paths and dodge tables do no harm if left as they are)")
+
+
+# ---------------------------------------------------------------------------------------------
+# nominal (do not use plans that fail from the unshifted start for that character)
+
+def nominal_task(args):
+    """One (character, keys) set. Checks the plans the agent picks (normal, even health, fever) with the unshifted start; if one
+    fails, its result ("chars" etc.) is set to 0 and the plan picked next is checked. Returns (ch, [(key, plan index, field,
+    old value, plan note), ...])"""
+    rom, bios, lib_path, ch, keys = args
+    chk = _checker(rom, bios, ch, lib_path)
+    lib = chk.lib
+    c = str(chk.ch)
+    out = []
+    for key in keys:
+        plans = lib["plans"].get(key) or []
+        sc, d, sp = parse_key(key, lib["speed"])
+        modes = [("chars", {})]
+        if chk.PP.PerfectPlayer.EVEN_PLANS and sc < 32 and any("chars_even" in e for e in plans):
+            modes.append(("chars_even", {"even": True}))
+        if any("chars_fever" in e for e in plans):
+            modes.append(("chars_fever", {"fever": True}))
+        for field, mode in modes:
+            for _ in range(len(plans)):
+                ei = next((i for i, e in enumerate(plans) if not e.get("star_at") and not e.get("hurt_at")
+                           and chk.pp.char_ok(e, mode.get("even", False), mode.get("fever", False))), None)
+                if ei is None:
+                    break
+                e = plans[ei]
+                if chk.run(sc, d, sp, e, **mode)[0]:
+                    break
+                if field not in e:                # no fever result: copy the normal result and stop using it during fever only
+                    e[field] = dict(e.get("chars", {}))
+                out.append((key, ei, field, e[field][c], e.get("note", "")[:60]))
+                e[field][c] = 0
+    return ch, out
+
+
+def cmd_nominal(a):
+    from concurrent.futures import ProcessPoolExecutor
+    lib = load_lib(a.lib)
+    chars = [int(x) for x in a.chars.split(",")] if a.chars else [c for c in range(1, 13)]
+    keys = a.keys.split(",") if a.keys else sorted(lib["plans"])
+    bios = a.bios or os.path.join(os.path.dirname(a.rom), "neogeo.zip")
+    n_split = max(1, a.jobs)
+    tasks = [(a.rom, bios, a.lib, ch, keys[i::n_split]) for ch in chars for i in range(n_split)]
+    t0 = time.time()
+    changes = []
+    with ProcessPoolExecutor(a.jobs) as ex:
+        for ch, out in ex.map(nominal_task, tasks):
+            for key, ei, f, old, note in out:
+                changes.append((CHAR_ALIAS.get(ch, ch), key, ei, f, old, note))
+                print(f"character {ch} {key}: plan {ei} ({note[:40]}) fails from the unshifted start -> {f} {old} to 0", flush=True)
+    print(f"plans failing from the unshifted start: {len(changes)} ({time.time() - t0:.0f} s)")
+    if a.dry_run or not changes:
+        return
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    bak = os.path.join(BACKUP_DIR, f"tss_perfect_lib_{stamp}.json")
+    shutil.copyfile(a.lib, bak)
+    for c, key, ei, f, old, note in changes:
+        e = lib["plans"][key][ei]
+        assert e.get("note", "")[:60] == note
+        e.setdefault(f, dict(e.get("chars", {})))[str(c)] = 0
+    with open(a.lib, "w", encoding="utf-8") as fp:
+        json.dump(lib, fp, ensure_ascii=False)
+    print(f"-> {a.lib} (backup: {bak})")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--lib", default=LIB_PATH, help="plan library (default perfect/tss_perfect_lib.json)")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("search", help="search for plans faster than the current ones")
+    s.add_argument("--rom", required=True, help="twinspri.zip")
+    s.add_argument("--bios", default=None, help="neogeo.zip")
+    s.add_argument("--chars", default="3", help="character numbers (comma separated; default 3)")
+    s.add_argument("--keys", default=None, help="keys of the formations to check (comma separated; all in the library if omitted)")
+    s.add_argument("--from", dest="from_file", default=None, help="file listing \"character key\" lines")
+    s.add_argument("--speeds", default=None, help="range of speeds to check (e.g. 9-14)")
+    s.add_argument("--method", default="all",
+                   help="all (default: other plans, mirrored plans, human records, simulator), quick (no simulator), "
+                        "or a combination of lib,human,sim")
+    s.add_argument("--records", nargs="*", default=None, help="human play records (*.tssrec; 1P or 2P side)")
+    s.add_argument("--max-refs", type=int, default=4, help="maximum number of human records used per formation")
+    s.add_argument("--windows", type=int, default=SIM_WINDOWS, help="detonation candidates tried per waiting position in the simulator search")
+    s.add_argument("--wide", action="store_true", help="use 7 waiting positions instead of 3 in the simulator search (slower)")
+    s.add_argument("--min-gain", type=int, default=MIN_GAIN, help=f"take only plans at least this much earlier (frames; default {MIN_GAIN})")
+    s.add_argument("--dmg-tol", type=int, default=DMG_TOL,
+                   help=f"do not take plans whose successes started right after a hit (6 starts) are more than this below the current plan's (default {DMG_TOL})")
+    s.add_argument("--refine", type=int, default=REFINE_CANDS,
+                   help=f"fast candidates slightly short on robustness to try fixing by shifting shots (per formation; 0: none; default {REFINE_CANDS})")
+    s.add_argument("--order", choices=("slow", "lib"), default="slow", help="slow: formations whose current plan is slow first (default)")
+    s.add_argument("--limit", type=int, default=0, help="maximum number of pairs to check")
+    s.add_argument("--hours", type=float, default=0, help="stop starting new pairs after this many hours")
+    s.add_argument("--jobs", type=int, default=1, help="parallel jobs (about the number of CPU cores - 1)")
+    s.add_argument("-o", "--out", default=None, help="result file (default faster_<date>_<time>.json; continued if it exists)")
+    w = sub.add_parser("show", help="list the results")
+    w.add_argument("file")
+    m = sub.add_parser("merge", help="check the results again and merge them into the library")
+    m.add_argument("file")
+    m.add_argument("--rom", required=True)
+    m.add_argument("--bios", default=None)
+    m.add_argument("--chars", default=None, help="merge only the plans for these characters")
+    m.add_argument("--min-gain", type=int, default=MIN_GAIN)
+    m.add_argument("--dmg-tol", type=int, default=DMG_TOL, help="do not take plans whose successes started right after a hit are more than this below the current plan's")
+    m.add_argument("--dry-run", action="store_true", help="only check; do not change the library")
+    m.add_argument("--no-paths", action="store_true", help="do not rebuild the player paths")
+    m.add_argument("--no-dodge", action="store_true", help="do not build the dodge tables")
+    m.add_argument("--dodge", default=DODGE_PATH)
+    m.add_argument("--force", action="store_true", help="continue even if the ROM differs")
+    n = sub.add_parser("nominal", help="do not use plans that fail from the unshifted start for that character")
+    n.add_argument("--rom", required=True)
+    n.add_argument("--bios", default=None)
+    n.add_argument("--chars", default=None, help="character numbers (comma separated; default 1-12; 0 uses 10's results)")
+    n.add_argument("--keys", default=None, help="formation keys to check (comma separated; all if omitted)")
+    n.add_argument("--jobs", type=int, default=1)
+    n.add_argument("--dry-run", action="store_true", help="only check; do not change the library")
+    a = ap.parse_args()
+    {"search": cmd_search, "show": cmd_show, "merge": cmd_merge, "nominal": cmd_nominal}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()

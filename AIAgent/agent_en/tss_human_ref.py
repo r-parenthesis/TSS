@@ -154,6 +154,8 @@ def scan_file(path, ptrs, sides=(1, 2)):
                     inst["events"].append((t, i, "pop", 0, z[:2]))
             inst["prev"] = zs
             inst["last_c"] = c
+            if ram[S + 0x510]:
+                inst["star"] = True              # the star coin was taken (bubble zako lose their bubbles; not used as a model: tss_plan_faster.py)
             inst["n"], inst["c"] = ram[S + 0x50E], c
             st = ram[S + 0x50A]
             if st != 0 and not zs and t > 30 and inst["n"] > 0:
@@ -178,7 +180,7 @@ def _summarize(inst):
     return dict(
         file=inst["file"], path=inst["path"], side=inst["side"], start=inst["start"], sc=inst["sc"], d=inst["d"],
         speed=inst["speed"], n=inst["n"], c=inst["c"], perfect=inst["perfect"] and not early_blast, hurt=inst["hurt"],
-        contaminated=bool(early_blast), raw_perfect=inst["perfect"],
+        contaminated=bool(early_blast), raw_perfect=inst["perfect"], star=bool(inst.get("star")),
         order=order, bubbles=[idx[s] for s in sorted(inst["bubbles"])],
         trigger=(None if trig is None else {"t": trig[0], "k": idx[trig[1]]}),
         pre={str(k): v for k, v in sorted(pre.items())},

@@ -574,6 +574,10 @@ def y_bits(py, gy, tol=0x200):
 QUIET_P1 = True   # Env.start_script で 1P のフィールドを空にし、Env.step で 2P に送られた攻撃を消す（False: 以前の動き）
 ATTACK_KINDS = (10, 11, 12)   # 送られた攻撃の物体の種類
 PLAN_APPROACH = None   # PlanController の approach の既定値（None: 次の行動の位置へすぐ向かう。今までの手順はこれで作った）
+# 手順の操作のよける向き（_move_bits・tss_perfect_play.EvadeController）を、シミュレーターが fastsim なら C で計算する
+# （Core.avoid_pick。結果は Python の計算と同じ。2026-12-09: 先読みの途中で毎フレーム Python を呼ぶのが遅かったため）
+AVOID_C = True
+
 AVOID = False     # True: HoldMover・PlanController（avoid を指定しないとき）が、編隊ザコを避けながら動く
 
 
@@ -645,10 +649,11 @@ def speed_step(ram, base=6):
     return max(2, int(round(base * 9 / sp)))
 
 
-def find_windows(env: Env, ram, regs, step=None, star=False, max_prep=2, log=None, pop_all=False, hold=None):
+def find_windows(env: Env, ram, regs, step=None, star=False, max_prep=2, log=None, pop_all=False, hold=None, t_max=None):
     """段階 A': 自機は動かず（start_script の位置で待つ）、各フレーム t・各ザコ k について、t に k をショットで倒した場合を試す。
     パーフェクトにならなければ、生き残ったザコに下準備（体力を 1〜2 減らす / 泡を外す）を同じフレームに入れて試す。
-    戻り値 [(t, k の出た順, ((j の出た順, 量), ...), k の体力)]（量: 1, 2 = 撃ち込む発数、0 = 泡を外す）"""
+    戻り値 [(t, k の出た順, ((j の出た順, 量), ...), k の体力)]（量: 1, 2 = 撃ち込む発数、0 = 泡を外す）
+    t_max: これより後のフレーム t の起爆は試さない（tss_plan_faster.py が、今の手順より早く終わる手順だけを探すときに使う）"""
     if step is None:
         step = speed_step(ram)
     base_inj = {1: [(0x100000 + S2 + 0x510, 1)]} if star else {}
@@ -669,6 +674,8 @@ def find_windows(env: Env, ram, regs, step=None, star=False, max_prep=2, log=Non
     idx = {s_: i for i, s_ in enumerate(order)}
     found = []
     for t, cur, cregs in states:
+        if t_max is not None and t > t_max:
+            break
         zs = [z for z in env.zako(cur) if z[0] in idx]
         if len(zs) < 1:
             continue
@@ -851,6 +858,10 @@ class PlanController:
         want |= y_bits(py, gy, self.ytol)
         if not self.avoid:
             return want
+        core = getattr(self.sim, "core", None) if AVOID_C else None
+        if core is not None and hasattr(core, "avoid_pick"):
+            return core.avoid_pick(0, px, py, -1 if gx is None else gx, -1 if gy is None else gy, want, self.SPEED,
+                                   self.LOOK, self.AVOID_R, 0, self.FIELD, ZAKO_KINDS, ())
         zs = self._zako_motion(t)
         # 近くに（LOOK フレームで届きうる範囲に）ザコがいなければ、そのまま目標へ
         reach = self.AVOID_R + (self.SPEED + 0x300) * self.LOOK
@@ -1160,9 +1171,11 @@ def _perfect_frame(env: Env, ram, regs, acts, hold, star_at, frames=900):
 PRE_WINDOW = None     # 起爆するザコへの撃ち込みを、倒す時刻の何フレーム前から許すか（None: いつでも）
 
 
-def realize_planned(env: Env, ram, regs, window, hold=None, star=False, pop_order=(), order=None, log=None, steer=()):
+def realize_planned(env: Env, ram, regs, window, hold=None, star=False, pop_order=(), order=None, log=None, steer=(),
+                    det_tol=3, lookahead=90):
     """段階 A' の窓を、plan_shots でショットの並びにして、最後まで流してパーフェクトか確かめる。
-    戻り値: plan の dict（なければ None）"""
+    det_tol: 起爆のザコに当たってよいフレームの幅（窓の t の前後。tss_plan_faster.py は当てられないとき広げて試す）。
+    lookahead: plan_shots の、1 発を探すフレームの幅。戻り値: plan の dict（なければ None）"""
     t, k, preps, hp_k, delay = window
     star_at = 1 if star else None
     goals = []
@@ -1178,12 +1191,12 @@ def realize_planned(env: Env, ram, regs, window, hold=None, star=False, pop_orde
     # 起爆するザコへの撃ち込みは早くてよい（ザコが上から降りてくる間なら当てやすく、誘導の判定の時刻とも重ならない）
     pre_from = 1 if PRE_WINDOW is None else max(1, t - PRE_WINDOW)
     goals += [(k, "dmg", pre_from, None, 0)] * (hp_k - 1)
-    goals.append((k, "dmg", max(1, t - 50), (t - 3, t + 3), 1))
+    goals.append((k, "dmg", max(1, t - 50), (t - det_tol, t + det_tol), 1))
     if delay:
         for j, a in preps:
             n_ = 1 if a == 0 else a
             goals += [(j, "pop" if a == 0 else "dmg", t - 10, (t + 1, t + delay + 3), 2)] * n_
-    acts = plan_shots(env, ram, regs, goals, order, hold=hold, star_at=star_at, log=log, steer=steer)
+    acts = plan_shots(env, ram, regs, goals, order, hold=hold, star_at=star_at, log=log, steer=steer, lookahead=lookahead)
     if acts is None:
         return None
     ctl = PlanController(env.sim, acts, hold, star_at)

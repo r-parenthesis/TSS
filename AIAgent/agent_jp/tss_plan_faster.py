@@ -1,0 +1,957 @@
+#!/usr/bin/env python3
+"""
+Twinkle Star Sprites  今の手順より早くパーフェクトが決まる手順をオフラインで探し、開発中のエージェントに反映する道具
+
+  1. 探す（手元の PC で。何時間でも動かしておける。途中で止めても、もう一度同じコマンドを実行すると続きから）
+       python tss_plan_faster.py search --rom twinspri.zip --bios neogeo.zip --chars 3 --jobs 3
+     結果は faster_<日付>_<時刻>.json（-o で変えられる）。今の手順のあるキャラクター・編隊ごとに:
+       - 今の手順（エージェントがそのキャラクターで使う手順）で、パーフェクトが決まるフレームを測る
+       - 候補を作る: 同じ編隊のほかの手順、逆向きの編隊の手順の左右反転、人のプレイの記録（--records）、
+         シミュレーターの探索（起爆の時刻が早い順に。今の手順より早く終わりうる時刻だけを試す）
+       - 候補を、エージェントと同じ動かし方（ショットの撃ち込み先の確認あり）で確かめ、今の手順より --min-gain フレーム以上
+         早く終わり、確かさ（開始を 3 通りにずらしたうちの成功数・6 通りにずらしたうちの成功数）が今の手順以上で、
+         オーブ入りの編隊でも今の手順で取れるなら取れ、起爆のショットを外したときの安全さ（今の手順が安全なら）も
+         落ちず、被弾直後から始めたときの成功（6 通り）が今の手順より --dmg-tol 回を超えて少なくない手順だけを採る
+  2. 結果のファイル（faster_….json）を、Claude Code の会話にアップロードし、「反映して」と頼む
+  3. Claude Code（開発中のエージェントのあるところ）で反映する
+       python tss_plan_faster.py merge faster_20261210_0130.json --rom twinspri.zip --bios neogeo.zip
+     反映する前に、どの手順もその場でもう一度確かめる（ライブラリが変わっていても、今の手順と比べ直す）。
+     新しい手順は、そのキャラクターだけが使う（"for_chars"）ように、その編隊の手順の先頭に入れる。
+     自機の通り道（tss_plan_paths.json）を作り直し、手順の途中でかわしてよい時刻の表（tss_dodge_profiles.json）を
+     新しい手順の分だけ作る。反映する前のライブラリは perfect/backup に残す。
+
+  ほかに:
+       python tss_plan_faster.py show faster_….json        結果の一覧（アップロードする前に見る）
+       python tss_plan_faster.py nominal --rom twinspri.zip --bios neogeo.zip --jobs 4
+           エージェントがそのキャラクターで選ぶ手順を、ずらさない開始（手順の待つ位置ちょうど）で確かめ、失敗する手順は
+           そのキャラクターでは使わない（"chars" などを 0 にする）。ライブラリの "chars" は、開始を 3 通りにずらしたうちの
+           成功数で、2 以上なら使うので、ずらさない開始で失敗する手順も使われることがあった（2026-12-11）
+
+キー: 「台本/向き」（速さ 9）または「台本/向き@速さ」。キャラクター番号は 0〜12（0 は 10 の手順を使う）。
+"""
+import argparse
+import copy
+import datetime
+import glob
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import types
+import zipfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+LIB_PATH = os.path.join(HERE, "perfect", "tss_perfect_lib.json")
+BASE_STATE = os.path.join(HERE, "perfect", "base_state.tssrec")     # キャラクター 3（ライブラリを作ったキャラクター）
+BASE_DIR = os.path.join(HERE, "perfect", "char_bases")
+BACKUP_DIR = os.path.join(HERE, "perfect", "backup")
+DODGE_PATH = os.path.join(HERE, "perfect", "tss_dodge_profiles.json")
+HIT_STATES = os.path.join(HERE, "perfect", "hit_states.json")   # 被弾直後の自機（$105904〜$1059FF）。被弾の 0〜48 フレーム後
+FORMAT = "tss-faster-1"
+TOOL_VERSION = "2026-12-11"
+CHAR_ALIAS = {0: 10}               # tss_perfect_play.PerfectPlayer.CHAR_ALIAS と同じ
+SHIFTS = (0, 0x400, -0x400)        # キャラクターの確認（"chars"）: 開始を横にずらした 3 通り
+MIN_OK = 2                         # 3 通りのうち、これ以上成功した手順だけを使う（PerfectPlayer.CHAR_MIN_OK）
+MIN_GAIN = 6                       # 今の手順よりこのフレーム数以上早く終わる手順だけを採る
+DMG_TOL = 2                        # 被弾直後から始めたときの成功（6 通り）が、今の手順よりこの回数を超えて少ない手順は採らない
+                                   # （実戦では、1P の攻撃で被弾した直後に編隊が来ることが多い。被弾直後の自機は動きが違い、
+                                   #   手順によっては失敗する。2026-12-10 の比較で、速い手順のうち 1〜2 割がはっきり弱かった）
+SIM_HOLDS = (0xA400, 0xB400, 0xC400)          # シミュレーターの探索で自機が待つ位置（tss_perfect.HOLD_XS と同じ）
+SIM_HOLDS_WIDE = (0x9C00, 0xA400, 0xAC00, 0xB400, 0xBC00, 0xC400, 0xCC00)   # --wide のとき
+SIM_WINDOWS = 40                   # 待つ位置ごとに、ショットの並びにしてみる起爆の候補の数（早い順）
+                                   # （2026-12-11 に 6 から増やした: キャラクター 1 の 24 編隊で、採れた候補は早い順の 26〜34 番目だった）
+SIM_DET_TOLS = (3, 6, 10)          # 起爆のザコに当たってよいフレームの幅（窓の前後）。幅ごとに違う撃ち方が決まることがあるので、すべて試す
+REFINE_CANDS = 4                   # 速いが確かさが少し足りない候補を、ショットの時刻・位置をずらして直してみる数（1 つの編隊で）
+REFINE_VARIANTS = 24               # 1 つの候補につき試す、ずらした手順の数
+# 候補にするとき、手順の中身以外（確かめた結果など）は落とす
+META = ("chars", "chars_even", "chars_fever", "for_chars", "robust", "mame", "perfect_at", "shot_targets", "found",
+        "shot_targets_by_char",
+        "even_from", "faster", "orb_k", "star_at", "hurt_at", "char_speed")
+
+
+def jp_now():
+    return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def load_lib(path):
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def expand(paths):
+    """Windows のコマンドプロンプトは * を展開しないので、ここで展開する"""
+    out = []
+    for p in paths or []:
+        g = sorted(glob.glob(p))
+        out += g if g else [p]
+    return out
+
+
+def parse_key(key, base_speed):
+    import tss_perfect_play as PP
+    return PP.PerfectPlayer.parse_key(key, base_speed)
+
+
+def key_of(sc, d, sp, base_speed):
+    return f"{sc}/{d}" + ("" if sp == base_speed else f"@{sp}")
+
+
+def file_sha1(path):
+    h = hashlib.sha1()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def rom_sha1(rom):
+    """twinspri.zip の P ROM（224-p1.p1）の SHA-1。探した PC と反映する PC で同じ ROM かを確かめる"""
+    with zipfile.ZipFile(rom) as z:
+        name = next((n for n in z.namelist() if n.lower().endswith("224-p1.p1")), None)
+        if name is None:
+            return None
+        return hashlib.sha1(z.read(name)).hexdigest()
+
+
+def base_for(ch):
+    c = CHAR_ALIAS.get(ch, ch)
+    p = BASE_STATE if c == 3 else os.path.join(BASE_DIR, f"base_c{c}.tssrec")
+    if not os.path.exists(p):
+        raise SystemExit(f"キャラクター {ch} の始めの状態がありません: {p}")
+    return p
+
+
+def strip(e):
+    """手順の中身だけを残す（確かめた結果などを落とす）"""
+    e = copy.deepcopy(e)
+    for k in META:
+        e.pop(k, None)
+    return e
+
+
+def content_sig(e):
+    """手順の中身の同一性（注記・出どころは見ない）"""
+    k = ("type", "actions", "shots", "steer", "hold", "px", "py", "avoid", "approach", "ytol", "target", "start", "tol",
+         "steps", "lead", "shot_targets")
+    return json.dumps({x: e.get(x) for x in k}, sort_keys=True)
+
+
+# ---------------------------------------------------------------------------------------------
+# 手順を確かめる（エージェントと同じ動かし方）
+
+class Checker:
+    """キャラクター 1 つ分のシミュレーター。手順を、エージェントの実行と同じく demo=False・ショットの撃ち込み先の確認ありで
+    動かす（tss_perfect_play.PerfectPlayer._filter_fire）。キャラクター 3 は perfect/base_state.tssrec と、台本の最初の待ちが
+    0 の編隊では 1 フレーム遅れて始めた場合も確かめる（ライブラリの "chars" の 3 と同じ）"""
+
+    def __init__(self, rom, bios, ch, lib):
+        from tss_human_ref import Sim
+        import tss_perfect_play as PP
+        self.PP = PP
+        self.ch = CHAR_ALIAS.get(ch, ch)
+        self.lib = lib
+        self.h = Sim(rom, bios, [base_for(ch)])
+        self.env, self.sim, self.P = self.h.env, self.h.sim, self.h.P
+        self.pp = PP.PerfectPlayer(lib, log=lambda *a: None)
+        self.pp.agent_char = self.ch
+        self._full = {}
+        self._hit = None
+        self.rom, self.bios = rom, bios
+
+    def hit_states(self):
+        """被弾直後の自機の状態 ({被弾から何フレーム後: $105904〜$1059FF のバイト列}, [])。そのキャラクターが MAME で被弾した
+        記録から作ったもの（キャラクター 3 は "states"、ほかは "states_by_char"）。なければ空（被弾直後の確認をしない）。
+        （2026-12-11 まではキャラクター 3 の記録に、キャラクターで違うバイトを書き戻して使っていたが、キャラクター 1・2・4・6・8・11
+        では自機が動かなくなり、正しく測れなかった）"""
+        if self._hit is None:
+            doc = json.load(open(HIT_STATES, encoding="utf-8"))
+            st = doc["states"] if self.ch == 3 else doc.get("states_by_char", {}).get(str(self.ch))
+            self._hit = ({int(k): bytes.fromhex(v) for k, v in (st or {}).items()}, [])
+        return self._hit
+
+    def run(self, sc, d, sp, e, dx=0, dy=0, late=False, even=False, fever=False, orb=None, hit=None):
+        """戻り値 (パーフェクトで被弾なしか, 終わったフレーム)。hit: 被弾から何フレーム後の自機で始めるか（hit_states）"""
+        PP, P, env, h = self.PP, self.P, self.env, self.h
+        ram = env.start_script(h.base.ram, sc, d, px=e.get("px", 0xB400) + dx, py=max(0x5000, e.get("py", 0x5800) + dy),
+                               speed=sp, even=even, fever=fever, orb=orb)
+        if hit is not None:
+            states, keep = self.hit_states()
+            r = bytearray(ram)
+            kept = {i: r[i] for i in keep}
+            r[0x5904:0x5A00] = states[hit]          # 位置（$105900〜$105903）はこの手順の開始のまま
+            for i, v in kept.items():
+                r[i] = v
+            ram = bytes(r)
+        regs = h.base.regs
+        life0 = ram[0xD014]
+        ctl = PP.make_controller(e, self.sim, demo=False, robust=True)
+        ns = types.SimpleNamespace(zorder=[], zorder_seen=set(), st_used=set(), SHOT_CHECK=True, agent_char=self.ch,
+                                   cur_even=even, cur_fever=fever and not even,
+                                   log=lambda m: None)
+        sim = self.sim
+
+        def inp(t):
+            b = ctl(t)
+            return PP.PerfectPlayer._filter_fire(ns, b, getattr(ctl, "frame", t), "", e, bytes(sim.u.mem_read(0x100000, 0x10000)))
+        if late:
+            ram, regs = env.step(ram, regs, 1, lambda t: 0)
+            if hasattr(ctl, "frame"):
+                ctl.frame = 1
+            ns.zorder = [z[0] for z in P.Env.zako(ram)]
+            ns.zorder_seen = set(ns.zorder)
+        ok, n, c, t = env.run_to_end(ram, regs, max_frames=900, chunk=3, p2_input=inp)
+        hurt = bytes(sim.u.mem_read(0x10D014, 1))[0] < life0
+        return bool(ok and not hurt), t
+
+    def count(self, sc, d, sp, e, early=True, **mode):
+        """開始を 3 通りにずらしたうちの成功数と、ずらさない開始で終わったフレーム（失敗なら None）。
+        early: ずらさない開始で失敗したら、残りを試さない"""
+        n, t0 = 0, None
+        for i, dx in enumerate(SHIFTS):
+            ok, t = self.run(sc, d, sp, e, dx=dx, **mode)
+            if i == 0:
+                t0 = t if ok else None
+                if not ok and early:
+                    return 0, None
+            n += ok
+        if self.ch == 3 and self.lib["script_waits"][sc] == 0:
+            nl = sum(self.run(sc, d, sp, e, dx=dx, late=True, **mode)[0] for dx in SHIFTS)
+            n = min(n, nl)
+        return n, t0
+
+    def dmg6(self, sc, d, sp, e):
+        """被弾直後（被弾の 0〜48 フレーム後の 6 通り）から始めたうちの成功数。被弾直後の状態がなければ None"""
+        states = self.hit_states()[0]
+        if not states:
+            return None
+        return sum(self.run(sc, d, sp, e, hit=k)[0] for k in sorted(states))
+
+    def robust6(self, sc, d, sp, e):
+        """開始を 6 通りにずらしたうちの成功数（tss_human_ref.PERTURB）"""
+        from tss_human_ref import PERTURB
+        return sum(self.run(sc, d, sp, e, dx=dx, dy=dy)[0] for dx, dy in PERTURB)
+
+    def full_count(self, sc, d, sp):
+        """何もしないで流したときの、編隊のザコの数（人の記録が欠けのある編隊かを見る）"""
+        k = (sc, d, sp)
+        if k not in self._full:
+            ram = self.env.start_script(self.h.base.ram, sc, d, px=0xB400, py=0x5800, speed=sp)
+            ok, n, c, t = self.env.run_to_end(ram, self.h.base.regs, max_frames=1500, chunk=15)
+            self._full[k] = n
+        return self._full[k]
+
+    def current(self, sc, d, sp):
+        """そのキャラクターでエージェントが使う手順 (キー, 手順)（通常の編隊として）"""
+        return self.pp.lookup(sc, d, sp)
+
+    def orb_keys(self, key, sc):
+        """オーブ入りの編隊で、通常の手順を使う K の一覧（オーブ入りの手順がこのキャラクターにあれば、そちらを使うので除く）"""
+        marks = self.lib.get("orb_marks", {}).get(str(sc), 0)
+        out = []
+        for K in range(marks):
+            ent = self.lib.get("orb_plans", {}).get(key, {}).get(str(K), [])
+            if any(not e.get("star_at") and not e.get("hurt_at") and self.pp.char_ok(e) for e in ent):
+                continue
+            out.append(K)
+        return out
+
+    def shot_targets(self, sc, d, sp, e):
+        """手順の各ショットの撃ち込み先（tss_shot_targets.trace。このキャラクターの始めの状態で）"""
+        import tss_shot_targets as ST
+        ram = self.env.start_script(self.h.base.ram, sc, d, px=e.get("px", 0xB400), py=max(0x5000, e.get("py", 0x5800)), speed=sp)
+        ctl = self.PP.make_controller(e, self.sim, demo=False, robust=True)
+        ok, tg = ST.trace(self.env, self.sim, ram, self.h.base.regs, ctl)
+        return tg
+
+    def measure(self, key, sc, d, sp, e, fever_too, orb_ks, early=True):
+        """手順の確かさと速さをまとめて測る。戻り値 dict（ずらさない開始で失敗なら t = None）"""
+        n, t = self.count(sc, d, sp, e, early=early)
+        m = {"ok": n, "t": t}
+        if t is None:
+            return m
+        m["n6"] = self.robust6(sc, d, sp, e)
+        if sc < 32:
+            m["even"] = self.count(sc, d, sp, e, early=False, even=True)[0]
+        if fever_too:
+            m["fever"] = self.count(sc, d, sp, e, early=False, fever=True)[0]
+        m["orb"] = {str(K): self.count(sc, d, sp, e, early=False, orb=K)[0] for K in orb_ks}
+        dm = self.dmg6(sc, d, sp, e)
+        if dm is not None:
+            m["dmg"] = dm
+        ms = self.h.miss_safety(sc, d, sp, e) if e.get("type") == "act" else None
+        if ms is not None:
+            m["miss_safe"] = not ms["hurt"]
+        return m
+
+
+def dmg_txt(m):
+    """被弾直後から始めたうちの成功数の表示"""
+    return f"{m['dmg']}/6" if m and m.get("dmg") is not None else "未測定"
+
+
+def better(new, cur, min_gain, dmg_tol=DMG_TOL):
+    """新しい手順を採るか。理由の文字列（採らないとき）か None"""
+    if new.get("t") is None:
+        return "ずらさない開始で失敗"
+    if new["t"] > cur["t"] - min_gain:
+        return f"早くない（{new['t']} F、今は {cur['t']} F）"
+    if new["ok"] < max(MIN_OK, cur["ok"]):
+        return f"開始を 3 通りにずらしたうちの成功が {new['ok']}（今は {cur['ok']}）"
+    if new.get("n6", 0) < cur.get("n6", 0):
+        return f"開始を 6 通りにずらしたうちの成功が {new.get('n6')}（今は {cur.get('n6')}）"
+    for K, o in cur.get("orb", {}).items():
+        if o >= MIN_OK and new.get("orb", {}).get(K, 0) < MIN_OK:
+            return f"オーブ入り（K = {K}）で取れない（今の手順は取れる）"
+    if cur.get("miss_safe") and new.get("miss_safe") is False:
+        return "起爆のショットを外すと、起爆の位置で被弾する（今の手順はしない）"
+    if dmg_tol is not None and "dmg" in cur and "dmg" in new and new["dmg"] < cur["dmg"] - dmg_tol:
+        return f"被弾直後から始めたうちの成功が {new.get('dmg')}/6（今は {cur['dmg']}/6）"
+    return None
+
+
+# ---------------------------------------------------------------------------------------------
+# 候補を作る
+
+def cands_lib(lib, key, cur_entry):
+    """同じ編隊のほかの手順"""
+    out = []
+    for e in lib["plans"].get(key, []):
+        if e is cur_entry or e.get("star_at") or e.get("hurt_at"):
+            continue
+        c = strip(e)
+        c["source_note"] = "同じ編隊のほかの手順"
+        out.append(c)
+    return out
+
+
+def cands_mirror(lib, sc, d, sp):
+    """逆向きの編隊の手順を左右反転したもの"""
+    import tss_perfect_play as PP
+    k2 = key_of(sc, 1 - d, sp, lib["speed"])
+    out = []
+    for e in lib["plans"].get(k2, []):
+        if e.get("star_at") or e.get("hurt_at") or e.get("mirrored"):
+            continue
+        c = PP.mirror_entry(strip(e))
+        c["source_note"] = f"逆向き（{k2}）の手順の左右反転"
+        out.append(c)
+    return out
+
+
+def cands_human(chk, refs, sc, d, sp, log):
+    """人のプレイの記録から作る（tss_plan_tool の human と同じ）"""
+    import tss_plan_tool as T
+    out = []
+    for e in T._search_human(chk.h, refs, sc, d, sp, log):
+        e["source_note"] = "人のプレイ"
+        out.append(e)
+    return out
+
+
+def refine_variants(e, limit=REFINE_VARIANTS):
+    """撃つ行動の時刻（±2・±4 フレーム）と横の位置（±$180）を 1 つずつずらした手順（generator）"""
+    acts = e.get("actions") or []
+    fires = [i for i, a in enumerate(acts) if a[3]]
+    frames = {a[0] for a in acts}
+    n = 0
+    for kind, delta in (("f", 2), ("f", -2), ("f", 4), ("f", -4), ("x", 0x180), ("x", -0x180)):
+        for i in reversed(fires):                 # 後のショット（起爆に近い）から
+            a = list(acts[i])
+            if kind == "f":
+                a[0] += delta
+                if a[0] < 1 or a[0] in frames:
+                    continue
+            else:
+                a[1] += delta
+            v = copy.deepcopy(e)
+            v["actions"] = [list(x) for x in acts]
+            v["actions"][i] = a
+            v["actions"].sort(key=lambda x: x[0])
+            v["source_note"] = e.get("source_note", "") + f"（直した: {kind} {delta:+d}）"
+            yield v
+            n += 1
+            if n >= limit:
+                return
+
+
+def cands_sim(chk, sc, d, sp, t_limit, holds, n_windows, log):
+    """シミュレーターの探索。自機が待つ位置ごとに起爆の候補（t に k を倒すとパーフェクト）を探し、起爆の早い順に
+    ショットの並びにする。t_limit より後の起爆は試さない（今の手順より早く終われないので）。1 つずつ返す（generator）"""
+    P, env = chk.P, chk.env
+    base = chk.h.base
+    for hx in holds:
+        ram = env.start_script(base.ram, sc, d, px=hx, py=0x5800, speed=sp)
+        try:
+            wins, mon0 = P.find_windows(env, ram, base.regs, t_max=t_limit())
+        except Exception as ex:
+            log(f"    待つ位置 {hx:#06x}: 起爆の候補を探せなかった（{ex}）")
+            continue
+        order = sorted(mon0.seen, key=lambda s_: mon0.seen[s_])
+        wins = sorted(wins, key=lambda w: (w[0], len(w[2])))
+        log(f"    待つ位置 {hx:#06x}: {t_limit()} F までの起爆の候補 {len(wins)}")
+        tried = 0
+        for w in wins:
+            if tried >= n_windows or w[0] > t_limit():
+                break
+            tried += 1
+            hold = [(0, hx, 0x5800)]
+            plans = []
+            for tol in SIM_DET_TOLS:            # 起爆のザコに当ててよい幅（窓の前後 tol フレーム）を変えると、違う撃ち方が決まることがある。違うものはすべて試す
+                try:
+                    plan = P.realize_planned(env, ram, base.regs, w, hold=hold, order=order, det_tol=tol)
+                except Exception:
+                    plan = None
+                if plan and all(plan["actions"] != p_["actions"] for p_ in plans):
+                    plans.append(plan)
+            t, k, preps, hp_k, delay = w
+            for plan in plans:
+                yield {"type": "act", "actions": plan["actions"], "hold": [list(h) for h in hold], "avoid": plan.get("avoid", False),
+                       "approach": plan.get("approach"), "px": hx, "py": 0x5800,
+                       "note": f"シミュレーターの探索（sim）: {k + 1} 匹目を {t} F ごろに倒して起爆、下準備 {len(preps)}、"
+                               f"撃つ {sum(1 for x in plan['actions'] if x[3])} 発",
+                       "source": "sim", "source_note": "シミュレーターの探索"}
+
+
+# ---------------------------------------------------------------------------------------------
+# search（作業者のプロセスで 1 つのキャラクター・キーを調べる）
+
+_W = {}
+
+
+def _checker(rom, bios, ch, lib_path):
+    k = (ch, lib_path)
+    if k not in _W:
+        _W[k] = Checker(rom, bios, ch, load_lib(lib_path))
+    return _W[k]
+
+
+def search_task(args):
+    rom, bios, lib_path, ch, key, refs, mirror_refs, opt = args
+    lines = []
+    log = lines.append
+    t0 = time.time()
+    chk = _checker(rom, bios, ch, lib_path)
+    lib = chk.lib
+    bs = lib["speed"]
+    sc, d, sp = parse_key(key, bs)
+    k_used, cur_e = chk.current(sc, d, sp)
+    res = {"char": ch, "key": key}
+    if cur_e is None or k_used != key:
+        res["status"] = "no_plan"
+        log("  今の手順がない（このキャラクターでは使えない）")
+        return ch, key, res, lines
+    fever_too = any("chars_fever" in e for e in lib["plans"].get(key, []))
+    orb_ks = chk.orb_keys(key, sc)
+    cur = chk.measure(key, sc, d, sp, cur_e, fever_too, orb_ks, early=False)
+    res["cur"] = dict(cur, note=cur_e.get("note", "")[:80])
+    if cur["t"] is None:
+        res["status"] = "cur_fails"
+        log(f"  今の手順が、エージェントと同じ動かし方で失敗する（開始 3 通りのうち {cur['ok']}）。探さない")
+        return ch, key, res, lines
+    log(f"  今の手順: {cur['t']} F（3 通りのうち {cur['ok']}、6 通りのうち {cur['n6']}、被弾直後 {dmg_txt(cur)}）: "
+        f"{cur_e.get('note', '')[:50]}")
+    min_gain = opt["min_gain"]
+    best = [None]                    # (t, -ok, -n6, 手順, 測った結果)
+    seen = set()
+    n_tried = [0]
+    n_refined = [0]
+
+    def t_limit():
+        tb = best[0][0] if best[0] else cur["t"]
+        return tb - min_gain
+
+    def consider(e, refine=True):
+        e = copy.deepcopy(e)
+        try:
+            e["shot_targets"] = chk.shot_targets(sc, d, sp, e)
+        except Exception:
+            e.pop("shot_targets", None)
+        sig = content_sig(e)
+        if sig in seen:
+            return
+        seen.add(sig)
+        n_tried[0] += 1
+        ok0, t = chk.count(sc, d, sp, e)
+        if t is None or t > t_limit():
+            return
+        m = chk.measure(key, sc, d, sp, e, fever_too, orb_ks)
+        why = better(m, cur, min_gain, opt.get("dmg_tol", DMG_TOL))
+        src = e.get("source_note", e.get("source", ""))
+        if why:
+            log(f"    候補（{src}）: {why}")
+            # 速いが、ずらした開始での成功だけが足りない手順は、ショットの時刻・位置を少しずつずらして直してみる
+            weak = m["ok"] < max(MIN_OK, cur["ok"]) or m.get("n6", 0) < cur.get("n6", 0)
+            if (refine and weak and e.get("type") == "act" and e.get("actions") and n_refined[0] < opt.get("refine", REFINE_CANDS)
+                    and m["t"] <= t_limit()):
+                n_refined[0] += 1
+                for v in refine_variants(e):
+                    consider(v, refine=False)
+            return
+        cand = (m["t"], -m["ok"], -m["n6"], e, m)
+        if best[0] is None or cand[:3] < best[0][:3]:
+            best[0] = cand
+            log(f"    候補（{src}）: {m['t']} F（3 通りのうち {m['ok']}、6 通りのうち {m['n6']}、被弾直後 {dmg_txt(m)}）"
+                "← いちばん早い")
+
+    methods = opt["methods"]
+    if "lib" in methods:
+        for e in cands_lib(lib, key, cur_e):
+            consider(e)
+        for e in cands_mirror(lib, sc, d, sp):
+            consider(e)
+    if "human" in methods and (refs or mirror_refs):
+        full = chk.full_count(sc, d, sp)
+        good = lambda r: r["perfect"] and not r.get("contaminated") and not r.get("star") and r["n"] >= full
+        rs = [r for r in refs if good(r)][:opt["max_refs"]]
+        ms = [r for r in mirror_refs if good(r)][:opt["max_refs"]]
+        for e in cands_human(chk, rs, sc, d, sp, log):
+            consider(e)
+        if ms:
+            import tss_perfect_play as PP
+            for e in cands_human(chk, ms, sc, 1 - d, sp, log):
+                m_ = PP.mirror_entry(e)
+                m_["source_note"] = "人のプレイ（逆向きの左右反転）"
+                consider(m_)
+    if "sim" in methods and t_limit() > 0:
+        for e in cands_sim(chk, sc, d, sp, t_limit, opt["holds"], opt["windows"], log):
+            consider(e)
+    if best[0] is None:
+        res["status"] = "none"
+        log(f"  -> 速い手順は見つからなかった（候補 {n_tried[0]}、{time.time() - t0:.0f} 秒）")
+        return ch, key, res, lines
+    t, _, _, e, m = best[0]
+    e.pop("source_note", None)
+    res["status"] = "faster"
+    res["new"] = dict(m, entry=e)
+    res["gain"] = cur["t"] - t
+    log(f"  -> {cur['t']} F → {t} F（{cur['t'] - t} F 早い。候補 {n_tried[0]}、{time.time() - t0:.0f} 秒）")
+    return ch, key, res, lines
+
+
+def _init_worker(here):
+    if here not in sys.path:
+        sys.path.insert(0, here)
+
+
+def read_targets(a, lib):
+    bs = lib["speed"]
+    chars = [int(c) for c in a.chars.split(",")] if a.chars else [3]
+    keys = None
+    if a.keys:
+        keys = [k.strip() for k in a.keys.split(",") if k.strip()]
+    pairs = []
+    if a.from_file:
+        with open(a.from_file, encoding="utf-8") as f:
+            for ln in f:
+                ln = ln.split("#", 1)[0].strip()
+                if ln:
+                    p = ln.split()
+                    pairs.append((int(p[0]), p[1]))
+    else:
+        ks = keys if keys is not None else sorted(lib["plans"])
+        pairs = [(c, k) for c in chars for k in ks]
+    lo, hi = 8, 20
+    if a.speeds:
+        x = a.speeds.split("-")
+        lo, hi = int(x[0]), int(x[-1])
+    out = []
+    for c, k in pairs:
+        sc, d, sp = parse_key(k, bs)
+        if lo <= sp <= hi and k in lib["plans"]:
+            out.append((c, k))
+    return out
+
+
+def cmd_search(a):
+    import tss_human_ref as H
+    lib = load_lib(a.lib)
+    bs = lib["speed"]
+    pairs = read_targets(a, lib)
+    out_path = a.out or datetime.datetime.now().strftime("faster_%Y%m%d_%H%M.json")
+    doc = None
+    if os.path.exists(out_path):
+        doc = json.load(open(out_path, encoding="utf-8"))
+        if doc.get("format") != FORMAT:
+            raise SystemExit(f"{out_path} はこの道具の結果のファイルではありません")
+        print(f"{out_path} の続きから探します（調べ終わった {len(doc['checked'])} 組は飛ばす。最初から調べ直すなら別の -o）")
+    else:
+        doc = {"format": FORMAT, "tool": TOOL_VERSION, "created": jp_now(), "rom_sha1": rom_sha1(a.rom),
+               "lib_sha1": file_sha1(a.lib), "settings": {}, "checked": {}, "found": []}
+    doc["settings"] = {"min_gain": a.min_gain, "dmg_tol": a.dmg_tol, "refine": a.refine, "methods": a.method, "windows": a.windows, "wide": a.wide, "chars": a.chars,
+                       "speeds": a.speeds, "records": len(expand(a.records))}
+    pairs = [p for p in pairs if f"{p[0]} {p[1]}" not in doc["checked"]]
+    # 今の手順のパーフェクトのフレーム（ライブラリの perfect_at）が遅い編隊から調べる（縮められる余地が大きい）
+    if a.order == "slow":
+        def est(p):
+            sc, d, sp = parse_key(p[1], bs)
+            pl = lib["plans"].get(p[1], [])
+            return -(pl[0].get("perfect_at") or 0) if pl else 0
+        pairs.sort(key=est)
+    if a.limit:
+        pairs = pairs[:a.limit]
+    methods = {"all": ("lib", "human", "sim"), "quick": ("lib", "human")}.get(a.method, tuple(a.method.split(",")))
+    refs_by_key = {}
+    if "human" in methods:
+        recs = [p for p in expand(a.records) if os.path.isfile(p)]
+        for p in recs:
+            for ref in H.scan_file(p, lib["script_ptrs"], sides=(1, 2)):
+                if ref["perfect"]:
+                    refs_by_key.setdefault(key_of(ref["sc"], ref["d"], ref["speed"], bs), []).append(ref)
+        if recs:
+            print(f"人のプレイの記録: {len(recs)} ファイル、パーフェクトだった編隊 {sum(len(v) for v in refs_by_key.values())}"
+                  "（星コインを取ったもの・欠けのある編隊のものは使わない）")
+    opt = {"min_gain": a.min_gain, "dmg_tol": a.dmg_tol, "refine": a.refine, "methods": methods, "holds": SIM_HOLDS_WIDE if a.wide else SIM_HOLDS, "windows": a.windows,
+           "max_refs": a.max_refs}
+    tasks = []
+    for ch, key in pairs:
+        sc, d, sp = parse_key(key, bs)
+        refs = refs_by_key.get(key, [])
+        mirror = refs_by_key.get(key_of(sc, 1 - d, sp, bs), [])
+        tasks.append((os.path.abspath(a.rom), os.path.abspath(a.bios) if a.bios else None, os.path.abspath(a.lib), ch, key,
+                      refs, mirror, opt))
+    print(f"調べる組（キャラクター・編隊）: {len(tasks)}（探し方: {'・'.join(methods)}、並べる数 {a.jobs}）-> {out_path}", flush=True)
+    t0 = time.time()
+    deadline = t0 + a.hours * 3600 if a.hours else None
+    n_done = [0]
+
+    def save():
+        doc["updated"] = jp_now()
+        tmp = out_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(doc, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, out_path)
+
+    def done(r):
+        ch, key, res, lines = r
+        n_done[0] += 1
+        print(f"[{n_done[0]}/{len(tasks)}] キャラクター {ch} {key}", flush=True)
+        for ln in lines:
+            print(ln, flush=True)
+        doc["checked"][f"{ch} {key}"] = {x: res.get(x) for x in ("status", "gain")} | {"cur_t": (res.get("cur") or {}).get("t")}
+        if res.get("status") == "faster":
+            doc["found"] = [x for x in doc["found"] if not (x["char"] == ch and x["key"] == key)] + [res]
+        save()
+
+    save()
+    if a.jobs > 1:
+        import multiprocessing as mp
+        from concurrent.futures import ProcessPoolExecutor, FIRST_COMPLETED, wait
+        with ProcessPoolExecutor(max_workers=a.jobs, initializer=_init_worker, initargs=(HERE,),
+                                 mp_context=mp.get_context("spawn")) as ex:
+            it = iter(tasks)
+            running = set()
+            while True:
+                while len(running) < a.jobs * 2 and (deadline is None or time.time() < deadline):
+                    t = next(it, None)
+                    if t is None:
+                        break
+                    running.add(ex.submit(search_task, t))
+                if not running:
+                    break
+                fin, running = wait(running, return_when=FIRST_COMPLETED)
+                for fu in fin:
+                    done(fu.result())
+    else:
+        for t in tasks:
+            if deadline is not None and time.time() >= deadline:
+                break
+            done(search_task(t))
+    left = len(tasks) - n_done[0]
+    print(f"\n{'時間の上限で止めた（残り ' + str(left) + ' 組。同じコマンドで続きから）' if left else '完了'}: "
+          f"速い手順 {len(doc['found'])} 個（{time.time() - t0:.0f} 秒）-> {out_path}")
+    print("このファイルを Claude Code の会話にアップロードし、「反映して」と頼んでください。")
+
+
+# ---------------------------------------------------------------------------------------------
+# show
+
+def cmd_show(a):
+    doc = json.load(open(a.file, encoding="utf-8"))
+    if doc.get("format") != FORMAT:
+        raise SystemExit("この道具の結果のファイルではありません")
+    st = {}
+    for v in doc["checked"].values():
+        st[v.get("status")] = st.get(v.get("status"), 0) + 1
+    print(f"{a.file}: 作成 {doc.get('created')}、更新 {doc.get('updated')}、道具 {doc.get('tool')}")
+    print(f"調べた組 {len(doc['checked'])}（速い手順あり {st.get('faster', 0)}、なし {st.get('none', 0)}、"
+          f"今の手順が失敗 {st.get('cur_fails', 0)}、手順なし {st.get('no_plan', 0)}）")
+    rows = sorted(doc["found"], key=lambda r: -r["gain"])
+    for r in rows:
+        c, n = r["cur"], r["new"]
+        print(f"  キャラクター {r['char']:2d} {r['key']:10s} {c['t']:4d} F → {n['t']:4d} F（{r['gain']:3d} F 早い）"
+              f"  確かさ {c['ok']}/3・{c['n6']}/6 → {n['ok']}/3・{n['n6']}/6"
+              + (f"・被弾直後 {c['dmg']}/6 → {n['dmg']}/6" if "dmg" in c and "dmg" in n else "")
+              + f"  {n['entry'].get('note', '')[:40]}")
+    if rows:
+        print(f"縮んだフレームの合計 {sum(r['gain'] for r in rows)}")
+
+
+# ---------------------------------------------------------------------------------------------
+# merge（開発中のエージェントのところで実行する）
+
+def cmd_merge(a):
+    doc = json.load(open(a.file, encoding="utf-8"))
+    if doc.get("format") != FORMAT:
+        raise SystemExit("この道具の結果のファイルではありません")
+    rs = rom_sha1(a.rom)
+    if doc.get("rom_sha1") and rs and doc["rom_sha1"] != rs and not a.force:
+        raise SystemExit("探したときと ROM（224-p1.p1）が違います（--force で続ける）")
+    lib = load_lib(a.lib)
+    bs = lib["speed"]
+    found = doc["found"]
+    if a.chars:
+        cs = {int(c) for c in a.chars.split(",")}
+        found = [r for r in found if r["char"] in cs]
+    print(f"{a.file}: 速い手順 {len(found)} 個を確かめ直します（作成 {doc.get('created')}）", flush=True)
+    checkers = {}
+    acc = []                         # (key, char, 手順, 新しい測った結果, 今の測った結果)
+    report = []
+    for i, r in enumerate(found):
+        ch, key = r["char"], r["key"]
+        if ch not in checkers:
+            checkers[ch] = Checker(a.rom, a.bios, ch, lib)
+        chk = checkers[ch]
+        sc, d, sp = parse_key(key, bs)
+        k_used, cur_e = chk.current(sc, d, sp)
+        head = f"[{i + 1}/{len(found)}] キャラクター {ch} {key}"
+        if cur_e is None or k_used != key:
+            print(f"{head}: 今のライブラリでは、このキャラクターにこの編隊の手順がない（飛ばす）")
+            report.append((ch, key, None, None, "今の手順がない"))
+            continue
+        fever_too = any("chars_fever" in e for e in lib["plans"].get(key, []))
+        orb_ks = chk.orb_keys(key, sc)
+        cur = chk.measure(key, sc, d, sp, cur_e, fever_too, orb_ks, early=False)
+        e = copy.deepcopy(r["new"]["entry"])
+        e["shot_targets"] = chk.shot_targets(sc, d, sp, e)
+        if e["shot_targets"] != r["new"]["entry"].get("shot_targets"):
+            print(f"{head}: 注意: ショットの撃ち込み先が探したときと違う（こちらの結果を使う）")
+        m = chk.measure(key, sc, d, sp, e, fever_too, orb_ks)
+        if cur["t"] is None:
+            why = None if m.get("t") is not None and m["ok"] >= MIN_OK else "新しい手順も失敗"
+        else:
+            why = better(m, cur, a.min_gain, a.dmg_tol)
+        same = (m.get("t") == r["new"].get("t") and m.get("ok") == r["new"].get("ok"))
+        if why:
+            print(f"{head}: 採らない（{why}）")
+            report.append((ch, key, cur, m, why))
+            continue
+        print(f"{head}: {cur['t']} F → {m['t']} F（3 通りのうち {cur['ok']} → {m['ok']}、6 通りのうち {cur['n6']} → {m['n6']}、"
+              f"被弾直後 {dmg_txt(cur)} → {dmg_txt(m)}）"
+              + ("" if same else "  ※探したときの結果と違う"), flush=True)
+        acc.append((key, ch, e, m, cur))
+        report.append((ch, key, cur, m, None))
+    if not acc:
+        print("反映する手順はありません")
+        return
+    if a.dry_run:
+        print(f"--dry-run: {len(acc)} 個を反映できます（ライブラリは変えていない）")
+        return
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    bak = os.path.join(BACKUP_DIR, f"tss_perfect_lib_{stamp}.json")
+    shutil.copyfile(a.lib, bak)
+    print(f"バックアップ: {bak}")
+    # 同じ中身の手順は 1 つにまとめ、使うキャラクターを並べる
+    groups = {}
+    for key, ch, e, m, cur in acc:
+        groups.setdefault((key, content_sig(e)), []).append((ch, e, m, cur))
+    today = datetime.date.today().isoformat()
+    new_entries = []
+    for (key, sig), lst in groups.items():
+        chars = sorted({CHAR_ALIAS.get(ch, ch) for ch, _, _, _ in lst})
+        e = copy.deepcopy(lst[0][1])
+        h8 = hashlib.sha1(sig.encode()).hexdigest()[:8]
+        src = e.pop("source_note", None)
+        e["note"] = f"速い手順（{today}・キャラクター {','.join(map(str, chars))}・{h8}）: " + e.get("note", "")
+        e["source"] = e.get("source") or "faster"
+        e["for_chars"] = chars
+        e["chars"] = {str(CHAR_ALIAS.get(ch, ch)): m["ok"] for ch, _, m, _ in lst}
+        if any("even" in m for _, _, m, _ in lst):
+            e["chars_even"] = {str(CHAR_ALIAS.get(ch, ch)): m["even"] for ch, _, m, _ in lst if "even" in m}
+        if any("fever" in m for _, _, m, _ in lst):
+            e["chars_fever"] = {str(CHAR_ALIAS.get(ch, ch)): m["fever"] for ch, _, m, _ in lst if "fever" in m}
+        e["robust"] = f"{min(m['n6'] for _, _, m, _ in lst)}/6"
+        e["perfect_at"] = min(m["t"] for _, _, m, _ in lst)
+        e["faster"] = {str(CHAR_ALIAS.get(ch, ch)): {"from": cur["t"], "to": m["t"], "from_note": cur.get("note", "")[:60]}
+                       for ch, _, m, cur in lst}
+        e["found"] = today
+        lib["plans"][key].insert(0, e)
+        new_entries.append((key, e, lst))
+        # オーブ入りの編隊: 通常の手順が失敗するキャラクターの一覧（orb_fail）を、新しい手順の結果に合わせる
+        for ch, _, m, _ in lst:
+            c = CHAR_ALIAS.get(ch, ch)
+            for K, o in m.get("orb", {}).items():
+                fl = lib.get("orb_fail", {}).get(key, {}).get(K, [])
+                if o >= MIN_OK and c in fl:
+                    fl.remove(c)
+                elif o < MIN_OK and c not in fl:
+                    fl = lib.setdefault("orb_fail", {}).setdefault(key, {}).setdefault(K, [])
+                    fl.append(c)
+                    fl.sort()
+        print(f"{key}: キャラクター {chars} の手順を先頭に入れた")
+    with open(a.lib, "w", encoding="utf-8") as f:
+        json.dump(lib, f, ensure_ascii=False)
+    keys = sorted({k for k, _, _ in new_entries})
+    print(f"-> {a.lib}（{len(new_entries)} 手順・{len(keys)} キー）")
+    if not a.no_paths:
+        cmd = [sys.executable, os.path.join(HERE, "tss_plan_paths.py"), "build", "--rom", a.rom, "--keys", ",".join(keys),
+               "--redo", "--lib", a.lib] + (["--bios", a.bios] if a.bios else [])
+        print("自機の通り道（tss_plan_paths.json）を作り直しています…", flush=True)
+        subprocess.run(cmd, check=False)
+    if not a.no_dodge:
+        import tss_dodge as DG
+        prof = json.load(open(a.dodge, encoding="utf-8")) if os.path.exists(a.dodge) else {}
+        print(f"手順の途中でかわしてよい時刻の表を、新しい手順 {len(new_entries)} 個の分だけ作っています…", flush=True)
+        for j, (key, e, lst) in enumerate(new_entries):
+            chk = checkers[lst[0][0]]
+            t1 = time.time()
+            res = DG.build_one(chk.h, key, e, bs, log=lambda *x: None)
+            if res is None:
+                res = {"step": DG.STEP, "t_end": None, "ok": {}, "base_fail": True}
+            res["entry_note"] = e["note"][:60]
+            prof[DG.alt_key(key, e)] = res
+            free = sum(1 for v in res["ok"].values() if v)
+            print(f"  [{j + 1}/{len(new_entries)}] {key}: 時刻 {len(res['ok'])} 個のうち、かわせる時刻 {free} 個"
+                  f"（{time.time() - t1:.0f} 秒）", flush=True)
+            tmp = a.dodge + ".tmp"
+            json.dump(prof, open(tmp, "w"))
+            os.replace(tmp, a.dodge)
+    rep = os.path.join(BACKUP_DIR, f"faster_merge_{stamp}.md")
+    with open(rep, "w", encoding="utf-8") as f:
+        f.write(f"# 速い手順の反映（{jp_now()}、{os.path.basename(a.file)}）\n\n")
+        f.write("| キャラクター | キー | 今の手順 | 新しい手順 | 結果 |\n|---|---|---|---|---|\n")
+        for ch, key, cur, m, why in report:
+            ct = f"{cur['t']} F（{cur['ok']}/3・{cur['n6']}/6・被弾直後 {dmg_txt(cur)}）" \
+                if cur and cur.get("t") is not None else "-"
+            nt = f"{m['t']} F（{m['ok']}/3・{m.get('n6')}/6・被弾直後 {dmg_txt(m)}）" if m and m.get("t") is not None else "-"
+            f.write(f"| {ch} | {key} | {ct} | {nt} | {why or '反映'} |\n")
+    print(f"報告: {rep}")
+    print(f"元に戻すには、{bak} を {a.lib} に上書きしてください（通り道・かわしの表は、そのままでも害はない）")
+
+
+# ---------------------------------------------------------------------------------------------
+# nominal（ずらさない開始で失敗する手順を、そのキャラクターで使わないようにする）
+
+def nominal_task(args):
+    """1 つのキャラクター・キーの組。エージェントが選ぶ手順（通常・体力がそろう編隊・フィーバー中）を、ずらさない開始で
+    確かめ、失敗したらその手順の結果（"chars" など）を 0 にして、次に選ばれる手順を確かめる。戻り値 (ch, [(キー, 手順の番号,
+    欄, 前の値, 手順の note), ...])"""
+    rom, bios, lib_path, ch, keys = args
+    chk = _checker(rom, bios, ch, lib_path)
+    lib = chk.lib
+    c = str(chk.ch)
+    out = []
+    for key in keys:
+        plans = lib["plans"].get(key) or []
+        sc, d, sp = parse_key(key, lib["speed"])
+        modes = [("chars", {})]
+        if chk.PP.PerfectPlayer.EVEN_PLANS and sc < 32 and any("chars_even" in e for e in plans):
+            modes.append(("chars_even", {"even": True}))
+        if any("chars_fever" in e for e in plans):
+            modes.append(("chars_fever", {"fever": True}))
+        for field, mode in modes:
+            for _ in range(len(plans)):
+                ei = next((i for i, e in enumerate(plans) if not e.get("star_at") and not e.get("hurt_at")
+                           and chk.pp.char_ok(e, mode.get("even", False), mode.get("fever", False))), None)
+                if ei is None:
+                    break
+                e = plans[ei]
+                if chk.run(sc, d, sp, e, **mode)[0]:
+                    break
+                if field not in e:                # フィーバー中の結果がない手順: 通常の結果を写して、フィーバー中だけ使わない
+                    e[field] = dict(e.get("chars", {}))
+                out.append((key, ei, field, e[field][c], e.get("note", "")[:60]))
+                e[field][c] = 0
+    return ch, out
+
+
+def cmd_nominal(a):
+    from concurrent.futures import ProcessPoolExecutor
+    lib = load_lib(a.lib)
+    chars = [int(x) for x in a.chars.split(",")] if a.chars else [c for c in range(1, 13)]
+    keys = a.keys.split(",") if a.keys else sorted(lib["plans"])
+    bios = a.bios or os.path.join(os.path.dirname(a.rom), "neogeo.zip")
+    n_split = max(1, a.jobs)
+    tasks = [(a.rom, bios, a.lib, ch, keys[i::n_split]) for ch in chars for i in range(n_split)]
+    t0 = time.time()
+    changes = []
+    with ProcessPoolExecutor(a.jobs) as ex:
+        for ch, out in ex.map(nominal_task, tasks):
+            for key, ei, f, old, note in out:
+                changes.append((CHAR_ALIAS.get(ch, ch), key, ei, f, old, note))
+                print(f"キャラクター {ch} {key}: 手順 {ei}（{note[:40]}）はずらさない開始で失敗 → {f} を {old} から 0 に", flush=True)
+    print(f"ずらさない開始で失敗した手順: {len(changes)}（{time.time() - t0:.0f} 秒）")
+    if a.dry_run or not changes:
+        return
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    bak = os.path.join(BACKUP_DIR, f"tss_perfect_lib_{stamp}.json")
+    shutil.copyfile(a.lib, bak)
+    for c, key, ei, f, old, note in changes:
+        e = lib["plans"][key][ei]
+        assert e.get("note", "")[:60] == note
+        e.setdefault(f, dict(e.get("chars", {})))[str(c)] = 0
+    with open(a.lib, "w", encoding="utf-8") as fp:
+        json.dump(lib, fp, ensure_ascii=False)
+    print(f"-> {a.lib}（バックアップ: {bak}）")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--lib", default=LIB_PATH, help="手順のライブラリ（既定 perfect/tss_perfect_lib.json）")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("search", help="今の手順より早い手順を探す")
+    s.add_argument("--rom", required=True, help="twinspri.zip")
+    s.add_argument("--bios", default=None, help="neogeo.zip")
+    s.add_argument("--chars", default="3", help="キャラクター番号（カンマ区切り。既定 3）")
+    s.add_argument("--keys", default=None, help="調べる編隊のキー（カンマ区切り。省略するとライブラリのすべて）")
+    s.add_argument("--from", dest="from_file", default=None, help="「キャラクター番号 キー」の一覧のファイル")
+    s.add_argument("--speeds", default=None, help="調べる速さの範囲（例 9-14）")
+    s.add_argument("--method", default="all",
+                   help="all（既定: ほかの手順・左右反転・人の記録・シミュレーター）、quick（シミュレーターなし）、"
+                        "または lib,human,sim の組み合わせ")
+    s.add_argument("--records", nargs="*", default=None, help="人のプレイの記録（*.tssrec。1P・2P どちらの側でもよい）")
+    s.add_argument("--max-refs", type=int, default=4, help="1 つの編隊で使う人の記録の数の上限")
+    s.add_argument("--windows", type=int, default=SIM_WINDOWS, help="シミュレーターの探索で、待つ位置ごとに試す起爆の候補の数")
+    s.add_argument("--wide", action="store_true", help="シミュレーターの探索で、自機が待つ位置を 3 か所から 7 か所に増やす（遅い）")
+    s.add_argument("--min-gain", type=int, default=MIN_GAIN, help=f"これだけ以上早くなる手順だけを採る（フレーム。既定 {MIN_GAIN}）")
+    s.add_argument("--dmg-tol", type=int, default=DMG_TOL,
+                   help=f"被弾直後から始めたときの成功（6 通り）が、今の手順よりこの回数を超えて少ない手順は採らない（既定 {DMG_TOL}）")
+    s.add_argument("--refine", type=int, default=REFINE_CANDS,
+                   help=f"速いが確かさが少し足りない候補を、ショットをずらして直してみる数（1 つの編隊で。0 で直さない。既定 {REFINE_CANDS}）")
+    s.add_argument("--order", choices=("slow", "lib"), default="slow", help="slow: 今の手順が遅い編隊から（既定）")
+    s.add_argument("--limit", type=int, default=0, help="調べる組の数の上限")
+    s.add_argument("--hours", type=float, default=0, help="この時間（時間）で新しい組を始めるのをやめる")
+    s.add_argument("--jobs", type=int, default=1, help="並べて調べる数（CPU のコア数 - 1 くらい）")
+    s.add_argument("-o", "--out", default=None, help="結果のファイル（既定 faster_<日付>_<時刻>.json。あれば続きから）")
+    w = sub.add_parser("show", help="結果の一覧")
+    w.add_argument("file")
+    m = sub.add_parser("merge", help="結果を確かめ直して、ライブラリに反映する")
+    m.add_argument("file")
+    m.add_argument("--rom", required=True)
+    m.add_argument("--bios", default=None)
+    m.add_argument("--chars", default=None, help="このキャラクターの分だけ反映する")
+    m.add_argument("--min-gain", type=int, default=MIN_GAIN)
+    m.add_argument("--dmg-tol", type=int, default=DMG_TOL, help="被弾直後から始めたときの成功が、今の手順よりこの回数を超えて少ない手順は採らない")
+    m.add_argument("--dry-run", action="store_true", help="確かめるだけで、ライブラリは変えない")
+    m.add_argument("--no-paths", action="store_true", help="自機の通り道を作り直さない")
+    m.add_argument("--no-dodge", action="store_true", help="かわしてよい時刻の表を作らない")
+    m.add_argument("--dodge", default=DODGE_PATH)
+    m.add_argument("--force", action="store_true", help="ROM が違っても続ける")
+    n = sub.add_parser("nominal", help="ずらさない開始で失敗する手順を、そのキャラクターで使わないようにする")
+    n.add_argument("--rom", required=True)
+    n.add_argument("--bios", default=None)
+    n.add_argument("--chars", default=None, help="キャラクター番号（カンマ区切り。既定 1〜12。0 は 10 の結果を使う）")
+    n.add_argument("--keys", default=None, help="調べる編隊のキー（カンマ区切り。省略するとすべて）")
+    n.add_argument("--jobs", type=int, default=1)
+    n.add_argument("--dry-run", action="store_true", help="確かめるだけで、ライブラリは変えない")
+    a = ap.parse_args()
+    {"search": cmd_search, "show": cmd_show, "merge": cmd_merge, "nominal": cmd_nominal}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()

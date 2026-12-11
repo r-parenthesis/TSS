@@ -9,7 +9,8 @@ perfect/char_bases/*.tssrec の局面から、いくつかの入力で 24 フレ
 先読み後の RAM・レジスタ）ごとに比べ、違ったときはどの部分が違うかを示す。
 また、表示の処理を飛ばす版（エージェントが使う）が飛ばさない版と同じ結果になるか、エージェントと同じ入力の渡し方
 （整数の並び・整数・被弾で止める）が関数で渡した場合と同じ結果になるか、候補をまとめて C で評価した結果（score_plans）が
-tss_p2_agent.score_candidate と同じになるかも確かめる。最後に速さも測る。
+tss_p2_agent.score_candidate と同じになるか（共通の始まりを 1 回だけ進める share、自動で使う share = -1 も）、
+手順の操作のよける向きを C で計算した結果（avoid_pick）が Python の計算と同じになるかも確かめる。最後に速さも測る。
 
 --make-reference: 正解のファイル（fastsim_reference.json）を作り直す（開発用。記録する値を変えたときなど）。
 --unicorn: tss_sim.py（unicorn）の結果とも比べる（unicorn が入っていれば）。
@@ -117,23 +118,81 @@ def check_score(sim) -> bool:
         return True
     Ag = A.Agent
     bad = total = 0
+    auto = hasattr(sim.core, "avoid_pick")        # share = -1（共通の始まりを自動で使う）がある版（2026-12-09 から）
     sim.record_boxes = True
     for name, rec, inp in cases():
         k = 6
         plans = [list(inp)] + [[inp[0]] * k + [x | (inp[t] & 16) for t, x in zip(range(k, FRAMES), [b] * FRAMES)]
                                for b in (0, 1, 2, 4, 8)]
+        if auto:
+            # 分かれる位置がいろいろな候補（share = -1 で、いくつもの深さの状態を取っておいて続ける場合）
+            plans += [[inp[0]] * k2 + [b] * (FRAMES - k2) for k2, b in ((3, 8), (3, 4), (12, 1), (12, 2), (18, 5))]
         st_hit = A.HIT_STATES_REAL and rec.ram[0x5940] not in A.HIT_STATES
         params = (Ag.MARGIN, Ag.SAFE_GAP, tuple(Ag.ME_BOX), tuple(Ag.OBJ_BOX), tuple(A.HIT_STATES), st_hit,
                   (A.FIELD_X[0], A.FIELD_X[1], A.FIELD_Y[0], A.FIELD_Y[1]), 24 * A.DOT)
         A.STOP_ON_HIT = True
         ref = [tuple(A.score_candidate(sim, rec.ram, rec.regs, p, A.DODGE_KINDS, Ag.MARGIN, Ag.SAFE_GAP, Ag.ME_BOX,
                                        Ag.OBJ_BOX)) for p in plans]
-        for share in (0, k):
+        for share in ((0, k, -1) if auto else (0, k)):
             got = sim.score_plans(rec.ram, rec.regs, FRAMES, A.DODGE_KINDS, plans, rec.ram[0xFD96], True, params, share=share)
             total += 1
             if [tuple(g) for g in got] != ref:
                 bad += 1
     print(f"score: {total - bad}/{total} same results")
+    return not bad
+
+
+def check_avoid(sim) -> bool:
+    """手順の操作のよける向き: C で計算した結果（Core.avoid_pick）が、Python の計算（tss_perfect.PlanController._move_bits の
+    avoid の部分・tss_perfect_play.EvadeController）と同じか。手順の始めの局面から数十フレーム進めた局面（編隊ザコが出ている）で、
+    自機の位置と目標をいろいろに変えて比べる"""
+    import random
+    import struct
+    if not hasattr(sim.core, "avoid_pick"):
+        print("avoid: skipped (this tss_fastsim has no avoid_pick)")
+        return True
+    try:
+        import tss_perfect as P
+        import tss_perfect_play as PP
+    except Exception as e:
+        print(f"avoid: skipped ({e})")
+        return True
+    rnd = random.Random(1)
+    x0, x1, y0, y1 = P.PlanController.FIELD
+    total = bad = near = 0
+    saved = P.AVOID_C
+    try:
+        for path in sorted(glob.glob(os.path.join(HERE, "perfect", "char_bases", "*.tssrec"))):
+            from tss_record import read_records
+            rec = next(iter(read_records(path)))
+            for n in (20, 40, 60, 80):
+                sim.predict_run(rec.ram, rec.regs, n, p2_input=[0] * n, p1_input=0)
+                ram = bytes(sim.u.mem_read(0x100000, 0x10000))
+                objs = [struct.unpack(">HH", ram[o:o + 4])[::-1] for o in range(P.P2F, P.P2F + 30 * 0x100, 0x100)
+                        if ram[o + 0x28] and ram[o + 0x7B] in PP.EvadeController.KINDS]
+                for _ in range(20):
+                    if objs and rnd.random() < 0.8:
+                        ox, oy = rnd.choice(objs)
+                        px, py = ox + rnd.randint(-0x2000, 0x2000), oy + rnd.randint(-0x2000, 0x2000)
+                    else:
+                        px, py = rnd.randint(x0, x1), rnd.randint(y0, y1)
+                    px, py = min(max(px, x0), x1), min(max(py, y0), y1)
+                    goal = None if rnd.random() < 0.3 else (rnd.randint(x0, x1), rnd.randint(y0, y1))
+                    gx, gy = goal if goal else (None, None)
+                    res = []
+                    for use_c in (True, False):
+                        P.AVOID_C = use_c
+                        sim.u.mem_write(0x100000, ram)
+                        a = P.PlanController(sim, [], None, None, 0, 0x200, avoid=True)._move_bits(0, px, py, gx, gy)
+                        sim.u.mem_write(0x105900, struct.pack(">HH", py, px))
+                        b = PP.EvadeController(sim, goal)(0)
+                        res.append((a, b))
+                    total += 1
+                    bad += res[0] != res[1]
+                    near += bool(objs)
+    finally:
+        P.AVOID_C = saved
+    print(f"avoid: {total - bad}/{total} same results ({near} with objects on the field)")
     return not bad
 
 
@@ -223,8 +282,11 @@ def main():
     print(f"stop on hit: {len(r1) - len(bad)}/{len(r1)} same results ({stopped} stopped at a hit, {STOP_FRAMES} frames)")
     ok = ok and not bad
     # 候補をまとめて C の中で評価する（score_plans。エージェントが使う）: tss_p2_agent.score_candidate と同じ結果か。
-    # 途中で向きを変える候補（最初の 6 フレームが同じ）で、始まりを 1 回だけ進める方式（share）も確かめる
+    # 途中で向きを変える候補（最初の 6 フレームが同じ）で、始まりを 1 回だけ進める方式（share）も確かめる。
+    # 分かれる位置がいろいろな候補で、共通の始まりを自動で使う方式（share = -1）も確かめる
     ok = ok and check_score(fast)
+    # 手順の操作のよける向きを C で計算した結果（avoid_pick）が、Python の計算と同じか
+    ok = ok and check_avoid(fast)
     # 速さ
     name, rec, inp = next(iter(cases()))
     for label, s_ in (("", fast), (" (without skipping the display)", sim)):

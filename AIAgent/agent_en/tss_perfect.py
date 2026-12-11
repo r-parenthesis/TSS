@@ -577,6 +577,11 @@ def y_bits(py, gy, tol=0x200):
 QUIET_P1 = True   # Env.start_script empties 1P's field and Env.step removes attacks sent to 2P (False: the old behavior)
 ATTACK_KINDS = (10, 11, 12)   # object kinds of sent attacks
 PLAN_APPROACH = None   # default approach of PlanController (None: go to the next action's position at once. Existing plans were made with this)
+# compute the avoiding direction of plan controllers (_move_bits, tss_perfect_play.EvadeController) in C when the
+# simulator is fastsim (Core.avoid_pick; same result as the Python code. 2026-12-09: calling Python every frame during
+# lookaheads was slow)
+AVOID_C = True
+
 AVOID = False     # True: HoldMover and PlanController (when avoid is not given) move while avoiding formation zako
 
 
@@ -648,10 +653,12 @@ def speed_step(ram, base=6):
     return max(2, int(round(base * 9 / sp)))
 
 
-def find_windows(env: Env, ram, regs, step=None, star=False, max_prep=2, log=None, pop_all=False, hold=None):
+def find_windows(env: Env, ram, regs, step=None, star=False, max_prep=2, log=None, pop_all=False, hold=None, t_max=None):
     """Stage A': the player does not move (waits at the start_script position); for each frame t and each zako k, try destroying k by a shot at t.
     If that is not a perfect, try adding preparation to surviving zako (reduce HP by 1-2 / pop the bubble) at the same frame.
-    Returns [(t, order of k, ((order of j, amount), ...), HP of k)] (amount: 1, 2 = shots to put in, 0 = pop the bubble)"""
+    Returns [(t, order of k, ((order of j, amount), ...), HP of k)] (amount: 1, 2 = shots to put in, 0 = pop the bubble)
+    t_max: detonations at frames t later than this are not tried (used by tss_plan_faster.py to look only for plans that end
+    earlier than the current one)"""
     if step is None:
         step = speed_step(ram)
     base_inj = {1: [(0x100000 + S2 + 0x510, 1)]} if star else {}
@@ -672,6 +679,8 @@ def find_windows(env: Env, ram, regs, step=None, star=False, max_prep=2, log=Non
     idx = {s_: i for i, s_ in enumerate(order)}
     found = []
     for t, cur, cregs in states:
+        if t_max is not None and t > t_max:
+            break
         zs = [z for z in env.zako(cur) if z[0] in idx]
         if len(zs) < 1:
             continue
@@ -854,6 +863,10 @@ class PlanController:
         want |= y_bits(py, gy, self.ytol)
         if not self.avoid:
             return want
+        core = getattr(self.sim, "core", None) if AVOID_C else None
+        if core is not None and hasattr(core, "avoid_pick"):
+            return core.avoid_pick(0, px, py, -1 if gx is None else gx, -1 if gy is None else gy, want, self.SPEED,
+                                   self.LOOK, self.AVOID_R, 0, self.FIELD, ZAKO_KINDS, ())
         zs = self._zako_motion(t)
         # if no zako is near (within reach in LOOK frames), go straight to the target
         reach = self.AVOID_R + (self.SPEED + 0x300) * self.LOOK
@@ -1163,9 +1176,11 @@ def _perfect_frame(env: Env, ram, regs, acts, hold, star_at, frames=900):
 PRE_WINDOW = None     # how many frames before the destroy time to allow shots into the detonating zako (None: any time)
 
 
-def realize_planned(env: Env, ram, regs, window, hold=None, star=False, pop_order=(), order=None, log=None, steer=()):
+def realize_planned(env: Env, ram, regs, window, hold=None, star=False, pop_order=(), order=None, log=None, steer=(),
+                    det_tol=3, lookahead=90):
     """Turn a stage A' window into a shot sequence with plan_shots, run to the end and check for a perfect.
-    Returns: plan dict (None if none)"""
+    det_tol: how many frames before/after the window's t the detonating zako may be hit (tss_plan_faster.py widens it when no shot fits).
+    lookahead: plan_shots' frame range for finding one shot. Returns: plan dict (None if none)"""
     t, k, preps, hp_k, delay = window
     star_at = 1 if star else None
     goals = []
@@ -1181,12 +1196,12 @@ def realize_planned(env: Env, ram, regs, window, hold=None, star=False, pop_orde
     # shots into the detonating zako may be early (easy to hit while the zako comes down from above, and do not overlap the luring timing)
     pre_from = 1 if PRE_WINDOW is None else max(1, t - PRE_WINDOW)
     goals += [(k, "dmg", pre_from, None, 0)] * (hp_k - 1)
-    goals.append((k, "dmg", max(1, t - 50), (t - 3, t + 3), 1))
+    goals.append((k, "dmg", max(1, t - 50), (t - det_tol, t + det_tol), 1))
     if delay:
         for j, a in preps:
             n_ = 1 if a == 0 else a
             goals += [(j, "pop" if a == 0 else "dmg", t - 10, (t + 1, t + delay + 3), 2)] * n_
-    acts = plan_shots(env, ram, regs, goals, order, hold=hold, star_at=star_at, log=log, steer=steer)
+    acts = plan_shots(env, ram, regs, goals, order, hold=hold, star_at=star_at, log=log, steer=steer, lookahead=lookahead)
     if acts is None:
         return None
     ctl = PlanController(env.sim, acts, hold, star_at)

@@ -35,7 +35,9 @@ does not give a working agent (`tss_speeds.py` and others are missing).
 
    If `reference: 96/96 match` and `OK` are shown, it works correctly (same results as computed with the Linux version).
    It also checks that the version that skips the display routines (`skip display`), the way the agent passes inputs
-   (`fast inputs`) and the lookahead that stops at a hit (`stop on hit`) each give the same results. When a result differs
+   (`fast inputs`), the lookahead that stops at a hit (`stop on hit`), evaluating candidates together (`score`, also with
+   `share` and `share = -1`) and the avoiding direction of plan controllers (`avoid`; C against Python) each give the same
+   results. When a result differs
    from the reference, the differing parts are shown (`objects` (object lists), `path` (player positions), `boxes` (the
    record of hitboxes etc.), `ram`, `regs`). After changing the recorded values, rebuild the reference file with
    `--make-reference` (it was rebuilt on 2026-12-08 to include the player state `pstate` added to the record).
@@ -102,11 +104,46 @@ does not give a working agent (`tss_speeds.py` and others are missing).
     In the ROM, `$108290`-`$10829D` is read only by the display routines and debug display.
   - `check_fastsim.py` compares the version without skipping against the reference file (which includes the whole RAM), and checks that the skipping version
     gives the same lookahead results as the non-skipping one (`skip display: 96/96 same results`).
+
+  On 2026-12-09 the following routines were added (one lookahead frame goes from about 7,700 to about 5,600 instructions; one lookahead of
+  9 directions x 24 frames from the agent's states goes from about 1.5 to about 1.1 ms). The shares are of the lookahead instructions before the addition.
+
+  | Address | Routine | Share of lookahead instructions |
+  |---|---|---|
+  | `$01AB5C` | each player's status display (display fields `$10C015`, `$10C060`- / `$10D015`, `$10D060`-, `$10BB70`-, text layer) | about 19% |
+  | `$0051B6` | writes the background layers' scroll values to the video hardware (shared part of `$0051A8`, `$0051AE`, `$0051B4`) | about 4% |
+  | `$00CDDC` | writes a string to the text layer | about 3% |
+  | `$01780A` | advances the background scroll and draws the newly visible part (`$108200`- display positions, `$004A3C`, `$004A30`) | about 2% |
+  | `$00C358`, `$00C48E` | credit display (called from the "wait for the next frame" routine `$0048EA`) | about 1% |
+
+  What was checked:
+  - With the profiling build, the RAM written by these routines (including callees) was collected, and reads of it by other code were counted
+    per reading instruction address. The only readers were display routines (the text layer transfer queue `$10A000`-, color tables `$109000`-),
+    sending sound commands (`$108084`), the text work area (`$10B900`-; the reader writes it first), and these routines themselves
+    (`$0051B6` reads `$108222` and others). Bytes such as `$10D015`, which looks like the displayed life, are read only inside `$01AB5C`.
+  - On 1,475 states taken from 60 records of test plays and MAME tests, the lookahead results of 7 inputs x 24 frames and of 600 frames
+    (every 3rd state) and 1,200 frames (every 4th state) of random input (object list, player position, hitboxes, coin, bomb count, life,
+    fault count) were all identical to those before the addition (10,817 and 10,694 runs). The only RAM differences were in the bytes written above.
+  - `check_fastsim.py` passes everything (`skip display: 96/96 same results` and the rest).
+  - When the states of 2 records are given to the agent in order, the mean time of one decision went from 2.24 to 1.92 ms and from 1.54 to
+    1.21 ms, and the number of decisions over 16.7 ms from 99 to 82 and from 28 to 10 (perfect/README_perfect.md, "Making the reply in time for the frame").
 - **Evaluating candidates together** (`score_plans`; 2026-12-08): the same calculation as the agent's candidate evaluation
   (`tss_p2_agent.score_candidate`) is done inside C on each lookahead frame, and only the results are returned (the record is not
   turned into Python values). Candidates with the same inputs for the first frames can run that part once and continue (`share`),
   and a time limit (`budget`) can be given. The `score` line of `check_fastsim.py` checks that the results are the same
   (perfect/README_perfect.md, "Evaluating candidates in C, with a time limit").
+  With `share = -1` (2026-12-09), the candidates are sorted by their inputs, and for each length that neighbours share, the
+  state reached there is kept and the later candidates continue from it (shared starts found automatically; the first
+  candidate is evaluated first). The instruction cap is counted per candidate from the start of its lookahead (the cap is
+  reached at the same point as when looking ahead one by one).
+- **Avoiding direction of plan controllers** (`Core.avoid_pick`; 2026-12-09): the avoid part of
+  `tss_perfect.PlanController._move_bits` and the calculation of `tss_perfect_play.EvadeController` are done in C
+  (`tss_perfect.AVOID_C`). The results are the same as the Python code; the `avoid` line of `check_fastsim.py` checks this.
+- **States that advance no frame** (2026-12-09): when a lookahead spun up to its instruction cap without reaching the first
+  frame boundary, a later lookahead from the same state (the same ram and regs) with the same or a smaller cap returns the
+  same result (no frame advanced) at once (`predict_run`, `score_plans`; counted in `FastSim.stuck_skips`). The lookahead
+  inputs are applied at frame boundaries, so up to the first boundary the run is the same whatever the inputs
+  (perfect/README_perfect.md, "Making the reply in time for the frame").
 - **Inlined memory access** (2026-12-08): memory reads and writes inside the CPU code use `fastsim_src/fs_mem.h`
   (the mapping table is a fixed array, 2 / 4 bytes are read and written at once, and the address mask is a constant).
   Host instructions dropped by about 11% and one lookahead got about 7% faster (Linux gcc; median of 30 alternating runs each,

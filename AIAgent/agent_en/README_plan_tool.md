@@ -40,7 +40,7 @@ Character numbers are 0-12 (0 Load Ran, 1 Mackey & Pentel, 2 Arthur, 3 Yan, 4 Gr
 ### Search methods (--method)
 
 - `sim`: search with the simulator only. Finds candidate zako and times for detonation (the player waits at 3 waiting positions), turns them into shot sequences and checks them.
-  Takes about a minute per formation.
+  Takes about 3 minutes per formation (up to about 10 minutes).
 - `human`: make plans from perfects of the same formation, direction and speed in records of human play (`--records`). Traces the human's movement; if that fails, remakes the plan
   using how the human did it (zako and time of detonation, pre-shooting) as hints. `--mirror` also uses records of the other direction, mirrored.
 - `both` (default): both.
@@ -66,3 +66,97 @@ Only those that succeed in at least 2 of the first 3 shifted starts are written 
   It is recommended to test-play again with the fixed agent before choosing formations with `failures`.
 - A plan that succeeds in the simulator does not necessarily succeed in real matches (slight differences from MAME, opponent attacks, etc.).
   Check with test play after adding.
+
+## Searching for plans faster than the current ones (tss_plan_faster.py, 2026-12-09)
+
+Searches offline on your own PC for plans that decide the perfect earlier than the plans the agent uses now. Upload the result
+file to the Claude Code conversation and the plans can be merged into the library of the agent under development.
+
+### Usage
+
+1. Open `search_faster.bat` in Notepad, edit the settings near the top and run it.
+   - `ROM`, `BIOS`: location of the ROM files
+   - `CHARS`: character numbers to search (comma separated; default 3)
+   - `HUMAN_REC`: human play records (used as hints; leave as is if you have none)
+   - `JOBS`: parallel jobs (about the number of CPU cores - 1)
+   - `HOURS`: stop starting new formations after this many hours (0 runs to the end)
+   - `OUT`: result file (default `faster_result.json`)
+   If you stop it (close the window or press Ctrl+C), running it again continues where it stopped. The result file is
+   rewritten each time a formation is finished, so a partial file can be used as it is.
+2. Upload the result file (`faster_result.json`) to the Claude Code conversation and ask it to merge the plans.
+   Claude Code merges them with `python tss_plan_faster.py merge <file> --rom ... --bios ...`.
+3. Test-play with the merged agent.
+
+The commands can also be used directly:
+
+| Command | What it does |
+|---|---|
+| `search --rom ... --bios ... [--chars 3,12] [--keys 25/1@12,...] [--speeds 9-14] [--records records...] [--jobs N] [--hours H] [-o file]` | search for faster plans |
+| `show file` | list the results (for each character and formation, the perfect frame and robustness of the current and new plans) |
+| `merge file --rom ... --bios ... [--dry-run] [--chars 3]` | check the results again and merge them into the library (where the agent under development is) |
+| `nominal --rom ... --bios ... [--chars 2,5] [--keys ...] [--jobs N] [--dry-run]` | check the plan the agent picks for each character with the unshifted start (exactly at the plan's waiting position) and stop using plans that fail for that character (`chars`, `chars_even`, `chars_fever` set to 0). 2026-12-11 |
+
+### How search works
+
+For each character and formation with a current plan (by default, formations whose library perfect frame is late first):
+
+1. Measure the frame where the perfect is decided with the plan the agent uses for that character (chosen as in `PerfectPlayer.lookup`).
+2. Make candidates (`--method`; default `all`).
+   - `lib`: other plans of the same formation (in the library but unused because an earlier plan is chosen first), and mirrored
+     plans of the other-direction formation
+   - `human`: made from the perfects in human play records (`--records`) (same as `human` in `tss_plan_tool.py`).
+     Perfects caused by the blast of the previous formation, those where the star coin was taken and those of incomplete
+     formations (fewer zako appeared than the formation has) are not used
+   - `sim`: simulator search. For each of 3 waiting positions (7 with `--wide`), detonation candidates are tried earliest first,
+     only up to the time that could still end earlier than the current plan (`t_max` of `tss_perfect.find_windows`), and turned
+     into shot sequences. Up to `--windows` (default 40) candidates are tried per waiting position. The detonating zako may be hit
+     within 3, 6 or 10 frames of the window; every distinct shot sequence found this way is tried
+   - `quick` is `lib` and `human` only (fast)
+3. Check the candidates the same way the agent runs them (`demo=False`, with the shot target check; the targets are recomputed
+   from the character's start state), and take the earliest-ending one that meets all of the following.
+   - It decides the perfect at least `--min-gain` (default 6) frames earlier than the current plan
+   - Its successes out of 3 starts shifted sideways (same as `chars` in the library; for character 3, `base_state.tssrec`, and for
+     formations whose first script wait is 0 also a start one frame late) are at least 2 and at least the current plan's
+   - Its successes out of 6 shifted starts are at least the current plan's
+   - In orb formations (when there is no orb plan), it succeeds whenever the current plan does
+   - It is not hit when the detonating shot misses and the player stays at the detonation position (if the current plan is not)
+   - Its successes when started with the player right after being hit (6 starts, 0-48 frames after the hit; `perfect/hit_states.json`)
+     are not more than `--dmg-tol` (default 2) below the current plan's (since 2026-12-11; in real matches a formation often
+     comes right after the player is hit by a 1P attack). The states right after a hit were made per character from hits
+     recorded in MAME (character 0 uses 10's)
+   `sim` candidates that end early but only lack successes from shifted starts (3 or 6) are also retried, up to `--refine`
+   (default 4) per formation, with one firing action at a time shifted by +-2 or +-4 frames or by +-$180 sideways (up to 24 plans
+   per candidate).
+   The results for formations with even health (`chars_even`) and during fever (`chars_fever`) are also measured and stored in
+   the plan. If the new plan fails there, the agent uses the previous plan only in that case.
+
+Speed guide (Linux, 1 core): about 20 s for formations found by `lib` alone, about 3 minutes when `sim` is searched (up to about 10 minutes; about twice that with `--wide`).
+Since more candidates are searched (2026-12-11), `sim` takes about 8-9 times longer than before. Add `--windows 6 --refine 0` to get close to the old speed.
+
+### What merge does
+
+- Checks the plans in the result file again on the spot. They are compared again with the plan the agent uses with the current
+  library, and only those meeting the same conditions as search are merged (fine even if the library changed since the search).
+  It stops if the ROM (`224-p1.p1`) differs from the one used for the search.
+- A new plan is put at the head of the formation's plans so that only that character uses it (`for_chars`). Other characters'
+  plans do not change. The plan's `faster` keeps the perfect frames of the previous and new plans.
+- Updates the list of characters whose normal plan fails in orb formations (`orb_fail`) to the new plan's results.
+- Rebuilds the player paths (`tss_plan_paths.json`) and builds the tables of times when dodging during a plan is allowed
+  (`tss_dodge_profiles.json`) for the new plans only (the table name is "key|first 60 characters of the plan's note";
+  `tss_dodge.alt_key`).
+- Keeps the library before merging and a table of results (`faster_merge_<date>.md`) in `perfect\backup`.
+
+### Plans that fail from the unshifted start (nominal)
+
+The library's `chars` is the number of successes out of 3 starts shifted sideways (unshifted, +-4 dots), and the agent uses plans
+with 2 or more. So a plan that fails from the unshifted start but succeeds from the 2 shifted starts could be used. The agent moves
+exactly to the plan's waiting position before starting, so such plans often fail (found on 2026-12-11, e.g. formation 4 with
+characters 2 and 5). `nominal` checks the plans the agent picks (normal, even health, fever) with the unshifted start; if one
+fails, its result is set to 0 and the plan picked next is checked. The library before the change is kept in `perfect\backup`.
+
+### Cautions
+
+- Plans are checked only in the simulator. They are not checked in the MAME demo (the `mame` result) or in real matches. Test-play
+  after merging.
+- The library used when searching is the one in your local agent package. It does not matter if it differs from the library of
+  the agent under development, since merge compares again.

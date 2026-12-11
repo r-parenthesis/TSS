@@ -11,7 +11,9 @@ parts are shown.
 It also checks that the version that skips the display routines (used by the agent) gives the same results as the version
 that does not, and that the way the agent passes inputs (integer sequences, integers, stopping at a hit) gives the same
 results as passing functions, and that evaluating candidates together in C (score_plans) gives the same results as
-tss_p2_agent.score_candidate. Finally, it measures the speed.
+tss_p2_agent.score_candidate (also when a shared start runs only once, share, and with shared starts found automatically,
+share = -1), and that the avoiding direction of plan controllers computed in C (avoid_pick) is the same as the Python code.
+Finally, it measures the speed.
 
 --make-reference: rebuild the reference file (fastsim_reference.json) (for development, e.g. after changing the recorded values).
 --unicorn: also compare with the results of tss_sim.py (unicorn), if unicorn is installed.
@@ -119,23 +121,81 @@ def check_score(sim) -> bool:
         return True
     Ag = A.Agent
     bad = total = 0
+    auto = hasattr(sim.core, "avoid_pick")        # versions with share = -1 (shared starts found automatically; from 2026-12-09)
     sim.record_boxes = True
     for name, rec, inp in cases():
         k = 6
         plans = [list(inp)] + [[inp[0]] * k + [x | (inp[t] & 16) for t, x in zip(range(k, FRAMES), [b] * FRAMES)]
                                for b in (0, 1, 2, 4, 8)]
+        if auto:
+            # candidates that branch at various points (with share = -1, states at several depths are kept and continued)
+            plans += [[inp[0]] * k2 + [b] * (FRAMES - k2) for k2, b in ((3, 8), (3, 4), (12, 1), (12, 2), (18, 5))]
         st_hit = A.HIT_STATES_REAL and rec.ram[0x5940] not in A.HIT_STATES
         params = (Ag.MARGIN, Ag.SAFE_GAP, tuple(Ag.ME_BOX), tuple(Ag.OBJ_BOX), tuple(A.HIT_STATES), st_hit,
                   (A.FIELD_X[0], A.FIELD_X[1], A.FIELD_Y[0], A.FIELD_Y[1]), 24 * A.DOT)
         A.STOP_ON_HIT = True
         ref = [tuple(A.score_candidate(sim, rec.ram, rec.regs, p, A.DODGE_KINDS, Ag.MARGIN, Ag.SAFE_GAP, Ag.ME_BOX,
                                        Ag.OBJ_BOX)) for p in plans]
-        for share in (0, k):
+        for share in ((0, k, -1) if auto else (0, k)):
             got = sim.score_plans(rec.ram, rec.regs, FRAMES, A.DODGE_KINDS, plans, rec.ram[0xFD96], True, params, share=share)
             total += 1
             if [tuple(g) for g in got] != ref:
                 bad += 1
     print(f"score: {total - bad}/{total} same results")
+    return not bad
+
+
+def check_avoid(sim) -> bool:
+    """Avoiding direction of plan controllers: whether the result computed in C (Core.avoid_pick) is the same as the Python
+    code (the avoid part of tss_perfect.PlanController._move_bits and tss_perfect_play.EvadeController). Compared on states
+    some tens of frames after the plan starts (formation zako are out), with various player positions and goals"""
+    import random
+    import struct
+    if not hasattr(sim.core, "avoid_pick"):
+        print("avoid: skipped (this tss_fastsim has no avoid_pick)")
+        return True
+    try:
+        import tss_perfect as P
+        import tss_perfect_play as PP
+    except Exception as e:
+        print(f"avoid: skipped ({e})")
+        return True
+    rnd = random.Random(1)
+    x0, x1, y0, y1 = P.PlanController.FIELD
+    total = bad = near = 0
+    saved = P.AVOID_C
+    try:
+        for path in sorted(glob.glob(os.path.join(HERE, "perfect", "char_bases", "*.tssrec"))):
+            from tss_record import read_records
+            rec = next(iter(read_records(path)))
+            for n in (20, 40, 60, 80):
+                sim.predict_run(rec.ram, rec.regs, n, p2_input=[0] * n, p1_input=0)
+                ram = bytes(sim.u.mem_read(0x100000, 0x10000))
+                objs = [struct.unpack(">HH", ram[o:o + 4])[::-1] for o in range(P.P2F, P.P2F + 30 * 0x100, 0x100)
+                        if ram[o + 0x28] and ram[o + 0x7B] in PP.EvadeController.KINDS]
+                for _ in range(20):
+                    if objs and rnd.random() < 0.8:
+                        ox, oy = rnd.choice(objs)
+                        px, py = ox + rnd.randint(-0x2000, 0x2000), oy + rnd.randint(-0x2000, 0x2000)
+                    else:
+                        px, py = rnd.randint(x0, x1), rnd.randint(y0, y1)
+                    px, py = min(max(px, x0), x1), min(max(py, y0), y1)
+                    goal = None if rnd.random() < 0.3 else (rnd.randint(x0, x1), rnd.randint(y0, y1))
+                    gx, gy = goal if goal else (None, None)
+                    res = []
+                    for use_c in (True, False):
+                        P.AVOID_C = use_c
+                        sim.u.mem_write(0x100000, ram)
+                        a = P.PlanController(sim, [], None, None, 0, 0x200, avoid=True)._move_bits(0, px, py, gx, gy)
+                        sim.u.mem_write(0x105900, struct.pack(">HH", py, px))
+                        b = PP.EvadeController(sim, goal)(0)
+                        res.append((a, b))
+                    total += 1
+                    bad += res[0] != res[1]
+                    near += bool(objs)
+    finally:
+        P.AVOID_C = saved
+    print(f"avoid: {total - bad}/{total} same results ({near} with objects on the field)")
     return not bad
 
 
@@ -226,7 +286,10 @@ def main():
     ok = ok and not bad
     # Evaluating candidates together inside C (score_plans; used by the agent): same results as tss_p2_agent.score_candidate?
     # Also checks running a shared start only once (share) with candidates that change direction (same first 6 frames)
+    # Also checks shared starts found automatically (share = -1) with candidates that branch at various points
     ok = ok and check_score(fast)
+    # whether the avoiding direction of plan controllers computed in C (avoid_pick) is the same as the Python code
+    ok = ok and check_avoid(fast)
     # Speed
     name, rec, inp = next(iter(cases()))
     for label, s_ in (("", fast), (" (without skipping the display)", sim)):
