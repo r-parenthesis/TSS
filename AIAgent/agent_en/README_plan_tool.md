@@ -94,6 +94,7 @@ The commands can also be used directly:
 | `search --rom ... --bios ... [--chars 3,12] [--keys 25/1@12,...] [--speeds 9-14] [--records records...] [--jobs N] [--hours H] [-o file]` | search for faster plans |
 | `show file` | list the results (for each character and formation, the perfect frame and robustness of the current and new plans) |
 | `merge file --rom ... --bios ... [--dry-run] [--chars 3]` | check the results again and merge them into the library (where the agent under development is) |
+| `nominal --rom ... --bios ... [--chars 2,5] [--keys ...] [--jobs N] [--dry-run]` | check the plan the agent picks for each character with the unshifted start (exactly at the plan's waiting position) and stop using plans that fail for that character (`chars`, `chars_even`, `chars_fever` set to 0). 2026-12-11 |
 
 ### How search works
 
@@ -121,7 +122,8 @@ For each character and formation with a current plan (by default, formations who
    - It is not hit when the detonating shot misses and the player stays at the detonation position (if the current plan is not)
    - Its successes when started with the player right after being hit (6 starts, 0-48 frames after the hit; `perfect/hit_states.json`)
      are not more than `--dmg-tol` (default 2) below the current plan's (since 2026-12-11; in real matches a formation often
-     comes right after the player is hit by a 1P attack)
+     comes right after the player is hit by a 1P attack). The states right after a hit were made per character from hits
+     recorded in MAME (character 0 uses 10's)
    `sim` candidates that end early but only lack successes from shifted starts (3 or 6) are also retried, up to `--refine`
    (default 4) per formation, with one firing action at a time shifted by +-2 or +-4 frames or by +-$180 sideways (up to 24 plans
    per candidate).
@@ -143,6 +145,14 @@ Since more candidates are searched (2026-12-11), `sim` takes about 8-9 times lon
   (`tss_dodge_profiles.json`) for the new plans only (the table name is "key|first 60 characters of the plan's note";
   `tss_dodge.alt_key`).
 - Keeps the library before merging and a table of results (`faster_merge_<date>.md`) in `perfect\backup`.
+
+### Plans that fail from the unshifted start (nominal)
+
+The library's `chars` is the number of successes out of 3 starts shifted sideways (unshifted, +-4 dots), and the agent uses plans
+with 2 or more. So a plan that fails from the unshifted start but succeeds from the 2 shifted starts could be used. The agent moves
+exactly to the plan's waiting position before starting, so such plans often fail (found on 2026-12-11, e.g. formation 4 with
+characters 2 and 5). `nominal` checks the plans the agent picks (normal, even health, fever) with the unshifted start; if one
+fails, its result is set to 0 and the plan picked next is checked. The library before the change is kept in `perfect\backup`.
 
 ### Cautions
 

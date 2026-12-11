@@ -786,6 +786,9 @@ After adding plans to the library, run it again (only plans without `shot_target
   (with character 0, the current plan lost the perfect in 18 formations).
 - Shot targets were found from each character's start state, and only for plans where they differ from the same check with character 3,
   they were added as `shot_targets_by_char` (`{"<character>": [...]}`). At run time, the agent's own character's list is used if there is one.
+  In formations with even health and during fever, however, character 3's targets (`shot_targets`) are used (2026-12-11;
+  `shot_targets_by_char` were found from the start of normal formations and do not fit these formations, whose zako appear in a
+  different order, so many plans failed from the unshifted start; `tss_perfect_play.shot_char`).
 - For the plans the agent picks first (938 keys), the successes from the unshifted start, summed over all characters but 3, went from 10,876 to 11,161
   (the 3 places that got worse — 22/1@13 for character 8, 5/0@14 and 21/1@17 for character 11 — keep character 3's shot targets).
 

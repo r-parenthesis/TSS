@@ -267,6 +267,15 @@ def entry_shot_targets(entry, char=None):
     return entry.get("shot_targets")
 
 
+def shot_char(pp):
+    """ショットの撃ち込み先（entry_shot_targets）に使うキャラクター。体力がそろう編隊とフィーバー中は、キャラクター 3 の
+    shot_targets を使う（None）。shot_targets_by_char は通常の編隊の始まりで作ったもので、ザコの出る順の違うこれらの編隊では
+    合わず、ずらさない開始で失敗する手順が多かった（2026-12-11）。pp: PerfectPlayer（または同じ属性を持つもの）"""
+    if getattr(pp, "cur_even", False) or getattr(pp, "cur_fever", False):
+        return None
+    return getattr(pp, "agent_char", None)
+
+
 def shift_shot_targets(entry, ctl, t, used, ids, delta, char=None):
     """shot_targets（_filter_fire が使う、各ショットの撃ち込み先と、撃つ前の体力）の時刻も、ずらしたショットに合わせて
     ずらした手順の写しを返す。まだ使っていない shot_targets と、これから撃つショット（plan_shots）をフレームの順に
@@ -2390,11 +2399,13 @@ class PerfectPlayer:
         c.sim = sim
         e2 = entry
         if ids:
-            e2 = shift_shot_targets(entry, c, t, self.st_used, ids, delta, self.agent_char)
+            e2 = shift_shot_targets(entry, c, t, self.st_used, ids, delta, shot_char(self))
             if not shift_shots(c, ids, delta, t):
                 return None
         fp = types.SimpleNamespace(zorder=list(self.zorder), zorder_seen=set(self.zorder_seen), st_used=set(self.st_used),
-                                   SHOT_CHECK=self.SHOT_CHECK, agent_char=self.agent_char, log=lambda *a: None)
+                                   SHOT_CHECK=self.SHOT_CHECK, agent_char=self.agent_char,
+                                   cur_even=getattr(self, "cur_even", False), cur_fever=getattr(self, "cur_fever", False),
+                                   log=lambda *a: None)
         life0 = s.ram[LIFE]
         st = {"res": None, "prev": None, "chain": None, "lost": 0}
         out = []
@@ -2565,7 +2576,7 @@ class PerfectPlayer:
             self.lure_wait_plan = None
             self.rescue_stats["evade"] += 1
         if ids:
-            self.active[1] = shift_shot_targets(entry, ctl, t, self.st_used, ids, dl, self.agent_char)
+            self.active[1] = shift_shot_targets(entry, ctl, t, self.st_used, ids, dl, shot_char(self))
             shift_shots(ctl, ids, dl, t)
         if eg is not False:
             what = (f"dodge {DIR_NAME.get(dk[0], dk[0])} for {dk[1]} frames, " if dk else "") + desc
@@ -2628,7 +2639,7 @@ class PerfectPlayer:
                 self.zorder.append(z[0])
         if not (bits & 16) or not self.SHOT_CHECK:
             return bits
-        tg = entry_shot_targets(entry, getattr(self, "agent_char", None))
+        tg = entry_shot_targets(entry, shot_char(self))
         if not tg:
             return bits
         rec = None

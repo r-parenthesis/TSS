@@ -25,6 +25,11 @@ into the agent under development
 
   Also:
        python tss_plan_faster.py show faster_....json        list of the results (to look at before uploading)
+       python tss_plan_faster.py nominal --rom twinspri.zip --bios neogeo.zip --jobs 4
+           Checks the plan the agent picks for each character with the unshifted start (exactly at the plan's waiting position);
+           a plan that fails is not used for that character ("chars" etc. set to 0). The library's "chars" is the number of
+           successes out of 3 sideways-shifted starts and a plan is used at 2 or more, so plans failing from the unshifted start
+           could be used (2026-12-11)
 
 Key: "script/direction" (speed 9) or "script/direction@speed". Character numbers are 0-12 (0 uses the plans of 10).
 """
@@ -163,19 +168,14 @@ class Checker:
         self.rom, self.bios = rom, bios
 
     def hit_states(self):
-        """The player right after being hit {frames after the hit: bytes of $105904-$1059FF}. Made from a hit recorded with
-        character 3, so bytes that differ by character (where this character's and character 3's start states differ) keep this
-        character's values"""
+        """The player right after being hit ({frames after the hit: bytes of $105904-$1059FF}, []). Made from a hit of that
+        character recorded in MAME (character 3: "states", others: "states_by_char"). Empty if there is none (no check right
+        after a hit). (Until 2026-12-11, character 3's record was used with the character-specific bytes written back, but with
+        characters 1, 2, 4, 6, 8 and 11 the player could not move, so it was not measured correctly)"""
         if self._hit is None:
             doc = json.load(open(HIT_STATES, encoding="utf-8"))
-            keep = []
-            if self.ch != 3:
-                from tss_human_ref import Sim
-                h3 = Sim(self.rom, self.bios, [BASE_STATE])
-                a = bytes(self.env.start_script(self.h.base.ram, 0, 0, px=0xB400, py=0x5800, speed=9))
-                b = bytes(h3.env.start_script(h3.base.ram, 0, 0, px=0xB400, py=0x5800, speed=9))
-                keep = [i for i in range(0x5904, 0x5A00) if a[i] != b[i]]
-            self._hit = ({int(k): bytes.fromhex(v) for k, v in doc["states"].items()}, keep)
+            st = doc["states"] if self.ch == 3 else doc.get("states_by_char", {}).get(str(self.ch))
+            self._hit = ({int(k): bytes.fromhex(v) for k, v in (st or {}).items()}, [])
         return self._hit
 
     def run(self, sc, d, sp, e, dx=0, dy=0, late=False, even=False, fever=False, orb=None, hit=None):
@@ -196,6 +196,7 @@ class Checker:
         life0 = ram[0xD014]
         ctl = PP.make_controller(e, self.sim, demo=False, robust=True)
         ns = types.SimpleNamespace(zorder=[], zorder_seen=set(), st_used=set(), SHOT_CHECK=True, agent_char=self.ch,
+                                   cur_even=even, cur_fever=fever and not even,
                                    log=lambda m: None)
         sim = self.sim
 
@@ -229,8 +230,11 @@ class Checker:
         return n, t0
 
     def dmg6(self, sc, d, sp, e):
-        """Successes out of 6 starts right after being hit (0-48 frames after the hit)"""
-        return sum(self.run(sc, d, sp, e, hit=k)[0] for k in sorted(self.hit_states()[0]))
+        """Successes out of 6 starts right after being hit (0-48 frames after the hit). None if there are no hit states"""
+        states = self.hit_states()[0]
+        if not states:
+            return None
+        return sum(self.run(sc, d, sp, e, hit=k)[0] for k in sorted(states))
 
     def robust6(self, sc, d, sp, e):
         """Successes out of 6 shifted starts (tss_human_ref.PERTURB)"""
@@ -281,11 +285,18 @@ class Checker:
         if fever_too:
             m["fever"] = self.count(sc, d, sp, e, early=False, fever=True)[0]
         m["orb"] = {str(K): self.count(sc, d, sp, e, early=False, orb=K)[0] for K in orb_ks}
-        m["dmg"] = self.dmg6(sc, d, sp, e)
+        dm = self.dmg6(sc, d, sp, e)
+        if dm is not None:
+            m["dmg"] = dm
         ms = self.h.miss_safety(sc, d, sp, e) if e.get("type") == "act" else None
         if ms is not None:
             m["miss_safe"] = not ms["hurt"]
         return m
+
+
+def dmg_txt(m):
+    """Display of the successes out of the starts right after a hit"""
+    return f"{m['dmg']}/6" if m and m.get("dmg") is not None else "not measured"
 
 
 def better(new, cur, min_gain, dmg_tol=DMG_TOL):
@@ -303,7 +314,7 @@ def better(new, cur, min_gain, dmg_tol=DMG_TOL):
             return f"fails with an orb (K = {K}) (the current plan succeeds)"
     if cur.get("miss_safe") and new.get("miss_safe") is False:
         return "if the detonating shot misses, the player is hit at the detonation position (not with the current plan)"
-    if dmg_tol is not None and "dmg" in cur and new.get("dmg", 0) < cur["dmg"] - dmg_tol:
+    if dmg_tol is not None and "dmg" in cur and "dmg" in new and new["dmg"] < cur["dmg"] - dmg_tol:
         return f"{new.get('dmg')}/6 successes when started right after being hit (now {cur['dmg']}/6)"
     return None
 
@@ -448,7 +459,7 @@ def search_task(args):
         res["status"] = "cur_fails"
         log(f"  the current plan fails when run as in the agent ({cur['ok']} of 3 starts). Not searched")
         return ch, key, res, lines
-    log(f"  current plan: {cur['t']} F ({cur['ok']} of 3, {cur['n6']} of 6, right after a hit {cur.get('dmg')}/6): "
+    log(f"  current plan: {cur['t']} F ({cur['ok']} of 3, {cur['n6']} of 6, right after a hit {dmg_txt(cur)}): "
         f"{cur_e.get('note', '')[:50]}")
     min_gain = opt["min_gain"]
     best = [None]                    # (t, -ok, -n6, plan, measurements)
@@ -490,7 +501,7 @@ def search_task(args):
         cand = (m["t"], -m["ok"], -m["n6"], e, m)
         if best[0] is None or cand[:3] < best[0][:3]:
             best[0] = cand
-            log(f"    candidate ({src}): {m['t']} F ({m['ok']} of 3, {m['n6']} of 6, right after a hit {m.get('dmg')}/6)"
+            log(f"    candidate ({src}): {m['t']} F ({m['ok']} of 3, {m['n6']} of 6, right after a hit {dmg_txt(m)})"
                 " <- fastest so far")
 
     methods = opt["methods"]
@@ -736,7 +747,7 @@ def cmd_merge(a):
             report.append((ch, key, cur, m, why))
             continue
         print(f"{head}: {cur['t']} F -> {m['t']} F (of 3: {cur['ok']} -> {m['ok']}, of 6: {cur['n6']} -> {m['n6']}, "
-              f"right after a hit: {cur.get('dmg')} -> {m.get('dmg')})"
+              f"right after a hit: {dmg_txt(cur)} -> {dmg_txt(m)})"
               + ("" if same else "  * differs from the search result"), flush=True)
         acc.append((key, ch, e, m, cur))
         report.append((ch, key, cur, m, None))
@@ -821,12 +832,79 @@ def cmd_merge(a):
         f.write(f"# Merging faster plans ({jp_now()}, {os.path.basename(a.file)})\n\n")
         f.write("| Character | Key | Current plan | New plan | Result |\n|---|---|---|---|---|\n")
         for ch, key, cur, m, why in report:
-            ct = f"{cur['t']} F ({cur['ok']}/3, {cur['n6']}/6, right after a hit {cur.get('dmg')}/6)" \
+            ct = f"{cur['t']} F ({cur['ok']}/3, {cur['n6']}/6, right after a hit {dmg_txt(cur)})" \
                 if cur and cur.get("t") is not None else "-"
-            nt = f"{m['t']} F ({m['ok']}/3, {m.get('n6')}/6, right after a hit {m.get('dmg')}/6)" if m and m.get("t") is not None else "-"
+            nt = f"{m['t']} F ({m['ok']}/3, {m.get('n6')}/6, right after a hit {dmg_txt(m)})" if m and m.get("t") is not None else "-"
             f.write(f"| {ch} | {key} | {ct} | {nt} | {why or 'merged'} |\n")
     print(f"report: {rep}")
     print(f"To undo, copy {bak} over {a.lib} (the paths and dodge tables do no harm if left as they are)")
+
+
+# ---------------------------------------------------------------------------------------------
+# nominal (do not use plans that fail from the unshifted start for that character)
+
+def nominal_task(args):
+    """One (character, keys) set. Checks the plans the agent picks (normal, even health, fever) with the unshifted start; if one
+    fails, its result ("chars" etc.) is set to 0 and the plan picked next is checked. Returns (ch, [(key, plan index, field,
+    old value, plan note), ...])"""
+    rom, bios, lib_path, ch, keys = args
+    chk = _checker(rom, bios, ch, lib_path)
+    lib = chk.lib
+    c = str(chk.ch)
+    out = []
+    for key in keys:
+        plans = lib["plans"].get(key) or []
+        sc, d, sp = parse_key(key, lib["speed"])
+        modes = [("chars", {})]
+        if chk.PP.PerfectPlayer.EVEN_PLANS and sc < 32 and any("chars_even" in e for e in plans):
+            modes.append(("chars_even", {"even": True}))
+        if any("chars_fever" in e for e in plans):
+            modes.append(("chars_fever", {"fever": True}))
+        for field, mode in modes:
+            for _ in range(len(plans)):
+                ei = next((i for i, e in enumerate(plans) if not e.get("star_at") and not e.get("hurt_at")
+                           and chk.pp.char_ok(e, mode.get("even", False), mode.get("fever", False))), None)
+                if ei is None:
+                    break
+                e = plans[ei]
+                if chk.run(sc, d, sp, e, **mode)[0]:
+                    break
+                if field not in e:                # no fever result: copy the normal result and stop using it during fever only
+                    e[field] = dict(e.get("chars", {}))
+                out.append((key, ei, field, e[field][c], e.get("note", "")[:60]))
+                e[field][c] = 0
+    return ch, out
+
+
+def cmd_nominal(a):
+    from concurrent.futures import ProcessPoolExecutor
+    lib = load_lib(a.lib)
+    chars = [int(x) for x in a.chars.split(",")] if a.chars else [c for c in range(1, 13)]
+    keys = a.keys.split(",") if a.keys else sorted(lib["plans"])
+    bios = a.bios or os.path.join(os.path.dirname(a.rom), "neogeo.zip")
+    n_split = max(1, a.jobs)
+    tasks = [(a.rom, bios, a.lib, ch, keys[i::n_split]) for ch in chars for i in range(n_split)]
+    t0 = time.time()
+    changes = []
+    with ProcessPoolExecutor(a.jobs) as ex:
+        for ch, out in ex.map(nominal_task, tasks):
+            for key, ei, f, old, note in out:
+                changes.append((CHAR_ALIAS.get(ch, ch), key, ei, f, old, note))
+                print(f"character {ch} {key}: plan {ei} ({note[:40]}) fails from the unshifted start -> {f} {old} to 0", flush=True)
+    print(f"plans failing from the unshifted start: {len(changes)} ({time.time() - t0:.0f} s)")
+    if a.dry_run or not changes:
+        return
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    bak = os.path.join(BACKUP_DIR, f"tss_perfect_lib_{stamp}.json")
+    shutil.copyfile(a.lib, bak)
+    for c, key, ei, f, old, note in changes:
+        e = lib["plans"][key][ei]
+        assert e.get("note", "")[:60] == note
+        e.setdefault(f, dict(e.get("chars", {})))[str(c)] = 0
+    with open(a.lib, "w", encoding="utf-8") as fp:
+        json.dump(lib, fp, ensure_ascii=False)
+    print(f"-> {a.lib} (backup: {bak})")
 
 
 def main():
@@ -871,8 +949,15 @@ def main():
     m.add_argument("--no-dodge", action="store_true", help="do not build the dodge tables")
     m.add_argument("--dodge", default=DODGE_PATH)
     m.add_argument("--force", action="store_true", help="continue even if the ROM differs")
+    n = sub.add_parser("nominal", help="do not use plans that fail from the unshifted start for that character")
+    n.add_argument("--rom", required=True)
+    n.add_argument("--bios", default=None)
+    n.add_argument("--chars", default=None, help="character numbers (comma separated; default 1-12; 0 uses 10's results)")
+    n.add_argument("--keys", default=None, help="formation keys to check (comma separated; all if omitted)")
+    n.add_argument("--jobs", type=int, default=1)
+    n.add_argument("--dry-run", action="store_true", help="only check; do not change the library")
     a = ap.parse_args()
-    {"search": cmd_search, "show": cmd_show, "merge": cmd_merge}[a.cmd](a)
+    {"search": cmd_search, "show": cmd_show, "merge": cmd_merge, "nominal": cmd_nominal}[a.cmd](a)
 
 
 if __name__ == "__main__":
