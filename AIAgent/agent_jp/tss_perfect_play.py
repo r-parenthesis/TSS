@@ -1068,12 +1068,12 @@ class PerfectPlayer:
             self.demo_i += 1
             plans = self.lib["plans"][key]
             # うまくいかなかった編隊は、次に出すときライブラリの次の手順を使う
+            # 2P のキャラクターで使える手順だけを使う（ほかのキャラクター用に足した手順 "for_chars" などは使わない。2026-12-11）。
             # --perfect-fever / --perfect-even: その編隊として確かめた手順（chars_fever / chars_even）だけを使う
-            if self.DEMO_FEVER or self.DEMO_EVEN:
-                sc_, d_, sp_ = self.parse_key(key, self.lib["speed"])
-                fev = self.DEMO_FEVER and not self.DEMO_EVEN and self.bubble_last(sc_, sp_) > 0
-                plans = [e for e in plans if not e.get("star_at") and not e.get("hurt_at")
-                         and self.char_ok(e, self.DEMO_EVEN, fev)] or plans
+            sc_, d_, sp_ = self.parse_key(key, self.lib["speed"])
+            fev = self.DEMO_FEVER and not self.DEMO_EVEN and self.bubble_last(sc_, sp_) > 0
+            plans = [e for e in plans if not e.get("star_at") and not e.get("hurt_at")
+                     and self.char_ok(e, self.DEMO_EVEN, fev)] or plans
             entry = plans[self.fails.get(key, 0) % len(plans)]
             self._inject(key, entry)
             self.pending_start = (key, entry, s.frame)

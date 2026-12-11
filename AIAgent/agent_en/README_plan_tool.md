@@ -40,7 +40,7 @@ Character numbers are 0-12 (0 Load Ran, 1 Mackey & Pentel, 2 Arthur, 3 Yan, 4 Gr
 ### Search methods (--method)
 
 - `sim`: search with the simulator only. Finds candidate zako and times for detonation (the player waits at 3 waiting positions), turns them into shot sequences and checks them.
-  Takes about a minute per formation.
+  Takes about 3 minutes per formation (up to about 10 minutes).
 - `human`: make plans from perfects of the same formation, direction and speed in records of human play (`--records`). Traces the human's movement; if that fails, remakes the plan
   using how the human did it (zako and time of detonation, pre-shooting) as hints. `--mirror` also uses records of the other direction, mirrored.
 - `both` (default): both.
@@ -108,7 +108,8 @@ For each character and formation with a current plan (by default, formations who
      formations (fewer zako appeared than the formation has) are not used
    - `sim`: simulator search. For each of 3 waiting positions (7 with `--wide`), detonation candidates are tried earliest first,
      only up to the time that could still end earlier than the current plan (`t_max` of `tss_perfect.find_windows`), and turned
-     into shot sequences
+     into shot sequences. Up to `--windows` (default 40) candidates are tried per waiting position. The detonating zako may be hit
+     within 3, 6 or 10 frames of the window; every distinct shot sequence found this way is tried
    - `quick` is `lib` and `human` only (fast)
 3. Check the candidates the same way the agent runs them (`demo=False`, with the shot target check; the targets are recomputed
    from the character's start state), and take the earliest-ending one that meets all of the following.
@@ -118,10 +119,17 @@ For each character and formation with a current plan (by default, formations who
    - Its successes out of 6 shifted starts are at least the current plan's
    - In orb formations (when there is no orb plan), it succeeds whenever the current plan does
    - It is not hit when the detonating shot misses and the player stays at the detonation position (if the current plan is not)
+   - Its successes when started with the player right after being hit (6 starts, 0-48 frames after the hit; `perfect/hit_states.json`)
+     are not more than `--dmg-tol` (default 2) below the current plan's (since 2026-12-11; in real matches a formation often
+     comes right after the player is hit by a 1P attack)
+   `sim` candidates that end early but only lack successes from shifted starts (3 or 6) are also retried, up to `--refine`
+   (default 4) per formation, with one firing action at a time shifted by +-2 or +-4 frames or by +-$180 sideways (up to 24 plans
+   per candidate).
    The results for formations with even health (`chars_even`) and during fever (`chars_fever`) are also measured and stored in
    the plan. If the new plan fails there, the agent uses the previous plan only in that case.
 
-Speed guide (Linux, 1 core): about 20 s for formations found by `lib` alone, about 1 minute when `sim` is searched (about 2 minutes with `--wide`).
+Speed guide (Linux, 1 core): about 20 s for formations found by `lib` alone, about 3 minutes when `sim` is searched (up to about 10 minutes; about twice that with `--wide`).
+Since more candidates are searched (2026-12-11), `sim` takes about 8-9 times longer than before. Add `--windows 6 --refine 0` to get close to the old speed.
 
 ### What merge does
 

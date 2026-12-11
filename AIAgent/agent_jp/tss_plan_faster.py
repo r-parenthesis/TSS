@@ -11,7 +11,7 @@ Twinkle Star Sprites  今の手順より早くパーフェクトが決まる手�
        - 候補を、エージェントと同じ動かし方（ショットの撃ち込み先の確認あり）で確かめ、今の手順より --min-gain フレーム以上
          早く終わり、確かさ（開始を 3 通りにずらしたうちの成功数・6 通りにずらしたうちの成功数）が今の手順以上で、
          オーブ入りの編隊でも今の手順で取れるなら取れ、起爆のショットを外したときの安全さ（今の手順が安全なら）も
-         落ちない手順だけを採る
+         落ちず、被弾直後から始めたときの成功（6 通り）が今の手順より --dmg-tol 回を超えて少なくない手順だけを採る
   2. 結果のファイル（faster_….json）を、Claude Code の会話にアップロードし、「反映して」と頼む
   3. Claude Code（開発中のエージェントのあるところ）で反映する
        python tss_plan_faster.py merge faster_20261210_0130.json --rom twinspri.zip --bios neogeo.zip
@@ -46,15 +46,23 @@ BASE_STATE = os.path.join(HERE, "perfect", "base_state.tssrec")     # キャラ�
 BASE_DIR = os.path.join(HERE, "perfect", "char_bases")
 BACKUP_DIR = os.path.join(HERE, "perfect", "backup")
 DODGE_PATH = os.path.join(HERE, "perfect", "tss_dodge_profiles.json")
+HIT_STATES = os.path.join(HERE, "perfect", "hit_states.json")   # 被弾直後の自機（$105904〜$1059FF）。被弾の 0〜48 フレーム後
 FORMAT = "tss-faster-1"
-TOOL_VERSION = "2026-12-09"
+TOOL_VERSION = "2026-12-11"
 CHAR_ALIAS = {0: 10}               # tss_perfect_play.PerfectPlayer.CHAR_ALIAS と同じ
 SHIFTS = (0, 0x400, -0x400)        # キャラクターの確認（"chars"）: 開始を横にずらした 3 通り
 MIN_OK = 2                         # 3 通りのうち、これ以上成功した手順だけを使う（PerfectPlayer.CHAR_MIN_OK）
 MIN_GAIN = 6                       # 今の手順よりこのフレーム数以上早く終わる手順だけを採る
+DMG_TOL = 2                        # 被弾直後から始めたときの成功（6 通り）が、今の手順よりこの回数を超えて少ない手順は採らない
+                                   # （実戦では、1P の攻撃で被弾した直後に編隊が来ることが多い。被弾直後の自機は動きが違い、
+                                   #   手順によっては失敗する。2026-12-10 の比較で、速い手順のうち 1〜2 割がはっきり弱かった）
 SIM_HOLDS = (0xA400, 0xB400, 0xC400)          # シミュレーターの探索で自機が待つ位置（tss_perfect.HOLD_XS と同じ）
 SIM_HOLDS_WIDE = (0x9C00, 0xA400, 0xAC00, 0xB400, 0xBC00, 0xC400, 0xCC00)   # --wide のとき
-SIM_WINDOWS = 6                    # 待つ位置ごとに、ショットの並びにしてみる起爆の候補の数（早い順）
+SIM_WINDOWS = 40                   # 待つ位置ごとに、ショットの並びにしてみる起爆の候補の数（早い順）
+                                   # （2026-12-11 に 6 から増やした: キャラクター 1 の 24 編隊で、採れた候補は早い順の 26〜34 番目だった）
+SIM_DET_TOLS = (3, 6, 10)          # 起爆のザコに当たってよいフレームの幅（窓の前後）。幅ごとに違う撃ち方が決まることがあるので、すべて試す
+REFINE_CANDS = 4                   # 速いが確かさが少し足りない候補を、ショットの時刻・位置をずらして直してみる数（1 つの編隊で）
+REFINE_VARIANTS = 24               # 1 つの候補につき試す、ずらした手順の数
 # 候補にするとき、手順の中身以外（確かめた結果など）は落とす
 META = ("chars", "chars_even", "chars_fever", "for_chars", "robust", "mame", "perfect_at", "shot_targets", "found",
         "shot_targets_by_char",
@@ -147,12 +155,37 @@ class Checker:
         self.pp = PP.PerfectPlayer(lib, log=lambda *a: None)
         self.pp.agent_char = self.ch
         self._full = {}
+        self._hit = None
+        self.rom, self.bios = rom, bios
 
-    def run(self, sc, d, sp, e, dx=0, dy=0, late=False, even=False, fever=False, orb=None):
-        """戻り値 (パーフェクトで被弾なしか, 終わったフレーム)"""
+    def hit_states(self):
+        """被弾直後の自機の状態 {被弾から何フレーム後: $105904〜$1059FF のバイト列}。キャラクター 3 の被弾の記録から作ったので、
+        キャラクターで違うバイト（このキャラクターとキャラクター 3 の始めの状態で違うところ）は、このキャラクターの値のままにする"""
+        if self._hit is None:
+            doc = json.load(open(HIT_STATES, encoding="utf-8"))
+            keep = []
+            if self.ch != 3:
+                from tss_human_ref import Sim
+                h3 = Sim(self.rom, self.bios, [BASE_STATE])
+                a = bytes(self.env.start_script(self.h.base.ram, 0, 0, px=0xB400, py=0x5800, speed=9))
+                b = bytes(h3.env.start_script(h3.base.ram, 0, 0, px=0xB400, py=0x5800, speed=9))
+                keep = [i for i in range(0x5904, 0x5A00) if a[i] != b[i]]
+            self._hit = ({int(k): bytes.fromhex(v) for k, v in doc["states"].items()}, keep)
+        return self._hit
+
+    def run(self, sc, d, sp, e, dx=0, dy=0, late=False, even=False, fever=False, orb=None, hit=None):
+        """戻り値 (パーフェクトで被弾なしか, 終わったフレーム)。hit: 被弾から何フレーム後の自機で始めるか（hit_states）"""
         PP, P, env, h = self.PP, self.P, self.env, self.h
         ram = env.start_script(h.base.ram, sc, d, px=e.get("px", 0xB400) + dx, py=max(0x5000, e.get("py", 0x5800) + dy),
                                speed=sp, even=even, fever=fever, orb=orb)
+        if hit is not None:
+            states, keep = self.hit_states()
+            r = bytearray(ram)
+            kept = {i: r[i] for i in keep}
+            r[0x5904:0x5A00] = states[hit]          # 位置（$105900〜$105903）はこの手順の開始のまま
+            for i, v in kept.items():
+                r[i] = v
+            ram = bytes(r)
         regs = h.base.regs
         life0 = ram[0xD014]
         ctl = PP.make_controller(e, self.sim, demo=False, robust=True)
@@ -188,6 +221,10 @@ class Checker:
             nl = sum(self.run(sc, d, sp, e, dx=dx, late=True, **mode)[0] for dx in SHIFTS)
             n = min(n, nl)
         return n, t0
+
+    def dmg6(self, sc, d, sp, e):
+        """被弾直後（被弾の 0〜48 フレーム後の 6 通り）から始めたうちの成功数"""
+        return sum(self.run(sc, d, sp, e, hit=k)[0] for k in sorted(self.hit_states()[0]))
 
     def robust6(self, sc, d, sp, e):
         """開始を 6 通りにずらしたうちの成功数（tss_human_ref.PERTURB）"""
@@ -238,13 +275,14 @@ class Checker:
         if fever_too:
             m["fever"] = self.count(sc, d, sp, e, early=False, fever=True)[0]
         m["orb"] = {str(K): self.count(sc, d, sp, e, early=False, orb=K)[0] for K in orb_ks}
+        m["dmg"] = self.dmg6(sc, d, sp, e)
         ms = self.h.miss_safety(sc, d, sp, e) if e.get("type") == "act" else None
         if ms is not None:
             m["miss_safe"] = not ms["hurt"]
         return m
 
 
-def better(new, cur, min_gain):
+def better(new, cur, min_gain, dmg_tol=DMG_TOL):
     """新しい手順を採るか。理由の文字列（採らないとき）か None"""
     if new.get("t") is None:
         return "ずらさない開始で失敗"
@@ -259,6 +297,8 @@ def better(new, cur, min_gain):
             return f"オーブ入り（K = {K}）で取れない（今の手順は取れる）"
     if cur.get("miss_safe") and new.get("miss_safe") is False:
         return "起爆のショットを外すと、起爆の位置で被弾する（今の手順はしない）"
+    if dmg_tol is not None and "dmg" in cur and new.get("dmg", 0) < cur["dmg"] - dmg_tol:
+        return f"被弾直後から始めたうちの成功が {new.get('dmg')}/6（今は {cur['dmg']}/6）"
     return None
 
 
@@ -301,6 +341,32 @@ def cands_human(chk, refs, sc, d, sp, log):
     return out
 
 
+def refine_variants(e, limit=REFINE_VARIANTS):
+    """撃つ行動の時刻（±2・±4 フレーム）と横の位置（±$180）を 1 つずつずらした手順（generator）"""
+    acts = e.get("actions") or []
+    fires = [i for i, a in enumerate(acts) if a[3]]
+    frames = {a[0] for a in acts}
+    n = 0
+    for kind, delta in (("f", 2), ("f", -2), ("f", 4), ("f", -4), ("x", 0x180), ("x", -0x180)):
+        for i in reversed(fires):                 # 後のショット（起爆に近い）から
+            a = list(acts[i])
+            if kind == "f":
+                a[0] += delta
+                if a[0] < 1 or a[0] in frames:
+                    continue
+            else:
+                a[1] += delta
+            v = copy.deepcopy(e)
+            v["actions"] = [list(x) for x in acts]
+            v["actions"][i] = a
+            v["actions"].sort(key=lambda x: x[0])
+            v["source_note"] = e.get("source_note", "") + f"（直した: {kind} {delta:+d}）"
+            yield v
+            n += 1
+            if n >= limit:
+                return
+
+
 def cands_sim(chk, sc, d, sp, t_limit, holds, n_windows, log):
     """シミュレーターの探索。自機が待つ位置ごとに起爆の候補（t に k を倒すとパーフェクト）を探し、起爆の早い順に
     ショットの並びにする。t_limit より後の起爆は試さない（今の手順より早く終われないので）。1 つずつ返す（generator）"""
@@ -322,18 +388,21 @@ def cands_sim(chk, sc, d, sp, t_limit, holds, n_windows, log):
                 break
             tried += 1
             hold = [(0, hx, 0x5800)]
-            try:
-                plan = P.realize_planned(env, ram, base.regs, w, hold=hold, order=order)
-            except Exception:
-                plan = None
-            if not plan:
-                continue
+            plans = []
+            for tol in SIM_DET_TOLS:            # 起爆のザコに当ててよい幅（窓の前後 tol フレーム）を変えると、違う撃ち方が決まることがある。違うものはすべて試す
+                try:
+                    plan = P.realize_planned(env, ram, base.regs, w, hold=hold, order=order, det_tol=tol)
+                except Exception:
+                    plan = None
+                if plan and all(plan["actions"] != p_["actions"] for p_ in plans):
+                    plans.append(plan)
             t, k, preps, hp_k, delay = w
-            yield {"type": "act", "actions": plan["actions"], "hold": [list(h) for h in hold], "avoid": plan.get("avoid", False),
-                   "approach": plan.get("approach"), "px": hx, "py": 0x5800,
-                   "note": f"シミュレーターの探索（sim）: {k + 1} 匹目を {t} F ごろに倒して起爆、下準備 {len(preps)}、"
-                           f"撃つ {sum(1 for x in plan['actions'] if x[3])} 発",
-                   "source": "sim", "source_note": "シミュレーターの探索"}
+            for plan in plans:
+                yield {"type": "act", "actions": plan["actions"], "hold": [list(h) for h in hold], "avoid": plan.get("avoid", False),
+                       "approach": plan.get("approach"), "px": hx, "py": 0x5800,
+                       "note": f"シミュレーターの探索（sim）: {k + 1} 匹目を {t} F ごろに倒して起爆、下準備 {len(preps)}、"
+                               f"撃つ {sum(1 for x in plan['actions'] if x[3])} 発",
+                       "source": "sim", "source_note": "シミュレーターの探索"}
 
 
 # ---------------------------------------------------------------------------------------------
@@ -372,17 +441,19 @@ def search_task(args):
         res["status"] = "cur_fails"
         log(f"  今の手順が、エージェントと同じ動かし方で失敗する（開始 3 通りのうち {cur['ok']}）。探さない")
         return ch, key, res, lines
-    log(f"  今の手順: {cur['t']} F（3 通りのうち {cur['ok']}、6 通りのうち {cur['n6']}）: {cur_e.get('note', '')[:50]}")
+    log(f"  今の手順: {cur['t']} F（3 通りのうち {cur['ok']}、6 通りのうち {cur['n6']}、被弾直後 {cur.get('dmg')}/6）: "
+        f"{cur_e.get('note', '')[:50]}")
     min_gain = opt["min_gain"]
     best = [None]                    # (t, -ok, -n6, 手順, 測った結果)
     seen = set()
     n_tried = [0]
+    n_refined = [0]
 
     def t_limit():
         tb = best[0][0] if best[0] else cur["t"]
         return tb - min_gain
 
-    def consider(e):
+    def consider(e, refine=True):
         e = copy.deepcopy(e)
         try:
             e["shot_targets"] = chk.shot_targets(sc, d, sp, e)
@@ -397,15 +468,23 @@ def search_task(args):
         if t is None or t > t_limit():
             return
         m = chk.measure(key, sc, d, sp, e, fever_too, orb_ks)
-        why = better(m, cur, min_gain)
+        why = better(m, cur, min_gain, opt.get("dmg_tol", DMG_TOL))
         src = e.get("source_note", e.get("source", ""))
         if why:
             log(f"    候補（{src}）: {why}")
+            # 速いが、ずらした開始での成功だけが足りない手順は、ショットの時刻・位置を少しずつずらして直してみる
+            weak = m["ok"] < max(MIN_OK, cur["ok"]) or m.get("n6", 0) < cur.get("n6", 0)
+            if (refine and weak and e.get("type") == "act" and e.get("actions") and n_refined[0] < opt.get("refine", REFINE_CANDS)
+                    and m["t"] <= t_limit()):
+                n_refined[0] += 1
+                for v in refine_variants(e):
+                    consider(v, refine=False)
             return
         cand = (m["t"], -m["ok"], -m["n6"], e, m)
         if best[0] is None or cand[:3] < best[0][:3]:
             best[0] = cand
-            log(f"    候補（{src}）: {m['t']} F（3 通りのうち {m['ok']}、6 通りのうち {m['n6']}）← いちばん早い")
+            log(f"    候補（{src}）: {m['t']} F（3 通りのうち {m['ok']}、6 通りのうち {m['n6']}、被弾直後 {m.get('dmg')}/6）"
+                "← いちばん早い")
 
     methods = opt["methods"]
     if "lib" in methods:
@@ -491,7 +570,7 @@ def cmd_search(a):
     else:
         doc = {"format": FORMAT, "tool": TOOL_VERSION, "created": jp_now(), "rom_sha1": rom_sha1(a.rom),
                "lib_sha1": file_sha1(a.lib), "settings": {}, "checked": {}, "found": []}
-    doc["settings"] = {"min_gain": a.min_gain, "methods": a.method, "windows": a.windows, "wide": a.wide, "chars": a.chars,
+    doc["settings"] = {"min_gain": a.min_gain, "dmg_tol": a.dmg_tol, "refine": a.refine, "methods": a.method, "windows": a.windows, "wide": a.wide, "chars": a.chars,
                        "speeds": a.speeds, "records": len(expand(a.records))}
     pairs = [p for p in pairs if f"{p[0]} {p[1]}" not in doc["checked"]]
     # 今の手順のパーフェクトのフレーム（ライブラリの perfect_at）が遅い編隊から調べる（縮められる余地が大きい）
@@ -514,7 +593,7 @@ def cmd_search(a):
         if recs:
             print(f"人のプレイの記録: {len(recs)} ファイル、パーフェクトだった編隊 {sum(len(v) for v in refs_by_key.values())}"
                   "（星コインを取ったもの・欠けのある編隊のものは使わない）")
-    opt = {"min_gain": a.min_gain, "methods": methods, "holds": SIM_HOLDS_WIDE if a.wide else SIM_HOLDS, "windows": a.windows,
+    opt = {"min_gain": a.min_gain, "dmg_tol": a.dmg_tol, "refine": a.refine, "methods": methods, "holds": SIM_HOLDS_WIDE if a.wide else SIM_HOLDS, "windows": a.windows,
            "max_refs": a.max_refs}
     tasks = []
     for ch, key in pairs:
@@ -593,7 +672,9 @@ def cmd_show(a):
     for r in rows:
         c, n = r["cur"], r["new"]
         print(f"  キャラクター {r['char']:2d} {r['key']:10s} {c['t']:4d} F → {n['t']:4d} F（{r['gain']:3d} F 早い）"
-              f"  確かさ {c['ok']}/3・{c['n6']}/6 → {n['ok']}/3・{n['n6']}/6  {n['entry'].get('note', '')[:40]}")
+              f"  確かさ {c['ok']}/3・{c['n6']}/6 → {n['ok']}/3・{n['n6']}/6"
+              + (f"・被弾直後 {c['dmg']}/6 → {n['dmg']}/6" if "dmg" in c and "dmg" in n else "")
+              + f"  {n['entry'].get('note', '')[:40]}")
     if rows:
         print(f"縮んだフレームの合計 {sum(r['gain'] for r in rows)}")
 
@@ -641,13 +722,14 @@ def cmd_merge(a):
         if cur["t"] is None:
             why = None if m.get("t") is not None and m["ok"] >= MIN_OK else "新しい手順も失敗"
         else:
-            why = better(m, cur, a.min_gain)
+            why = better(m, cur, a.min_gain, a.dmg_tol)
         same = (m.get("t") == r["new"].get("t") and m.get("ok") == r["new"].get("ok"))
         if why:
             print(f"{head}: 採らない（{why}）")
             report.append((ch, key, cur, m, why))
             continue
-        print(f"{head}: {cur['t']} F → {m['t']} F（3 通りのうち {cur['ok']} → {m['ok']}、6 通りのうち {cur['n6']} → {m['n6']}）"
+        print(f"{head}: {cur['t']} F → {m['t']} F（3 通りのうち {cur['ok']} → {m['ok']}、6 通りのうち {cur['n6']} → {m['n6']}、"
+              f"被弾直後 {cur.get('dmg')} → {m.get('dmg')}）"
               + ("" if same else "  ※探したときの結果と違う"), flush=True)
         acc.append((key, ch, e, m, cur))
         report.append((ch, key, cur, m, None))
@@ -732,8 +814,9 @@ def cmd_merge(a):
         f.write(f"# 速い手順の反映（{jp_now()}、{os.path.basename(a.file)}）\n\n")
         f.write("| キャラクター | キー | 今の手順 | 新しい手順 | 結果 |\n|---|---|---|---|---|\n")
         for ch, key, cur, m, why in report:
-            ct = f"{cur['t']} F（{cur['ok']}/3・{cur['n6']}/6）" if cur and cur.get("t") is not None else "-"
-            nt = f"{m['t']} F（{m['ok']}/3・{m.get('n6')}/6）" if m and m.get("t") is not None else "-"
+            ct = f"{cur['t']} F（{cur['ok']}/3・{cur['n6']}/6・被弾直後 {cur.get('dmg')}/6）" \
+                if cur and cur.get("t") is not None else "-"
+            nt = f"{m['t']} F（{m['ok']}/3・{m.get('n6')}/6・被弾直後 {m.get('dmg')}/6）" if m and m.get("t") is not None else "-"
             f.write(f"| {ch} | {key} | {ct} | {nt} | {why or '反映'} |\n")
     print(f"報告: {rep}")
     print(f"元に戻すには、{bak} を {a.lib} に上書きしてください（通り道・かわしの表は、そのままでも害はない）")
@@ -758,6 +841,10 @@ def main():
     s.add_argument("--windows", type=int, default=SIM_WINDOWS, help="シミュレーターの探索で、待つ位置ごとに試す起爆の候補の数")
     s.add_argument("--wide", action="store_true", help="シミュレーターの探索で、自機が待つ位置を 3 か所から 7 か所に増やす（遅い）")
     s.add_argument("--min-gain", type=int, default=MIN_GAIN, help=f"これだけ以上早くなる手順だけを採る（フレーム。既定 {MIN_GAIN}）")
+    s.add_argument("--dmg-tol", type=int, default=DMG_TOL,
+                   help=f"被弾直後から始めたときの成功（6 通り）が、今の手順よりこの回数を超えて少ない手順は採らない（既定 {DMG_TOL}）")
+    s.add_argument("--refine", type=int, default=REFINE_CANDS,
+                   help=f"速いが確かさが少し足りない候補を、ショットをずらして直してみる数（1 つの編隊で。0 で直さない。既定 {REFINE_CANDS}）")
     s.add_argument("--order", choices=("slow", "lib"), default="slow", help="slow: 今の手順が遅い編隊から（既定）")
     s.add_argument("--limit", type=int, default=0, help="調べる組の数の上限")
     s.add_argument("--hours", type=float, default=0, help="この時間（時間）で新しい組を始めるのをやめる")
@@ -771,6 +858,7 @@ def main():
     m.add_argument("--bios", default=None)
     m.add_argument("--chars", default=None, help="このキャラクターの分だけ反映する")
     m.add_argument("--min-gain", type=int, default=MIN_GAIN)
+    m.add_argument("--dmg-tol", type=int, default=DMG_TOL, help="被弾直後から始めたときの成功が、今の手順よりこの回数を超えて少ない手順は採らない")
     m.add_argument("--dry-run", action="store_true", help="確かめるだけで、ライブラリは変えない")
     m.add_argument("--no-paths", action="store_true", help="自機の通り道を作り直さない")
     m.add_argument("--no-dodge", action="store_true", help="かわしてよい時刻の表を作らない")

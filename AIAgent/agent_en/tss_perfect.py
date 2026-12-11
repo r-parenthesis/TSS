@@ -1176,9 +1176,11 @@ def _perfect_frame(env: Env, ram, regs, acts, hold, star_at, frames=900):
 PRE_WINDOW = None     # how many frames before the destroy time to allow shots into the detonating zako (None: any time)
 
 
-def realize_planned(env: Env, ram, regs, window, hold=None, star=False, pop_order=(), order=None, log=None, steer=()):
+def realize_planned(env: Env, ram, regs, window, hold=None, star=False, pop_order=(), order=None, log=None, steer=(),
+                    det_tol=3, lookahead=90):
     """Turn a stage A' window into a shot sequence with plan_shots, run to the end and check for a perfect.
-    Returns: plan dict (None if none)"""
+    det_tol: how many frames before/after the window's t the detonating zako may be hit (tss_plan_faster.py widens it when no shot fits).
+    lookahead: plan_shots' frame range for finding one shot. Returns: plan dict (None if none)"""
     t, k, preps, hp_k, delay = window
     star_at = 1 if star else None
     goals = []
@@ -1194,12 +1196,12 @@ def realize_planned(env: Env, ram, regs, window, hold=None, star=False, pop_orde
     # shots into the detonating zako may be early (easy to hit while the zako comes down from above, and do not overlap the luring timing)
     pre_from = 1 if PRE_WINDOW is None else max(1, t - PRE_WINDOW)
     goals += [(k, "dmg", pre_from, None, 0)] * (hp_k - 1)
-    goals.append((k, "dmg", max(1, t - 50), (t - 3, t + 3), 1))
+    goals.append((k, "dmg", max(1, t - 50), (t - det_tol, t + det_tol), 1))
     if delay:
         for j, a in preps:
             n_ = 1 if a == 0 else a
             goals += [(j, "pop" if a == 0 else "dmg", t - 10, (t + 1, t + delay + 3), 2)] * n_
-    acts = plan_shots(env, ram, regs, goals, order, hold=hold, star_at=star_at, log=log, steer=steer)
+    acts = plan_shots(env, ram, regs, goals, order, hold=hold, star_at=star_at, log=log, steer=steer, lookahead=lookahead)
     if acts is None:
         return None
     ctl = PlanController(env.sim, acts, hold, star_at)

@@ -1171,9 +1171,11 @@ def _perfect_frame(env: Env, ram, regs, acts, hold, star_at, frames=900):
 PRE_WINDOW = None     # 起爆するザコへの撃ち込みを、倒す時刻の何フレーム前から許すか（None: いつでも）
 
 
-def realize_planned(env: Env, ram, regs, window, hold=None, star=False, pop_order=(), order=None, log=None, steer=()):
+def realize_planned(env: Env, ram, regs, window, hold=None, star=False, pop_order=(), order=None, log=None, steer=(),
+                    det_tol=3, lookahead=90):
     """段階 A' の窓を、plan_shots でショットの並びにして、最後まで流してパーフェクトか確かめる。
-    戻り値: plan の dict（なければ None）"""
+    det_tol: 起爆のザコに当たってよいフレームの幅（窓の t の前後。tss_plan_faster.py は当てられないとき広げて試す）。
+    lookahead: plan_shots の、1 発を探すフレームの幅。戻り値: plan の dict（なければ None）"""
     t, k, preps, hp_k, delay = window
     star_at = 1 if star else None
     goals = []
@@ -1189,12 +1191,12 @@ def realize_planned(env: Env, ram, regs, window, hold=None, star=False, pop_orde
     # 起爆するザコへの撃ち込みは早くてよい（ザコが上から降りてくる間なら当てやすく、誘導の判定の時刻とも重ならない）
     pre_from = 1 if PRE_WINDOW is None else max(1, t - PRE_WINDOW)
     goals += [(k, "dmg", pre_from, None, 0)] * (hp_k - 1)
-    goals.append((k, "dmg", max(1, t - 50), (t - 3, t + 3), 1))
+    goals.append((k, "dmg", max(1, t - 50), (t - det_tol, t + det_tol), 1))
     if delay:
         for j, a in preps:
             n_ = 1 if a == 0 else a
             goals += [(j, "pop" if a == 0 else "dmg", t - 10, (t + 1, t + delay + 3), 2)] * n_
-    acts = plan_shots(env, ram, regs, goals, order, hold=hold, star_at=star_at, log=log, steer=steer)
+    acts = plan_shots(env, ram, regs, goals, order, hold=hold, star_at=star_at, log=log, steer=steer, lookahead=lookahead)
     if acts is None:
         return None
     ctl = PlanController(env.sim, acts, hold, star_at)

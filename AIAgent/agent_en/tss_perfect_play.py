@@ -1073,12 +1073,12 @@ class PerfectPlayer:
             self.demo_i += 1
             plans = self.lib["plans"][key]
             # for formations that did not work, use the next plan in the library next time
+            # use only plans the 2P character can use (not plans added for other characters, "for_chars", etc. 2026-12-11).
             # --perfect-fever / --perfect-even: use only plans checked as such formations (chars_fever / chars_even)
-            if self.DEMO_FEVER or self.DEMO_EVEN:
-                sc_, d_, sp_ = self.parse_key(key, self.lib["speed"])
-                fev = self.DEMO_FEVER and not self.DEMO_EVEN and self.bubble_last(sc_, sp_) > 0
-                plans = [e for e in plans if not e.get("star_at") and not e.get("hurt_at")
-                         and self.char_ok(e, self.DEMO_EVEN, fev)] or plans
+            sc_, d_, sp_ = self.parse_key(key, self.lib["speed"])
+            fev = self.DEMO_FEVER and not self.DEMO_EVEN and self.bubble_last(sc_, sp_) > 0
+            plans = [e for e in plans if not e.get("star_at") and not e.get("hurt_at")
+                     and self.char_ok(e, self.DEMO_EVEN, fev)] or plans
             entry = plans[self.fails.get(key, 0) % len(plans)]
             self._inject(key, entry)
             self.pending_start = (key, entry, s.frame)

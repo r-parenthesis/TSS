@@ -13,7 +13,8 @@ into the agent under development
        - check the candidates the same way the agent runs them (with the shot target check) and keep only plans that end at
          least --min-gain frames earlier than the current plan, whose robustness (successes out of 3 and out of 6 shifted
          starts) is at least the current plan's, that get orb formations whenever the current plan does, and whose safety when
-         the detonating shot misses does not get worse (if the current plan is safe)
+         the detonating shot misses does not get worse (if the current plan is safe), and whose successes when started right
+         after being hit (6 starts) are not more than --dmg-tol below the current plan's
   2. Upload the result file (faster_....json) to the Claude Code conversation and ask it to merge the plans
   3. Merge in Claude Code (where the agent under development is)
        python tss_plan_faster.py merge faster_20261210_0130.json --rom twinspri.zip --bios neogeo.zip
@@ -48,15 +49,24 @@ BASE_STATE = os.path.join(HERE, "perfect", "base_state.tssrec")     # character 
 BASE_DIR = os.path.join(HERE, "perfect", "char_bases")
 BACKUP_DIR = os.path.join(HERE, "perfect", "backup")
 DODGE_PATH = os.path.join(HERE, "perfect", "tss_dodge_profiles.json")
+HIT_STATES = os.path.join(HERE, "perfect", "hit_states.json")   # the player right after being hit ($105904-$1059FF), 0-48 frames after the hit
 FORMAT = "tss-faster-1"
-TOOL_VERSION = "2026-12-09"
+TOOL_VERSION = "2026-12-11"
 CHAR_ALIAS = {0: 10}               # same as tss_perfect_play.PerfectPlayer.CHAR_ALIAS
 SHIFTS = (0, 0x400, -0x400)        # character check ("chars"): 3 starts shifted sideways
 MIN_OK = 2                         # only plans with at least this many successes out of 3 are used (PerfectPlayer.CHAR_MIN_OK)
 MIN_GAIN = 6                       # only plans that end at least this many frames earlier than the current plan are taken
+DMG_TOL = 2                        # plans whose successes when started right after being hit (6 starts) are more than this below the
+                                   # current plan's are not taken (in a real match, a formation often comes right after the player is hit
+                                   #   by a 1P attack. The player moves differently right after a hit, and some plans fail. In the
+                                   #   2026-12-10 comparison, 10-20% of the faster plans were clearly weaker)
 SIM_HOLDS = (0xA400, 0xB400, 0xC400)          # where the player waits in the simulator search (same as tss_perfect.HOLD_XS)
 SIM_HOLDS_WIDE = (0x9C00, 0xA400, 0xAC00, 0xB400, 0xBC00, 0xC400, 0xCC00)   # with --wide
-SIM_WINDOWS = 6                    # detonation candidates turned into shot sequences per waiting position (earliest first)
+SIM_WINDOWS = 40                   # detonation candidates turned into shot sequences per waiting position (earliest first)
+                                   # (raised from 6 on 2026-12-11: for 24 character-1 formations the usable ones were ranked 26th-34th)
+SIM_DET_TOLS = (3, 6, 10)          # frames before/after the window in which the detonating zako may be hit; each can give different shots, so all are tried
+REFINE_CANDS = 4                   # fast candidates slightly short on robustness to try fixing by shifting shot times/positions (per formation)
+REFINE_VARIANTS = 24               # shifted plans tried per candidate
 # when making candidates, everything but the plan itself (check results etc.) is dropped
 META = ("chars", "chars_even", "chars_fever", "for_chars", "robust", "mame", "perfect_at", "shot_targets", "found",
         "shot_targets_by_char",
@@ -149,12 +159,39 @@ class Checker:
         self.pp = PP.PerfectPlayer(lib, log=lambda *a: None)
         self.pp.agent_char = self.ch
         self._full = {}
+        self._hit = None
+        self.rom, self.bios = rom, bios
 
-    def run(self, sc, d, sp, e, dx=0, dy=0, late=False, even=False, fever=False, orb=None):
-        """Returns (perfect without being hit, frame where it ended)"""
+    def hit_states(self):
+        """The player right after being hit {frames after the hit: bytes of $105904-$1059FF}. Made from a hit recorded with
+        character 3, so bytes that differ by character (where this character's and character 3's start states differ) keep this
+        character's values"""
+        if self._hit is None:
+            doc = json.load(open(HIT_STATES, encoding="utf-8"))
+            keep = []
+            if self.ch != 3:
+                from tss_human_ref import Sim
+                h3 = Sim(self.rom, self.bios, [BASE_STATE])
+                a = bytes(self.env.start_script(self.h.base.ram, 0, 0, px=0xB400, py=0x5800, speed=9))
+                b = bytes(h3.env.start_script(h3.base.ram, 0, 0, px=0xB400, py=0x5800, speed=9))
+                keep = [i for i in range(0x5904, 0x5A00) if a[i] != b[i]]
+            self._hit = ({int(k): bytes.fromhex(v) for k, v in doc["states"].items()}, keep)
+        return self._hit
+
+    def run(self, sc, d, sp, e, dx=0, dy=0, late=False, even=False, fever=False, orb=None, hit=None):
+        """Returns (perfect without being hit, frame where it ended). hit: start with the player this many frames after a hit
+        (hit_states)"""
         PP, P, env, h = self.PP, self.P, self.env, self.h
         ram = env.start_script(h.base.ram, sc, d, px=e.get("px", 0xB400) + dx, py=max(0x5000, e.get("py", 0x5800) + dy),
                                speed=sp, even=even, fever=fever, orb=orb)
+        if hit is not None:
+            states, keep = self.hit_states()
+            r = bytearray(ram)
+            kept = {i: r[i] for i in keep}
+            r[0x5904:0x5A00] = states[hit]          # the position ($105900-$105903) stays at this plan's start
+            for i, v in kept.items():
+                r[i] = v
+            ram = bytes(r)
         regs = h.base.regs
         life0 = ram[0xD014]
         ctl = PP.make_controller(e, self.sim, demo=False, robust=True)
@@ -190,6 +227,10 @@ class Checker:
             nl = sum(self.run(sc, d, sp, e, dx=dx, late=True, **mode)[0] for dx in SHIFTS)
             n = min(n, nl)
         return n, t0
+
+    def dmg6(self, sc, d, sp, e):
+        """Successes out of 6 starts right after being hit (0-48 frames after the hit)"""
+        return sum(self.run(sc, d, sp, e, hit=k)[0] for k in sorted(self.hit_states()[0]))
 
     def robust6(self, sc, d, sp, e):
         """Successes out of 6 shifted starts (tss_human_ref.PERTURB)"""
@@ -240,13 +281,14 @@ class Checker:
         if fever_too:
             m["fever"] = self.count(sc, d, sp, e, early=False, fever=True)[0]
         m["orb"] = {str(K): self.count(sc, d, sp, e, early=False, orb=K)[0] for K in orb_ks}
+        m["dmg"] = self.dmg6(sc, d, sp, e)
         ms = self.h.miss_safety(sc, d, sp, e) if e.get("type") == "act" else None
         if ms is not None:
             m["miss_safe"] = not ms["hurt"]
         return m
 
 
-def better(new, cur, min_gain):
+def better(new, cur, min_gain, dmg_tol=DMG_TOL):
     """Whether to take the new plan. A reason string (when not taken) or None"""
     if new.get("t") is None:
         return "fails from the unshifted start"
@@ -261,6 +303,8 @@ def better(new, cur, min_gain):
             return f"fails with an orb (K = {K}) (the current plan succeeds)"
     if cur.get("miss_safe") and new.get("miss_safe") is False:
         return "if the detonating shot misses, the player is hit at the detonation position (not with the current plan)"
+    if dmg_tol is not None and "dmg" in cur and new.get("dmg", 0) < cur["dmg"] - dmg_tol:
+        return f"{new.get('dmg')}/6 successes when started right after being hit (now {cur['dmg']}/6)"
     return None
 
 
@@ -303,6 +347,32 @@ def cands_human(chk, refs, sc, d, sp, log):
     return out
 
 
+def refine_variants(e, limit=REFINE_VARIANTS):
+    """Plans with one firing action shifted in time (+-2, +-4 frames) or horizontally (+-$180) (generator)"""
+    acts = e.get("actions") or []
+    fires = [i for i, a in enumerate(acts) if a[3]]
+    frames = {a[0] for a in acts}
+    n = 0
+    for kind, delta in (("f", 2), ("f", -2), ("f", 4), ("f", -4), ("x", 0x180), ("x", -0x180)):
+        for i in reversed(fires):                 # later shots (closer to the detonation) first
+            a = list(acts[i])
+            if kind == "f":
+                a[0] += delta
+                if a[0] < 1 or a[0] in frames:
+                    continue
+            else:
+                a[1] += delta
+            v = copy.deepcopy(e)
+            v["actions"] = [list(x) for x in acts]
+            v["actions"][i] = a
+            v["actions"].sort(key=lambda x: x[0])
+            v["source_note"] = e.get("source_note", "") + f" (fixed: {kind} {delta:+d})"
+            yield v
+            n += 1
+            if n >= limit:
+                return
+
+
 def cands_sim(chk, sc, d, sp, t_limit, holds, n_windows, log):
     """Simulator search. For each waiting position, find detonation candidates (destroying k at t gives a perfect) and turn
     them into shot sequences, earliest detonation first. Detonations after t_limit are not tried (they cannot end earlier than
@@ -325,18 +395,21 @@ def cands_sim(chk, sc, d, sp, t_limit, holds, n_windows, log):
                 break
             tried += 1
             hold = [(0, hx, 0x5800)]
-            try:
-                plan = P.realize_planned(env, ram, base.regs, w, hold=hold, order=order)
-            except Exception:
-                plan = None
-            if not plan:
-                continue
+            plans = []
+            for tol in SIM_DET_TOLS:            # a different hit width for the detonating zako (tol frames around the window) can give different shots; try every distinct one
+                try:
+                    plan = P.realize_planned(env, ram, base.regs, w, hold=hold, order=order, det_tol=tol)
+                except Exception:
+                    plan = None
+                if plan and all(plan["actions"] != p_["actions"] for p_ in plans):
+                    plans.append(plan)
             t, k, preps, hp_k, delay = w
-            yield {"type": "act", "actions": plan["actions"], "hold": [list(h) for h in hold], "avoid": plan.get("avoid", False),
-                   "approach": plan.get("approach"), "px": hx, "py": 0x5800,
-                   "note": f"simulator search (sim): detonate by destroying zako #{k + 1} around {t} F, {len(preps)} preparations, "
-                           f"{sum(1 for x in plan['actions'] if x[3])} shots",
-                   "source": "sim", "source_note": "simulator search"}
+            for plan in plans:
+                yield {"type": "act", "actions": plan["actions"], "hold": [list(h) for h in hold], "avoid": plan.get("avoid", False),
+                       "approach": plan.get("approach"), "px": hx, "py": 0x5800,
+                       "note": f"simulator search (sim): detonate by destroying zako #{k + 1} around {t} F, {len(preps)} preparations, "
+                               f"{sum(1 for x in plan['actions'] if x[3])} shots",
+                       "source": "sim", "source_note": "simulator search"}
 
 
 # ---------------------------------------------------------------------------------------------
@@ -375,17 +448,19 @@ def search_task(args):
         res["status"] = "cur_fails"
         log(f"  the current plan fails when run as in the agent ({cur['ok']} of 3 starts). Not searched")
         return ch, key, res, lines
-    log(f"  current plan: {cur['t']} F ({cur['ok']} of 3, {cur['n6']} of 6): {cur_e.get('note', '')[:50]}")
+    log(f"  current plan: {cur['t']} F ({cur['ok']} of 3, {cur['n6']} of 6, right after a hit {cur.get('dmg')}/6): "
+        f"{cur_e.get('note', '')[:50]}")
     min_gain = opt["min_gain"]
     best = [None]                    # (t, -ok, -n6, plan, measurements)
     seen = set()
     n_tried = [0]
+    n_refined = [0]
 
     def t_limit():
         tb = best[0][0] if best[0] else cur["t"]
         return tb - min_gain
 
-    def consider(e):
+    def consider(e, refine=True):
         e = copy.deepcopy(e)
         try:
             e["shot_targets"] = chk.shot_targets(sc, d, sp, e)
@@ -400,15 +475,23 @@ def search_task(args):
         if t is None or t > t_limit():
             return
         m = chk.measure(key, sc, d, sp, e, fever_too, orb_ks)
-        why = better(m, cur, min_gain)
+        why = better(m, cur, min_gain, opt.get("dmg_tol", DMG_TOL))
         src = e.get("source_note", e.get("source", ""))
         if why:
             log(f"    candidate ({src}): {why}")
+            # a fast plan that only lacks successes from shifted starts: try shifting its shot times/positions a little
+            weak = m["ok"] < max(MIN_OK, cur["ok"]) or m.get("n6", 0) < cur.get("n6", 0)
+            if (refine and weak and e.get("type") == "act" and e.get("actions") and n_refined[0] < opt.get("refine", REFINE_CANDS)
+                    and m["t"] <= t_limit()):
+                n_refined[0] += 1
+                for v in refine_variants(e):
+                    consider(v, refine=False)
             return
         cand = (m["t"], -m["ok"], -m["n6"], e, m)
         if best[0] is None or cand[:3] < best[0][:3]:
             best[0] = cand
-            log(f"    candidate ({src}): {m['t']} F ({m['ok']} of 3, {m['n6']} of 6) <- fastest so far")
+            log(f"    candidate ({src}): {m['t']} F ({m['ok']} of 3, {m['n6']} of 6, right after a hit {m.get('dmg')}/6)"
+                " <- fastest so far")
 
     methods = opt["methods"]
     if "lib" in methods:
@@ -494,7 +577,7 @@ def cmd_search(a):
     else:
         doc = {"format": FORMAT, "tool": TOOL_VERSION, "created": jp_now(), "rom_sha1": rom_sha1(a.rom),
                "lib_sha1": file_sha1(a.lib), "settings": {}, "checked": {}, "found": []}
-    doc["settings"] = {"min_gain": a.min_gain, "methods": a.method, "windows": a.windows, "wide": a.wide, "chars": a.chars,
+    doc["settings"] = {"min_gain": a.min_gain, "dmg_tol": a.dmg_tol, "refine": a.refine, "methods": a.method, "windows": a.windows, "wide": a.wide, "chars": a.chars,
                        "speeds": a.speeds, "records": len(expand(a.records))}
     pairs = [p for p in pairs if f"{p[0]} {p[1]}" not in doc["checked"]]
     # check formations whose current perfect frame (perfect_at in the library) is late first (more room to shorten)
@@ -517,7 +600,7 @@ def cmd_search(a):
         if recs:
             print(f"human play records: {len(recs)} files, {sum(len(v) for v in refs_by_key.values())} perfect formations"
                   " (those where the star coin was taken or the formation was incomplete are not used)")
-    opt = {"min_gain": a.min_gain, "methods": methods, "holds": SIM_HOLDS_WIDE if a.wide else SIM_HOLDS, "windows": a.windows,
+    opt = {"min_gain": a.min_gain, "dmg_tol": a.dmg_tol, "refine": a.refine, "methods": methods, "holds": SIM_HOLDS_WIDE if a.wide else SIM_HOLDS, "windows": a.windows,
            "max_refs": a.max_refs}
     tasks = []
     for ch, key in pairs:
@@ -596,7 +679,9 @@ def cmd_show(a):
     for r in rows:
         c, n = r["cur"], r["new"]
         print(f"  character {r['char']:2d} {r['key']:10s} {c['t']:4d} F -> {n['t']:4d} F ({r['gain']:3d} F earlier)"
-              f"  robustness {c['ok']}/3, {c['n6']}/6 -> {n['ok']}/3, {n['n6']}/6  {n['entry'].get('note', '')[:40]}")
+              f"  robustness {c['ok']}/3, {c['n6']}/6 -> {n['ok']}/3, {n['n6']}/6"
+              + (f", right after a hit {c['dmg']}/6 -> {n['dmg']}/6" if "dmg" in c and "dmg" in n else "")
+              + f"  {n['entry'].get('note', '')[:40]}")
     if rows:
         print(f"total frames saved {sum(r['gain'] for r in rows)}")
 
@@ -644,13 +729,14 @@ def cmd_merge(a):
         if cur["t"] is None:
             why = None if m.get("t") is not None and m["ok"] >= MIN_OK else "the new plan fails too"
         else:
-            why = better(m, cur, a.min_gain)
+            why = better(m, cur, a.min_gain, a.dmg_tol)
         same = (m.get("t") == r["new"].get("t") and m.get("ok") == r["new"].get("ok"))
         if why:
             print(f"{head}: not taken ({why})")
             report.append((ch, key, cur, m, why))
             continue
-        print(f"{head}: {cur['t']} F -> {m['t']} F (of 3: {cur['ok']} -> {m['ok']}, of 6: {cur['n6']} -> {m['n6']})"
+        print(f"{head}: {cur['t']} F -> {m['t']} F (of 3: {cur['ok']} -> {m['ok']}, of 6: {cur['n6']} -> {m['n6']}, "
+              f"right after a hit: {cur.get('dmg')} -> {m.get('dmg')})"
               + ("" if same else "  * differs from the search result"), flush=True)
         acc.append((key, ch, e, m, cur))
         report.append((ch, key, cur, m, None))
@@ -735,8 +821,9 @@ def cmd_merge(a):
         f.write(f"# Merging faster plans ({jp_now()}, {os.path.basename(a.file)})\n\n")
         f.write("| Character | Key | Current plan | New plan | Result |\n|---|---|---|---|---|\n")
         for ch, key, cur, m, why in report:
-            ct = f"{cur['t']} F ({cur['ok']}/3, {cur['n6']}/6)" if cur and cur.get("t") is not None else "-"
-            nt = f"{m['t']} F ({m['ok']}/3, {m.get('n6')}/6)" if m and m.get("t") is not None else "-"
+            ct = f"{cur['t']} F ({cur['ok']}/3, {cur['n6']}/6, right after a hit {cur.get('dmg')}/6)" \
+                if cur and cur.get("t") is not None else "-"
+            nt = f"{m['t']} F ({m['ok']}/3, {m.get('n6')}/6, right after a hit {m.get('dmg')}/6)" if m and m.get("t") is not None else "-"
             f.write(f"| {ch} | {key} | {ct} | {nt} | {why or 'merged'} |\n")
     print(f"report: {rep}")
     print(f"To undo, copy {bak} over {a.lib} (the paths and dodge tables do no harm if left as they are)")
@@ -761,6 +848,10 @@ def main():
     s.add_argument("--windows", type=int, default=SIM_WINDOWS, help="detonation candidates tried per waiting position in the simulator search")
     s.add_argument("--wide", action="store_true", help="use 7 waiting positions instead of 3 in the simulator search (slower)")
     s.add_argument("--min-gain", type=int, default=MIN_GAIN, help=f"take only plans at least this much earlier (frames; default {MIN_GAIN})")
+    s.add_argument("--dmg-tol", type=int, default=DMG_TOL,
+                   help=f"do not take plans whose successes started right after a hit (6 starts) are more than this below the current plan's (default {DMG_TOL})")
+    s.add_argument("--refine", type=int, default=REFINE_CANDS,
+                   help=f"fast candidates slightly short on robustness to try fixing by shifting shots (per formation; 0: none; default {REFINE_CANDS})")
     s.add_argument("--order", choices=("slow", "lib"), default="slow", help="slow: formations whose current plan is slow first (default)")
     s.add_argument("--limit", type=int, default=0, help="maximum number of pairs to check")
     s.add_argument("--hours", type=float, default=0, help="stop starting new pairs after this many hours")
@@ -774,6 +865,7 @@ def main():
     m.add_argument("--bios", default=None)
     m.add_argument("--chars", default=None, help="merge only the plans for these characters")
     m.add_argument("--min-gain", type=int, default=MIN_GAIN)
+    m.add_argument("--dmg-tol", type=int, default=DMG_TOL, help="do not take plans whose successes started right after a hit are more than this below the current plan's")
     m.add_argument("--dry-run", action="store_true", help="only check; do not change the library")
     m.add_argument("--no-paths", action="store_true", help="do not rebuild the player paths")
     m.add_argument("--no-dodge", action="store_true", help="do not build the dodge tables")
