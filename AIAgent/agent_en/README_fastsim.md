@@ -52,6 +52,45 @@ does not give a working agent (`tss_speeds.py` and others are missing).
    `--sim unicorn` uses the previous version, `--sim fast` uses only the fast version (error if missing).
    If you use only the fast version, unicorn does not need to be installed.
 
+## Using it on Linux
+
+The fast version in the agent package (zip) is only the Windows `.pyd`. On Linux, build it once from the included source
+(`fastsim_src`). The agent also starts without the fast version, but then the lookahead uses the unicorn version
+(`pip install unicorn` is needed), which is 4-5 times slower.
+
+1. Install what the build needs (gcc and the Python development headers). For example, on Debian or Ubuntu:
+   `sudo apt install build-essential python3-dev`.
+
+2. Build it in the same folder as `tss_p2_agent.py`.
+
+   ```
+   python3 setup_fastsim.py build_ext --inplace
+   ```
+
+   This makes a file such as `_tss_fastsim.cpython-313-x86_64-linux-gnu.so` (the name depends on the Python version).
+   Rebuild it when you change the Python version.
+
+3. Check that it works.
+
+   ```
+   python3 check_fastsim.py --rom twinspri.zip --bios neogeo.zip
+   ```
+
+   If `OK` is shown at the end, it works correctly (it checks the same things as step 2 for Windows).
+
+4. Start the agent. If `[agent] lookahead: tss_fastsim.FastSim` is shown at startup, the fast version is in use.
+
+   ```
+   python3 tss_p2_agent.py --rom twinspri.zip --bios neogeo.zip --workers 3
+   ```
+
+   The `.bat` files (`plan_tool.bat`, `search_failures.bat`, `search_faster.bat`) are for Windows. On Linux, run the
+   `python` commands written in them directly (for example `python3 tss_plan_faster.py ...`).
+
+Checked (2026-12-11, folder unpacked from the 1.3.1 zip, Linux, Python 3.13): the build works and `check_fastsim.py` shows `OK`
+(0.65 ms per lookahead). Connected to MAME for 150 seconds (character 4, demo of 8/0@19 and 8/1@19), it ran with the fast
+version: 16/16 perfects, no errors.
+
 ## Building it yourself
 
 - Linux / macOS: `python3 setup_fastsim.py build_ext --inplace`
