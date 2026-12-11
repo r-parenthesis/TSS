@@ -788,7 +788,9 @@ After adding plans to the library, run it again (only plans without `shot_target
   they were added as `shot_targets_by_char` (`{"<character>": [...]}`). At run time, the agent's own character's list is used if there is one.
   In formations with even health and during fever, however, character 3's targets (`shot_targets`) are used (2026-12-11;
   `shot_targets_by_char` were found from the start of normal formations and do not fit these formations, whose zako appear in a
-  different order, so many plans failed from the unshifted start; `tss_perfect_play.shot_char`).
+  different order, so many plans failed from the unshifted start; `tss_perfect_play.shot_char`). The same goes for orb formations
+  (2026-12-11; shots do not affect the zako that became the orb, so the targets shift and 318 cases failed in the simulator.
+  The 20 cases left after the fix were added to `orb_fail`).
 - For the plans the agent picks first (938 keys), the successes from the unshifted start, summed over all characters but 3, went from 10,876 to 11,161
   (the 3 places that got worse — 22/1@13 for character 8, 5/0@14 and 21/1@17 for character 11 — keep character 3's shot targets).
 
@@ -1779,7 +1781,10 @@ Number of (key, K) with no usable plan in an orb formation (of the 3328 cases wh
 | Plus human record 023723 | 3 | 4 | 4 | 2 | 3 | 3 | 2 | 2 | 2 | 3 | 2 | 2 |
 | Plus human record 024438 | 3 | 3 | 2 | 2 | 3 | 2 | 1 | 2 | 1 | 2 | 1 | 1 |
 | Plus time-scaled 024438 plans for 29/1@19 and @20 | 1 | 1 | 1 | 1 | 1 | 1 | 0 | 1 | 0 | 1 | 0 | 0 |
-| Plus characters 3 and 0 human records 030741 and 031809 (this version) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| Plus characters 3 and 0 human records 030741 and 031809 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| Rechecked on 2026-12-11; the 20 cases where the normal plan fails added to `orb_fail` | 0 | 8 | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 8 | 1 |
+| Plus human record 20261212_024836 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 1 |
+| Plus human record 20261212_031522 (this version) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 
 61 cases remain (31 with K = 0, 16 with K = 3, 9 with K = 1, 5 with K = 2; formation 29: 19, 21: 8, 4: 6, 5: 5, ...); they are listed at
 the end of `orb_fail_list.md` (Japanese only). Character 11 went up because many of its plans succeeded only thanks to the blast of the
@@ -1916,6 +1921,25 @@ and frame. For F5123, a shot at frame 214-217 makes it perfect in the character 
 every character but 5 in the all-character check (nothing was found for F15560). With this and the character 3 plans, 29/1@18 is filled
 for all characters, and no orb formation case is left without a plan (1286 plans for 1046 cases). MAME (2P is character 3): 29/1@18
 HOSHI 1 with the added shot was 3/3 perfect.
+
+**Human record 20261212_024836 (2026-12-12; 1P side, practice menu BLOK, characters 1, 2 and 11)**: practice, with HOSHI set and with
+the matching character, of 15 of the 20 cases added to `orb_fail` on 2026-12-11. Of 76 orb formations on the 1P side, 59 were perfect
+(the one where the ☆ coin was taken was not used as a model; there were no perfects of incomplete formations). The other 58 were traced
+from the human's character's start state with the orb (K = HOSHI − 1) into 56 plans; where the opposite direction had a case with no plan,
+the mirrored plan was added too, and all were checked for every character with the orb. Plans were picked to fill the characters with no
+usable plan: 16 plans were added (10/1@17 HOSHI 2 is the mirror of a 10/0@17 plan), filling the 15 cases plus 10/1@17 HOSHI 2. In the
+all-character recheck, no picked plan fails, and 4 cases have no plan: 13/1 HOSHI 2, 26/1@12 HOSHI 4 and 29/1@16 HOSHI 3 for character 11,
+and 4/0@12 HOSHI 1 for character 12 (1302 plans for 1055 cases; listed at the end of `orb_fail_list.md`, Japanese only).
+
+**Human record 20261212_031522 (2026-12-12; 1P side, practice menu BLOK, characters 11 and 12)**: practice of the 4 remaining cases.
+Of 61 orb formations on the 1P side, 32 were perfect (the one where the ☆ coin was taken was not used; no perfects of incomplete
+formations). All other 31 were traced into plans; after the all-character check, 4 plans were added. No orb formation case is left
+without a plan for any character (1306 plans for 1056 cases).
+
+MAME (modified trainer ROM, practice menu BLOK with NOFEVER 1, 2P is the agent fixed to the character): the 20 plans added from the two
+records, 3 tries each, gave 21/24 for character 1, 9/9 for 2, 24/24 for 11 and 3/3 for 12. The miss, 12/0@16 HOSHI 2 (character 1), was a
+plan (F3979 of record 024836) that is 3/3 in the simulator but left one zako at frame 274 all three times in MAME; it was replaced by the
+F5008 plan from the same record (3/3 in MAME). After the replacement: 60/60.
 
 
 ## Evaluating candidates in C, with a time limit (2026-12-08)

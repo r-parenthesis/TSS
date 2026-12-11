@@ -190,7 +190,7 @@ class Checker:
         life0 = ram[0xD014]
         ctl = PP.make_controller(e, self.sim, demo=False, robust=True)
         ns = types.SimpleNamespace(zorder=[], zorder_seen=set(), st_used=set(), SHOT_CHECK=True, agent_char=self.ch,
-                                   cur_even=even, cur_fever=fever and not even,
+                                   cur_even=even, cur_fever=fever and not even, cur_orb=orb is not None and not even,
                                    log=lambda m: None)
         sim = self.sim
 

@@ -271,9 +271,11 @@ def entry_shot_targets(entry, char=None):
 def shot_char(pp):
     """The character used for the shot targets (entry_shot_targets). In formations with even health and during fever, character
     3's shot_targets are used (None). shot_targets_by_char were made from the start of normal formations and do not fit these
-    formations, whose zako appear in a different order; many plans failed from the unshifted start (2026-12-11).
+    formations, whose zako appear in a different order; many plans failed from the unshifted start (2026-12-11). The same goes
+    for orb formations (cur_orb: shots do not affect the zako that became the orb, so the targets shift; 318 cases failed in
+    the simulator, and 304 of them succeed with character 3's shot_targets. 2026-12-11).
     pp: PerfectPlayer (or something with the same attributes)"""
-    if getattr(pp, "cur_even", False) or getattr(pp, "cur_fever", False):
+    if getattr(pp, "cur_even", False) or getattr(pp, "cur_fever", False) or getattr(pp, "cur_orb", False):
         return None
     return getattr(pp, "agent_char", None)
 
@@ -705,7 +707,7 @@ class PerfectPlayer:
             self.cap_frame = frame
         return (lc + frame - self.cap_frame) & 0xFFFF
 
-    def _start(self, key, entry, frame, ram, now=None):
+    def _start(self, key, entry, frame, ram, now=None, orb=None):
         ctl = make_controller(entry, self.shim, demo=self.demo, robust=True)
         self.active = [key, entry, ctl, frame, ram[BONUS], ram[LIFE]]
         # from which plan frame this state is (now - frame; 0 or 1), compute the game logic count at plan frame 0
@@ -724,6 +726,7 @@ class PerfectPlayer:
         self.cur_even = self.EVEN_PLANS and bool(ram[S2 + 0x512])
         sc_, _, sp_ = self.parse_key(key, self.lib["speed"])
         self.cur_fever = not self.cur_even and self.fever_formation(ram, sc_, sp_)
+        self.cur_orb = orb is not None and not self.cur_even
         if self.BUBBLE12 and not self.cur_even and not self.cur_fever and sc_ == 12 and entry.get("bubble_pops"):
             from tss_bubble12 import Bubble12
             # earlier plans (same key, usable by this character) to switch to when a bubble remains with a plan that does not move to the edge (edge_safe)
@@ -1052,7 +1055,7 @@ class PerfectPlayer:
                 # the first state after the writes = plan frame 1
                 self.pending_start = None
                 self.shim.u.mem_write(0x100000 + MARK, b"\0")
-                self._start(key, entry, s.frame - 1, ram, now=s.frame)
+                self._start(key, entry, s.frame - 1, ram, now=s.frame, orb=getattr(self, "pending_orb", None))
                 if getattr(self, "pre_ctl", None) is not None:
                 # continue with the controller made at the writes (it returned the frame-1 input in the frame-0 state)
                     self.active[2], self.pre_ctl = self.pre_ctl, None
@@ -1091,7 +1094,7 @@ class PerfectPlayer:
                      and self.char_ok(e, self.DEMO_EVEN, fev)] or plans
             entry = plans[self.fails.get(key, 0) % len(plans)]
             self._inject(key, entry)
-            self.pending_start = (key, entry, s.frame)
+            self.pending_start, self.pending_orb = (key, entry, s.frame), None
             # This state with the writes is plan frame 0 (same as the "first group not out yet" state in a normal match). The input
             # returned here takes effect on frame 1, when the formation appears. Returning 0 drops the frame-1 input and leaves the
             # player one frame behind (2026-12-04)
@@ -1165,10 +1168,10 @@ class PerfectPlayer:
                  f"last mode {self.prep_last[2] if self.prep_last else '-'} for {since} frames)")
         self.prep_last = None
         if first_now:
-            self._start(key, entry, s.frame, ram, now=s.frame)       # this state is frame 0. This input is used for frame 0 -> 1
+            self._start(key, entry, s.frame, ram, now=s.frame, orb=orb)       # this state is frame 0. This input is used for frame 0 -> 1
             b_, u_ = plan_bits(self.active[2], 0)
             return self._filter_fire(b_, u_, key, entry, ram) if u_ > 0 else 0
-        self._start(key, entry, s.frame - 1, ram, now=s.frame)       # this state is frame 1
+        self._start(key, entry, s.frame - 1, ram, now=s.frame, orb=orb)       # this state is frame 1
         b_, u_ = plan_bits(self.active[2], 1)
         return self._filter_fire(b_, u_, key, entry, ram)
 
@@ -1581,7 +1584,7 @@ class PerfectPlayer:
                 self.log(f"[perfect] menu: no usable plan for {key} with orb {orb} (BLOK {sc} SPEED {sp} L-R {d})")
                 return None
             self._inject(key, entry, even=False, orb=k)
-            self.pending_start = (key, entry, s.frame)
+            self.pending_start, self.pending_orb = (key, entry, s.frame), k
             b0 = self._pre_start(entry)
             self.log(f"[perfect] menu: BLOK {sc} SPEED {sp} L-R {d} HOSHI {orb} NOFEVER {ram[self.BK_NOFEVER]} -> {key} (orb K = {k})")
             return b0
@@ -1606,7 +1609,7 @@ class PerfectPlayer:
         entry = plans[self.fails.get(key, 0) % len(plans)]
         # the game also puts the same formation on the 2P side (when waiting), but respawn it here to get the same start as when the plan was made
         self._inject(key, entry, even=even)
-        self.pending_start = (key, entry, s.frame)
+        self.pending_start, self.pending_orb = (key, entry, s.frame), None
         b0 = self._pre_start(entry)
         self.log(f"[perfect] menu: BLOK {sc} SPEED {sp} L-R {d} HP-SAME {int(even)} -> {key}"
                  + (f" (fever, timer {self.fever_timer(ram)}: chars_fever)" if fever else ""))
@@ -2425,6 +2428,7 @@ class PerfectPlayer:
         fp = types.SimpleNamespace(zorder=list(self.zorder), zorder_seen=set(self.zorder_seen), st_used=set(self.st_used),
                                    SHOT_CHECK=self.SHOT_CHECK, agent_char=self.agent_char,
                                    cur_even=getattr(self, "cur_even", False), cur_fever=getattr(self, "cur_fever", False),
+                                   cur_orb=getattr(self, "cur_orb", False),
                                    log=lambda *a: None)
         life0 = s.ram[LIFE]
         st = {"res": None, "prev": None, "chain": None, "lost": 0}

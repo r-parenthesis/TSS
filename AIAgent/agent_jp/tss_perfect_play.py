@@ -270,8 +270,10 @@ def entry_shot_targets(entry, char=None):
 def shot_char(pp):
     """ショットの撃ち込み先（entry_shot_targets）に使うキャラクター。体力がそろう編隊とフィーバー中は、キャラクター 3 の
     shot_targets を使う（None）。shot_targets_by_char は通常の編隊の始まりで作ったもので、ザコの出る順の違うこれらの編隊では
-    合わず、ずらさない開始で失敗する手順が多かった（2026-12-11）。pp: PerfectPlayer（または同じ属性を持つもの）"""
-    if getattr(pp, "cur_even", False) or getattr(pp, "cur_fever", False):
+    合わず、ずらさない開始で失敗する手順が多かった（2026-12-11）。オーブ入りの編隊も同じ（cur_orb。オーブになったザコには
+    ショットが効かないので撃ち込み先がずれ、シミュレーターで 318 通りが失敗していた。キャラクター 3 の shot_targets なら
+    そのうち 304 通りが成功。2026-12-11）。pp: PerfectPlayer（または同じ属性を持つもの）"""
+    if getattr(pp, "cur_even", False) or getattr(pp, "cur_fever", False) or getattr(pp, "cur_orb", False):
         return None
     return getattr(pp, "agent_char", None)
 
@@ -702,7 +704,7 @@ class PerfectPlayer:
             self.cap_frame = frame
         return (lc + frame - self.cap_frame) & 0xFFFF
 
-    def _start(self, key, entry, frame, ram, now=None):
+    def _start(self, key, entry, frame, ram, now=None, orb=None):
         ctl = make_controller(entry, self.shim, demo=self.demo, robust=True)
         self.active = [key, entry, ctl, frame, ram[BONUS], ram[LIFE]]
         # この局面が手順の何フレーム目か（now - frame。0 か 1）から、手順の 0 フレーム目のゲームの処理の回数を求める
@@ -721,6 +723,7 @@ class PerfectPlayer:
         self.cur_even = self.EVEN_PLANS and bool(ram[S2 + 0x512])
         sc_, _, sp_ = self.parse_key(key, self.lib["speed"])
         self.cur_fever = not self.cur_even and self.fever_formation(ram, sc_, sp_)
+        self.cur_orb = orb is not None and not self.cur_even
         if self.BUBBLE12 and not self.cur_even and not self.cur_fever and sc_ == 12 and entry.get("bubble_pops"):
             from tss_bubble12 import Bubble12
             # 端に寄らない手順（edge_safe）で泡が残ったときに切り替える、これまでの手順（同じキー、このキャラクターで使えるもの）
@@ -1046,7 +1049,7 @@ class PerfectPlayer:
                 # 書き込みの後の最初の局面 = 手順の 1 フレーム目
                 self.pending_start = None
                 self.shim.u.mem_write(0x100000 + MARK, b"\0")
-                self._start(key, entry, s.frame - 1, ram, now=s.frame)
+                self._start(key, entry, s.frame - 1, ram, now=s.frame, orb=getattr(self, "pending_orb", None))
                 if getattr(self, "pre_ctl", None) is not None:
                 # 書き込んだときに作ったコントローラー（0 フレーム目の局面で 1 フレーム目の入力を返した）で続ける
                     self.active[2], self.pre_ctl = self.pre_ctl, None
@@ -1085,7 +1088,7 @@ class PerfectPlayer:
                      and self.char_ok(e, self.DEMO_EVEN, fev)] or plans
             entry = plans[self.fails.get(key, 0) % len(plans)]
             self._inject(key, entry)
-            self.pending_start = (key, entry, s.frame)
+            self.pending_start, self.pending_orb = (key, entry, s.frame), None
             # 書き込んだこの局面が手順の 0 フレーム目（通常の対戦の「1 組目がまだ出ていない」局面と同じ）。ここで返す入力は、
             # 編隊が出る 1 フレーム目に効く。0 を返すと 1 フレーム目の入力が抜け、自機が 1 フレーム分遅れる（2026-12-04）
             return self._pre_start(entry)
@@ -1158,10 +1161,10 @@ class PerfectPlayer:
                  f"last mode {self.prep_last[2] if self.prep_last else '-'} for {since} frames)")
         self.prep_last = None
         if first_now:
-            self._start(key, entry, s.frame, ram, now=s.frame)       # この局面が 0 フレーム目。この入力は 0 → 1 フレーム目に使われる
+            self._start(key, entry, s.frame, ram, now=s.frame, orb=orb)       # この局面が 0 フレーム目。この入力は 0 → 1 フレーム目に使われる
             b_, u_ = plan_bits(self.active[2], 0)
             return self._filter_fire(b_, u_, key, entry, ram) if u_ > 0 else 0
-        self._start(key, entry, s.frame - 1, ram, now=s.frame)       # この局面が 1 フレーム目
+        self._start(key, entry, s.frame - 1, ram, now=s.frame, orb=orb)       # この局面が 1 フレーム目
         b_, u_ = plan_bits(self.active[2], 1)
         return self._filter_fire(b_, u_, key, entry, ram)
 
@@ -1570,7 +1573,7 @@ class PerfectPlayer:
                 self.log(f"[perfect] menu: no usable plan for {key} with orb {orb} (BLOK {sc} SPEED {sp} L-R {d})")
                 return None
             self._inject(key, entry, even=False, orb=k)
-            self.pending_start = (key, entry, s.frame)
+            self.pending_start, self.pending_orb = (key, entry, s.frame), k
             b0 = self._pre_start(entry)
             self.log(f"[perfect] menu: BLOK {sc} SPEED {sp} L-R {d} HOSHI {orb} NOFEVER {ram[self.BK_NOFEVER]} -> {key} (orb K = {k})")
             return b0
@@ -1595,7 +1598,7 @@ class PerfectPlayer:
         entry = plans[self.fails.get(key, 0) % len(plans)]
         # ゲームも 2P 側に同じ編隊を入れるが（待っているとき）、手順を作ったときと同じ始まりにするため、こちらで出し直す
         self._inject(key, entry, even=even)
-        self.pending_start = (key, entry, s.frame)
+        self.pending_start, self.pending_orb = (key, entry, s.frame), None
         b0 = self._pre_start(entry)
         self.log(f"[perfect] menu: BLOK {sc} SPEED {sp} L-R {d} HP-SAME {int(even)} -> {key}"
                  + (f" (fever, timer {self.fever_timer(ram)}: chars_fever)" if fever else ""))
@@ -2405,6 +2408,7 @@ class PerfectPlayer:
         fp = types.SimpleNamespace(zorder=list(self.zorder), zorder_seen=set(self.zorder_seen), st_used=set(self.st_used),
                                    SHOT_CHECK=self.SHOT_CHECK, agent_char=self.agent_char,
                                    cur_even=getattr(self, "cur_even", False), cur_fever=getattr(self, "cur_fever", False),
+                                   cur_orb=getattr(self, "cur_orb", False),
                                    log=lambda *a: None)
         life0 = s.ram[LIFE]
         st = {"res": None, "prev": None, "chain": None, "lost": 0}
