@@ -47,6 +47,7 @@ SIDES = {
 PERTURB = [(0, 0), (0x400, 0), (-0x400, 0), (0, 0x400), (0x400, 0x400), (-0x400, 0x400)]
 MAX_LEN = 1000           # 1 つの編隊を追う最長のフレーム数
 LOGIC = 0xBB0A           # ゲームの処理の回数（処理落ちしたフレームでは増えない）
+LOGIC_CAP = 59999        # ゲーム内時間の上限（999.98 秒）。ここで止まった後は、フレーム数で数える
 
 
 def key_of(sc, d, sp, base_speed=9):
@@ -97,12 +98,17 @@ def scan_file(path, ptrs, sides=(1, 2)):
             # 処理落ち: 対戦中は物体が多いとゲームの処理が 2 フレームに 1 回などに落ちる。フレームはゲームの処理の回数
             # （$10BB0A。処理が進むたびに 1 増える）で数える（シミュレーターには処理落ちがない）
             lc = struct.unpack(">H", ram[LOGIC:LOGIC + 2])[0]
+            # ゲーム内時間が上限（LOGIC_CAP）で止まった後は、処理が進んでも増えないので、フレームごとに 1 進める
+            # （止まった後の編隊が、始めの 1 フレームだけで終わり、ザコ 3 匹・パーフェクトなしに見えていた。2026-12-12）
             if inst.get("lc0") is None:
                 inst["lc0"] = lc
-            elif lc == inst["lc_prev"]:
+                inst["t"] = 0
+            elif lc == inst["lc_prev"] and lc < LOGIC_CAP:
                 continue
+            else:
+                inst["t"] += ((lc - inst["lc_prev"]) & 0xFFFF) or 1
             inst["lc_prev"] = lc
-            t = (lc - inst["lc0"]) & 0xFFFF
+            t = inst["t"]
             if t > MAX_LEN:
                 finish(side)
                 continue
@@ -155,7 +161,7 @@ def scan_file(path, ptrs, sides=(1, 2)):
             inst["prev"] = zs
             inst["last_c"] = c
             if ram[S + 0x510]:
-                inst["star"] = True              # 星コインを取った（泡ザコの泡が消える。手本にしない: tss_plan_faster.py）
+                inst["star"] = True              # 星コインを取った（泡ザコの泡が消える。編隊 32〜35 以外では手本にしない: tss_plan_faster.py）
             inst["n"], inst["c"] = ram[S + 0x50E], c
             st = ram[S + 0x50A]
             if st != 0 and not zs and t > 30 and inst["n"] > 0:

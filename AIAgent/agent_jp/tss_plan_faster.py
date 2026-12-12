@@ -57,6 +57,7 @@ CHAR_ALIAS = {0: 10}               # tss_perfect_play.PerfectPlayer.CHAR_ALIAS �
 SHIFTS = (0, 0x400, -0x400)        # キャラクターの確認（"chars"）: 開始を横にずらした 3 通り
 MIN_OK = 2                         # 3 通りのうち、これ以上成功した手順だけを使う（PerfectPlayer.CHAR_MIN_OK）
 MIN_GAIN = 6                       # 今の手順よりこのフレーム数以上早く終わる手順だけを採る
+STAR_FORMS = set(range(32, 40))   # 編隊と同時に星コインが出る特殊な編隊（32〜35 と、同じ台本の 36〜39）。星コインを取る手順が標準
 DMG_TOL = 2                        # 被弾直後から始めたときの成功（6 通り）が、今の手順よりこの回数を超えて少ない手順は採らない
                                    # （実戦では、1P の攻撃で被弾した直後に編隊が来ることが多い。被弾直後の自機は動きが違い、
                                    #   手順によっては失敗する。2026-12-10 の比較で、速い手順のうち 1〜2 割がはっきり弱かった）
@@ -194,7 +195,12 @@ class Checker:
                                    log=lambda m: None)
         sim = self.sim
 
+        star = [None, 0]                    # [星コインを取った（$10D510 = 1 になった）最初のフレーム（star_by を測る）, 進めたフレーム数]
+
         def inp(t):
+            if star[0] is None and sim.u.mem_read(0x10D510, 1)[0]:
+                star[0] = star[1] + 1    # ライブラリの star_by と同じ数え方（取ったフレームの次の番号）
+            star[1] += 1             # t は env.step の 1 回分（chunk）の中のフレームの番号
             b = ctl(t)
             return PP.PerfectPlayer._filter_fire(ns, b, getattr(ctl, "frame", t), "", e, bytes(sim.u.mem_read(0x100000, 0x10000)))
         if late:
@@ -204,6 +210,7 @@ class Checker:
             ns.zorder = [z[0] for z in P.Env.zako(ram)]
             ns.zorder_seen = set(ns.zorder)
         ok, n, c, t = env.run_to_end(ram, regs, max_frames=900, chunk=3, p2_input=inp)
+        self.last_star = star[0]
         hurt = bytes(sim.u.mem_read(0x10D014, 1))[0] < life0
         return bool(ok and not hurt), t
 
@@ -229,6 +236,19 @@ class Checker:
         if not states:
             return None
         return sum(self.run(sc, d, sp, e, hit=k)[0] for k in sorted(states))
+
+    def star_by(self, sc, d, sp, e):
+        """編隊 32〜39（星コインを取る前提の編隊）: 開始を 6 通りにずらしたうち、星コインを取ったいちばん遅いフレーム
+        （ライブラリの "star_by"。エージェントは、これを STAR_MARGIN 過ぎても取れていなければ取りに行くか、あきらめる）。
+        星コインを取らない開始があれば None"""
+        from tss_human_ref import PERTURB
+        worst = 0
+        for dx, dy in PERTURB:
+            self.run(sc, d, sp, e, dx=dx, dy=dy)
+            if self.last_star is None:
+                return None
+            worst = max(worst, self.last_star)
+        return worst
 
     def robust6(self, sc, d, sp, e):
         """開始を 6 通りにずらしたうちの成功数（tss_human_ref.PERTURB）"""
@@ -282,6 +302,8 @@ class Checker:
         dm = self.dmg6(sc, d, sp, e)
         if dm is not None:
             m["dmg"] = dm
+        if sc in STAR_FORMS:
+            m["star_by"] = self.star_by(sc, d, sp, e)
         ms = self.h.miss_safety(sc, d, sp, e) if e.get("type") == "act" else None
         if ms is not None:
             m["miss_safe"] = not ms["hurt"]
@@ -505,7 +527,10 @@ def search_task(args):
             consider(e)
     if "human" in methods and (refs or mirror_refs):
         full = chk.full_count(sc, d, sp)
-        good = lambda r: r["perfect"] and not r.get("contaminated") and not r.get("star") and r["n"] >= full
+        # 星コインを取った回は手本にしない（泡が外れて、たまたまパーフェクトになったことがある）。ただし編隊 32〜35 は、
+        # 編隊と同時に星コインが出る特殊な編隊で、取るのが標準の取り方（2026-12-12 にいただいた決まり）
+        good = lambda r: (r["perfect"] and not r.get("contaminated") and (sc in STAR_FORMS or not r.get("star"))
+                          and r["n"] >= full)
         rs = [r for r in refs if good(r)][:opt["max_refs"]]
         ms = [r for r in mirror_refs if good(r)][:opt["max_refs"]]
         for e in cands_human(chk, rs, sc, d, sp, log):
@@ -779,6 +804,11 @@ def cmd_merge(a):
         e["faster"] = {str(CHAR_ALIAS.get(ch, ch)): {"from": cur["t"], "to": m["t"], "from_note": cur.get("note", "")[:60]}
                        for ch, _, m, cur in lst}
         e["found"] = today
+        sb = [m.get("star_by") for _, _, m, _ in lst if m.get("star_by") is not None]
+        if sb:
+            e["star_by"] = max(sb)
+        else:
+            e.pop("star_by", None)
         lib["plans"][key].insert(0, e)
         new_entries.append((key, e, lst))
         # オーブ入りの編隊: 通常の手順が失敗するキャラクターの一覧（orb_fail）を、新しい手順の結果に合わせる

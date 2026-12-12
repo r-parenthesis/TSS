@@ -61,6 +61,7 @@ CHAR_ALIAS = {0: 10}               # same as tss_perfect_play.PerfectPlayer.CHAR
 SHIFTS = (0, 0x400, -0x400)        # character check ("chars"): 3 starts shifted sideways
 MIN_OK = 2                         # only plans with at least this many successes out of 3 are used (PerfectPlayer.CHAR_MIN_OK)
 MIN_GAIN = 6                       # only plans that end at least this many frames earlier than the current plan are taken
+STAR_FORMS = set(range(32, 40))   # special formations whose star coin appears with the formation (32-35, and 36-39 with the same scripts). Plans that take the star coin are the standard
 DMG_TOL = 2                        # plans whose successes when started right after being hit (6 starts) are more than this below the
                                    # current plan's are not taken (in a real match, a formation often comes right after the player is hit
                                    #   by a 1P attack. The player moves differently right after a hit, and some plans fail. In the
@@ -200,7 +201,12 @@ class Checker:
                                    log=lambda m: None)
         sim = self.sim
 
+        star = [None, 0]                    # [first frame the star coin was taken ($10D510 = 1) (to measure star_by), frames run]
+
         def inp(t):
+            if star[0] is None and sim.u.mem_read(0x10D510, 1)[0]:
+                star[0] = star[1] + 1    # same counting as the library's star_by (the number after the frame it was taken)
+            star[1] += 1             # t is the frame number within one env.step call (chunk)
             b = ctl(t)
             return PP.PerfectPlayer._filter_fire(ns, b, getattr(ctl, "frame", t), "", e, bytes(sim.u.mem_read(0x100000, 0x10000)))
         if late:
@@ -210,6 +216,7 @@ class Checker:
             ns.zorder = [z[0] for z in P.Env.zako(ram)]
             ns.zorder_seen = set(ns.zorder)
         ok, n, c, t = env.run_to_end(ram, regs, max_frames=900, chunk=3, p2_input=inp)
+        self.last_star = star[0]
         hurt = bytes(sim.u.mem_read(0x10D014, 1))[0] < life0
         return bool(ok and not hurt), t
 
@@ -235,6 +242,19 @@ class Checker:
         if not states:
             return None
         return sum(self.run(sc, d, sp, e, hit=k)[0] for k in sorted(states))
+
+    def star_by(self, sc, d, sp, e):
+        """Formations 32-39 (formations that assume taking the star coin): the latest frame the star coin was taken among the 6 shifted
+        starts (the library's "star_by". If the agent has not taken it STAR_MARGIN after this, it goes to take it or gives up).
+        None if some start does not take the star coin"""
+        from tss_human_ref import PERTURB
+        worst = 0
+        for dx, dy in PERTURB:
+            self.run(sc, d, sp, e, dx=dx, dy=dy)
+            if self.last_star is None:
+                return None
+            worst = max(worst, self.last_star)
+        return worst
 
     def robust6(self, sc, d, sp, e):
         """Successes out of 6 shifted starts (tss_human_ref.PERTURB)"""
@@ -288,6 +308,8 @@ class Checker:
         dm = self.dmg6(sc, d, sp, e)
         if dm is not None:
             m["dmg"] = dm
+        if sc in STAR_FORMS:
+            m["star_by"] = self.star_by(sc, d, sp, e)
         ms = self.h.miss_safety(sc, d, sp, e) if e.get("type") == "act" else None
         if ms is not None:
             m["miss_safe"] = not ms["hurt"]
@@ -512,7 +534,10 @@ def search_task(args):
             consider(e)
     if "human" in methods and (refs or mirror_refs):
         full = chk.full_count(sc, d, sp)
-        good = lambda r: r["perfect"] and not r.get("contaminated") and not r.get("star") and r["n"] >= full
+        # Runs that took the star coin are not used as models (the bubbles came off and the perfect happened by chance). But formations 32-35
+        # are special formations whose star coin appears with the formation, and taking it is the standard way (rule given on 2026-12-12)
+        good = lambda r: (r["perfect"] and not r.get("contaminated") and (sc in STAR_FORMS or not r.get("star"))
+                          and r["n"] >= full)
         rs = [r for r in refs if good(r)][:opt["max_refs"]]
         ms = [r for r in mirror_refs if good(r)][:opt["max_refs"]]
         for e in cands_human(chk, rs, sc, d, sp, log):
@@ -786,6 +811,11 @@ def cmd_merge(a):
         e["faster"] = {str(CHAR_ALIAS.get(ch, ch)): {"from": cur["t"], "to": m["t"], "from_note": cur.get("note", "")[:60]}
                        for ch, _, m, cur in lst}
         e["found"] = today
+        sb = [m.get("star_by") for _, _, m, _ in lst if m.get("star_by") is not None]
+        if sb:
+            e["star_by"] = max(sb)
+        else:
+            e.pop("star_by", None)
         lib["plans"][key].insert(0, e)
         new_entries.append((key, e, lst))
         # orb formations: update the list of characters whose normal plan fails (orb_fail) to the new plan's results

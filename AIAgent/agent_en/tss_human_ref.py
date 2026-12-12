@@ -47,6 +47,7 @@ SIDES = {
 PERTURB = [(0, 0), (0x400, 0), (-0x400, 0), (0, 0x400), (0x400, 0x400), (-0x400, 0x400)]
 MAX_LEN = 1000           # maximum number of frames to follow one formation
 LOGIC = 0xBB0A           # number of game logic runs (does not increase on slowed-down frames)
+LOGIC_CAP = 59999        # cap of the in-game time (999.98 s). After it stops there, count frames instead
 
 
 def key_of(sc, d, sp, base_speed=9):
@@ -97,12 +98,17 @@ def scan_file(path, ptrs, sides=(1, 2)):
             # Slowdown: in matches, with many objects, game processing drops to once every 2 frames etc. Frames are counted by the number of
             # game logic runs ($10BB0A, +1 each time processing advances) (the simulator has no slowdown)
             lc = struct.unpack(">H", ram[LOGIC:LOGIC + 2])[0]
+            # After the in-game time stops at its cap (LOGIC_CAP), it no longer increases even though processing goes on, so advance by 1 per frame
+            # (formations after the stop ended after their first frame and looked like 3 zako with no perfect. 2026-12-12)
             if inst.get("lc0") is None:
                 inst["lc0"] = lc
-            elif lc == inst["lc_prev"]:
+                inst["t"] = 0
+            elif lc == inst["lc_prev"] and lc < LOGIC_CAP:
                 continue
+            else:
+                inst["t"] += ((lc - inst["lc_prev"]) & 0xFFFF) or 1
             inst["lc_prev"] = lc
-            t = (lc - inst["lc0"]) & 0xFFFF
+            t = inst["t"]
             if t > MAX_LEN:
                 finish(side)
                 continue
@@ -155,7 +161,7 @@ def scan_file(path, ptrs, sides=(1, 2)):
             inst["prev"] = zs
             inst["last_c"] = c
             if ram[S + 0x510]:
-                inst["star"] = True              # the star coin was taken (bubble zako lose their bubbles; not used as a model: tss_plan_faster.py)
+                inst["star"] = True              # the star coin was taken (bubble zako lose their bubbles; not used as a model except in formations 32-35: tss_plan_faster.py)
             inst["n"], inst["c"] = ram[S + 0x50E], c
             st = ram[S + 0x50A]
             if st != 0 and not zs and t > 30 and inst["n"] > 0:
