@@ -11,7 +11,7 @@ Twinkle Star Sprites  今の手順より早くパーフェクトが決まる手�
        - 候補を、エージェントと同じ動かし方（ショットの撃ち込み先の確認あり）で確かめ、今の手順より --min-gain フレーム以上
          早く終わり、確かさ（開始を 3 通りにずらしたうちの成功数・6 通りにずらしたうちの成功数）が今の手順以上で、
          オーブ入りの編隊でも今の手順で取れるなら取れ、起爆のショットを外したときの安全さ（今の手順が安全なら）も
-         落ちず、被弾直後から始めたときの成功（6 通り）が今の手順より --dmg-tol 回を超えて少なくない手順だけを採る
+         落ちず、編隊ザコ接触直後から始めたときの成功（6 通り）が今の手順より --dmg-tol 回を超えて少なくない手順だけを採る
   2. 結果のファイル（faster_….json）を、Claude Code の会話にアップロードし、「反映して」と頼む
   3. Claude Code（開発中のエージェントのあるところ）で反映する
        python tss_plan_faster.py merge faster_20261210_0130.json --rom twinspri.zip --bios neogeo.zip
@@ -50,7 +50,7 @@ BASE_STATE = os.path.join(HERE, "perfect", "base_state.tssrec")     # キャラ�
 BASE_DIR = os.path.join(HERE, "perfect", "char_bases")
 BACKUP_DIR = os.path.join(HERE, "perfect", "backup")
 DODGE_PATH = os.path.join(HERE, "perfect", "tss_dodge_profiles.json")
-HIT_STATES = os.path.join(HERE, "perfect", "hit_states.json")   # 被弾直後の自機（$105904〜$1059FF）。被弾の 0〜48 フレーム後
+HIT_STATES = os.path.join(HERE, "perfect", "hit_states.json")   # 編隊ザコ接触直後の自機（$105904〜$1059FF）。被弾の 0〜48 フレーム後
 FORMAT = "tss-faster-1"
 TOOL_VERSION = "2026-12-11"
 CHAR_ALIAS = {0: 10}               # tss_perfect_play.PerfectPlayer.CHAR_ALIAS と同じ
@@ -58,8 +58,8 @@ SHIFTS = (0, 0x400, -0x400)        # キャラクターの確認（"chars"）: �
 MIN_OK = 2                         # 3 通りのうち、これ以上成功した手順だけを使う（PerfectPlayer.CHAR_MIN_OK）
 MIN_GAIN = 6                       # 今の手順よりこのフレーム数以上早く終わる手順だけを採る
 STAR_FORMS = set(range(32, 40))   # 編隊と同時に星コインが出る特殊な編隊（32〜35 と、同じ台本の 36〜39）。星コインを取る手順が標準
-DMG_TOL = 2                        # 被弾直後から始めたときの成功（6 通り）が、今の手順よりこの回数を超えて少ない手順は採らない
-                                   # （実戦では、1P の攻撃で被弾した直後に編隊が来ることが多い。被弾直後の自機は動きが違い、
+DMG_TOL = 2                        # 接触直後から始めたときの成功（6 通り）が、今の手順よりこの回数を超えて少ない手順は採らない
+                                   # （実戦では、1P の攻撃で被弾した直後に編隊が来ることが多い。接触直後の自機は動きが違い、
                                    #   手順によっては失敗する。2026-12-10 の比較で、速い手順のうち 1〜2 割がはっきり弱かった）
 SIM_HOLDS = (0xA400, 0xB400, 0xC400)          # シミュレーターの探索で自機が待つ位置（tss_perfect.HOLD_XS と同じ）
 SIM_HOLDS_WIDE = (0x9C00, 0xA400, 0xAC00, 0xB400, 0xBC00, 0xC400, 0xCC00)   # --wide のとき
@@ -164,8 +164,8 @@ class Checker:
         self.rom, self.bios = rom, bios
 
     def hit_states(self):
-        """被弾直後の自機の状態 ({被弾から何フレーム後: $105904〜$1059FF のバイト列}, [])。そのキャラクターが MAME で被弾した
-        記録から作ったもの（キャラクター 3 は "states"、ほかは "states_by_char"）。なければ空（被弾直後の確認をしない）。
+        """接触直後の自機の状態 ({被弾から何フレーム後: $105904〜$1059FF のバイト列}, [])。そのキャラクターが MAME で被弾した
+        記録から作ったもの（キャラクター 3 は "states"、ほかは "states_by_char"）。なければ空（接触直後の確認をしない）。
         （2026-12-11 まではキャラクター 3 の記録に、キャラクターで違うバイトを書き戻して使っていたが、キャラクター 1・2・4・6・8・11
         では自機が動かなくなり、正しく測れなかった）"""
         if self._hit is None:
@@ -231,7 +231,7 @@ class Checker:
         return n, t0
 
     def dmg6(self, sc, d, sp, e):
-        """被弾直後（被弾の 0〜48 フレーム後の 6 通り）から始めたうちの成功数。被弾直後の状態がなければ None"""
+        """接触直後（被弾の 0〜48 フレーム後の 6 通り）から始めたうちの成功数。接触直後の状態がなければ None"""
         states = self.hit_states()[0]
         if not states:
             return None
@@ -311,11 +311,11 @@ class Checker:
 
 
 def dmg_txt(m):
-    """被弾直後から始めたうちの成功数の表示"""
+    """接触直後から始めたうちの成功数の表示"""
     return f"{m['dmg']}/6" if m and m.get("dmg") is not None else "未測定"
 
 
-def better(new, cur, min_gain, dmg_tol=DMG_TOL):
+def better(new, cur, min_gain, dmg_tol=DMG_TOL, orb_keep=False):
     """新しい手順を採るか。理由の文字列（採らないとき）か None"""
     if new.get("t") is None:
         return "ずらさない開始で失敗"
@@ -325,14 +325,35 @@ def better(new, cur, min_gain, dmg_tol=DMG_TOL):
         return f"開始を 3 通りにずらしたうちの成功が {new['ok']}（今は {cur['ok']}）"
     if new.get("n6", 0) < cur.get("n6", 0):
         return f"開始を 6 通りにずらしたうちの成功が {new.get('n6')}（今は {cur.get('n6')}）"
-    for K, o in cur.get("orb", {}).items():
+    for K, o in ({} if orb_keep else cur.get("orb", {})).items():      # orb_keep: その K では今の手順を使う（keep_orb_plan）
         if o >= MIN_OK and new.get("orb", {}).get(K, 0) < MIN_OK:
             return f"オーブ入り（K = {K}）で取れない（今の手順は取れる）"
     if cur.get("miss_safe") and new.get("miss_safe") is False:
         return "起爆のショットを外すと、起爆の位置で被弾する（今の手順はしない）"
     if dmg_tol is not None and "dmg" in cur and "dmg" in new and new["dmg"] < cur["dmg"] - dmg_tol:
-        return f"被弾直後から始めたうちの成功が {new.get('dmg')}/6（今は {cur['dmg']}/6）"
+        return f"接触直後から始めたうちの成功が {new.get('dmg')}/6（今は {cur['dmg']}/6）"
     return None
+
+
+def orb_lost(new, cur):
+    """オーブ入り（K）で、今の手順は取れるのに新しい手順は取れない K の一覧"""
+    return [K for K, o in sorted(cur.get("orb", {}).items())
+            if o >= MIN_OK and new.get("orb", {}).get(K, 0) < MIN_OK]
+
+
+def keep_orb_plan(lib, key, c, cur_e, ks, cur, today):
+    """新しい手順がオーブ入り（ks の K）で取れないとき、今の手順をキャラクター c のオーブ入りの手順（orb_plans）として先頭に
+    入れる（merge --orb-keep）。エージェントはオーブ入りの編隊でこちらを先に探す（tss_perfect_play.lookup）"""
+    for K in ks:
+        oe = copy.deepcopy(cur_e)
+        for f in ("chars_even", "chars_fever"):
+            oe.pop(f, None)
+        oe["note"] = (f"オーブ入りの編隊用（K = {K}: 印の付いたザコの {int(K) + 1} 匹目がオーブ。{today}）: "
+                      "新しい手順がオーブ入りで取れないので、前の手順を使う: " + cur_e.get("note", ""))
+        oe["for_chars"] = [c]
+        oe["chars"] = {str(c): cur["orb"][K]}
+        oe["orb_k"] = int(K)
+        lib.setdefault("orb_plans", {}).setdefault(key, {}).setdefault(K, []).insert(0, oe)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -474,7 +495,7 @@ def search_task(args):
         res["status"] = "cur_fails"
         log(f"  今の手順が、エージェントと同じ動かし方で失敗する（開始 3 通りのうち {cur['ok']}）。探さない")
         return ch, key, res, lines
-    log(f"  今の手順: {cur['t']} F（3 通りのうち {cur['ok']}、6 通りのうち {cur['n6']}、被弾直後 {dmg_txt(cur)}）: "
+    log(f"  今の手順: {cur['t']} F（3 通りのうち {cur['ok']}、6 通りのうち {cur['n6']}、接触直後 {dmg_txt(cur)}）: "
         f"{cur_e.get('note', '')[:50]}")
     min_gain = opt["min_gain"]
     best = [None]                    # (t, -ok, -n6, 手順, 測った結果)
@@ -516,7 +537,7 @@ def search_task(args):
         cand = (m["t"], -m["ok"], -m["n6"], e, m)
         if best[0] is None or cand[:3] < best[0][:3]:
             best[0] = cand
-            log(f"    候補（{src}）: {m['t']} F（3 通りのうち {m['ok']}、6 通りのうち {m['n6']}、被弾直後 {dmg_txt(m)}）"
+            log(f"    候補（{src}）: {m['t']} F（3 通りのうち {m['ok']}、6 通りのうち {m['n6']}、接触直後 {dmg_txt(m)}）"
                 "← いちばん早い")
 
     methods = opt["methods"]
@@ -709,7 +730,7 @@ def cmd_show(a):
         c, n = r["cur"], r["new"]
         print(f"  キャラクター {r['char']:2d} {r['key']:10s} {c['t']:4d} F → {n['t']:4d} F（{r['gain']:3d} F 早い）"
               f"  確かさ {c['ok']}/3・{c['n6']}/6 → {n['ok']}/3・{n['n6']}/6"
-              + (f"・被弾直後 {c['dmg']}/6 → {n['dmg']}/6" if "dmg" in c and "dmg" in n else "")
+              + (f"・接触直後 {c['dmg']}/6 → {n['dmg']}/6" if "dmg" in c and "dmg" in n else "")
               + f"  {n['entry'].get('note', '')[:40]}")
     if rows:
         print(f"縮んだフレームの合計 {sum(r['gain'] for r in rows)}")
@@ -734,6 +755,7 @@ def cmd_merge(a):
     print(f"{a.file}: 速い手順 {len(found)} 個を確かめ直します（作成 {doc.get('created')}）", flush=True)
     checkers = {}
     acc = []                         # (key, char, 手順, 新しい測った結果, 今の測った結果)
+    keep = {}                        # (key, char) → (今の手順, オーブ入りでそれを使う K の一覧, 今の測った結果)（--orb-keep）
     report = []
     for i, r in enumerate(found):
         ch, key = r["char"], r["key"]
@@ -758,15 +780,19 @@ def cmd_merge(a):
         if cur["t"] is None:
             why = None if m.get("t") is not None and m["ok"] >= MIN_OK else "新しい手順も失敗"
         else:
-            why = better(m, cur, a.min_gain, a.dmg_tol)
+            why = better(m, cur, a.min_gain, a.dmg_tol, a.orb_keep)
         same = (m.get("t") == r["new"].get("t") and m.get("ok") == r["new"].get("ok"))
         if why:
             print(f"{head}: 採らない（{why}）")
             report.append((ch, key, cur, m, why))
             continue
         print(f"{head}: {cur['t']} F → {m['t']} F（3 通りのうち {cur['ok']} → {m['ok']}、6 通りのうち {cur['n6']} → {m['n6']}、"
-              f"被弾直後 {dmg_txt(cur)} → {dmg_txt(m)}）"
+              f"接触直後 {dmg_txt(cur)} → {dmg_txt(m)}）"
               + ("" if same else "  ※探したときの結果と違う"), flush=True)
+        ks = orb_lost(m, cur) if a.orb_keep and cur["t"] is not None else []
+        if ks:
+            print(f"{head}: オーブ入り（K = {', '.join(ks)}）では今の手順を使う（orb_plans に入れる）")
+            keep[(key, ch)] = (cur_e, ks, cur)
         acc.append((key, ch, e, m, cur))
         report.append((ch, key, cur, m, None))
     if not acc:
@@ -811,6 +837,9 @@ def cmd_merge(a):
             e.pop("star_by", None)
         lib["plans"][key].insert(0, e)
         new_entries.append((key, e, lst))
+        for ch, _, _, _ in lst:
+            if (key, ch) in keep:
+                keep_orb_plan(lib, key, CHAR_ALIAS.get(ch, ch), *keep[(key, ch)], today)
         # オーブ入りの編隊: 通常の手順が失敗するキャラクターの一覧（orb_fail）を、新しい手順の結果に合わせる
         for ch, _, m, _ in lst:
             c = CHAR_ALIAS.get(ch, ch)
@@ -855,9 +884,9 @@ def cmd_merge(a):
         f.write(f"# 速い手順の反映（{jp_now()}、{os.path.basename(a.file)}）\n\n")
         f.write("| キャラクター | キー | 今の手順 | 新しい手順 | 結果 |\n|---|---|---|---|---|\n")
         for ch, key, cur, m, why in report:
-            ct = f"{cur['t']} F（{cur['ok']}/3・{cur['n6']}/6・被弾直後 {dmg_txt(cur)}）" \
+            ct = f"{cur['t']} F（{cur['ok']}/3・{cur['n6']}/6・接触直後 {dmg_txt(cur)}）" \
                 if cur and cur.get("t") is not None else "-"
-            nt = f"{m['t']} F（{m['ok']}/3・{m.get('n6')}/6・被弾直後 {dmg_txt(m)}）" if m and m.get("t") is not None else "-"
+            nt = f"{m['t']} F（{m['ok']}/3・{m.get('n6')}/6・接触直後 {dmg_txt(m)}）" if m and m.get("t") is not None else "-"
             f.write(f"| {ch} | {key} | {ct} | {nt} | {why or '反映'} |\n")
     print(f"報告: {rep}")
     print(f"元に戻すには、{bak} を {a.lib} に上書きしてください（通り道・かわしの表は、そのままでも害はない）")
@@ -950,7 +979,7 @@ def main():
     s.add_argument("--wide", action="store_true", help="シミュレーターの探索で、自機が待つ位置を 3 か所から 7 か所に増やす（遅い）")
     s.add_argument("--min-gain", type=int, default=MIN_GAIN, help=f"これだけ以上早くなる手順だけを採る（フレーム。既定 {MIN_GAIN}）")
     s.add_argument("--dmg-tol", type=int, default=DMG_TOL,
-                   help=f"被弾直後から始めたときの成功（6 通り）が、今の手順よりこの回数を超えて少ない手順は採らない（既定 {DMG_TOL}）")
+                   help=f"接触直後から始めたときの成功（6 通り）が、今の手順よりこの回数を超えて少ない手順は採らない（既定 {DMG_TOL}）")
     s.add_argument("--refine", type=int, default=REFINE_CANDS,
                    help=f"速いが確かさが少し足りない候補を、ショットをずらして直してみる数（1 つの編隊で。0 で直さない。既定 {REFINE_CANDS}）")
     s.add_argument("--order", choices=("slow", "lib"), default="slow", help="slow: 今の手順が遅い編隊から（既定）")
@@ -966,8 +995,10 @@ def main():
     m.add_argument("--bios", default=None)
     m.add_argument("--chars", default=None, help="このキャラクターの分だけ反映する")
     m.add_argument("--min-gain", type=int, default=MIN_GAIN)
-    m.add_argument("--dmg-tol", type=int, default=DMG_TOL, help="被弾直後から始めたときの成功が、今の手順よりこの回数を超えて少ない手順は採らない")
+    m.add_argument("--dmg-tol", type=int, default=DMG_TOL, help="接触直後から始めたときの成功が、今の手順よりこの回数を超えて少ない手順は採らない")
     m.add_argument("--dry-run", action="store_true", help="確かめるだけで、ライブラリは変えない")
+    m.add_argument("--orb-keep", action="store_true",
+                   help="オーブ入りの編隊（K）でだけ今の手順に劣る手順も採り、その K では今の手順を使う（orb_plans に入れる）")
     m.add_argument("--no-paths", action="store_true", help="自機の通り道を作り直さない")
     m.add_argument("--no-dodge", action="store_true", help="かわしてよい時刻の表を作らない")
     m.add_argument("--dodge", default=DODGE_PATH)

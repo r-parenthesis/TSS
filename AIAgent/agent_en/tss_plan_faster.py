@@ -14,7 +14,7 @@ into the agent under development
          least --min-gain frames earlier than the current plan, whose robustness (successes out of 3 and out of 6 shifted
          starts) is at least the current plan's, that get orb formations whenever the current plan does, and whose safety when
          the detonating shot misses does not get worse (if the current plan is safe), and whose successes when started right
-         after being hit (6 starts) are not more than --dmg-tol below the current plan's
+         after formation-zako contact (6 starts) are not more than --dmg-tol below the current plan's
   2. Upload the result file (faster_....json) to the Claude Code conversation and ask it to merge the plans
   3. Merge in Claude Code (where the agent under development is)
        python tss_plan_faster.py merge faster_20261210_0130.json --rom twinspri.zip --bios neogeo.zip
@@ -54,7 +54,7 @@ BASE_STATE = os.path.join(HERE, "perfect", "base_state.tssrec")     # character 
 BASE_DIR = os.path.join(HERE, "perfect", "char_bases")
 BACKUP_DIR = os.path.join(HERE, "perfect", "backup")
 DODGE_PATH = os.path.join(HERE, "perfect", "tss_dodge_profiles.json")
-HIT_STATES = os.path.join(HERE, "perfect", "hit_states.json")   # the player right after being hit ($105904-$1059FF), 0-48 frames after the hit
+HIT_STATES = os.path.join(HERE, "perfect", "hit_states.json")   # the player right after formation-zako contact ($105904-$1059FF), 0-48 frames after the hit
 FORMAT = "tss-faster-1"
 TOOL_VERSION = "2026-12-11"
 CHAR_ALIAS = {0: 10}               # same as tss_perfect_play.PerfectPlayer.CHAR_ALIAS
@@ -62,9 +62,9 @@ SHIFTS = (0, 0x400, -0x400)        # character check ("chars"): 3 starts shifted
 MIN_OK = 2                         # only plans with at least this many successes out of 3 are used (PerfectPlayer.CHAR_MIN_OK)
 MIN_GAIN = 6                       # only plans that end at least this many frames earlier than the current plan are taken
 STAR_FORMS = set(range(32, 40))   # special formations whose star coin appears with the formation (32-35, and 36-39 with the same scripts). Plans that take the star coin are the standard
-DMG_TOL = 2                        # plans whose successes when started right after being hit (6 starts) are more than this below the
+DMG_TOL = 2                        # plans whose successes when started right after contact (6 starts) are more than this below the
                                    # current plan's are not taken (in a real match, a formation often comes right after the player is hit
-                                   #   by a 1P attack. The player moves differently right after a hit, and some plans fail. In the
+                                   #   by a 1P attack. The player moves differently right after contact, and some plans fail. In the
                                    #   2026-12-10 comparison, 10-20% of the faster plans were clearly weaker)
 SIM_HOLDS = (0xA400, 0xB400, 0xC400)          # where the player waits in the simulator search (same as tss_perfect.HOLD_XS)
 SIM_HOLDS_WIDE = (0x9C00, 0xA400, 0xAC00, 0xB400, 0xBC00, 0xC400, 0xCC00)   # with --wide
@@ -169,9 +169,9 @@ class Checker:
         self.rom, self.bios = rom, bios
 
     def hit_states(self):
-        """The player right after being hit ({frames after the hit: bytes of $105904-$1059FF}, []). Made from a hit of that
+        """The player right after contact ({frames after the hit: bytes of $105904-$1059FF}, []). Made from a hit of that
         character recorded in MAME (character 3: "states", others: "states_by_char"). Empty if there is none (no check right
-        after a hit). (Until 2026-12-11, character 3's record was used with the character-specific bytes written back, but with
+        after contact). (Until 2026-12-11, character 3's record was used with the character-specific bytes written back, but with
         characters 1, 2, 4, 6, 8 and 11 the player could not move, so it was not measured correctly)"""
         if self._hit is None:
             doc = json.load(open(HIT_STATES, encoding="utf-8"))
@@ -237,7 +237,7 @@ class Checker:
         return n, t0
 
     def dmg6(self, sc, d, sp, e):
-        """Successes out of 6 starts right after being hit (0-48 frames after the hit). None if there are no hit states"""
+        """Successes out of 6 starts right after contact (0-48 frames after the hit). None if there are no hit states"""
         states = self.hit_states()[0]
         if not states:
             return None
@@ -317,11 +317,11 @@ class Checker:
 
 
 def dmg_txt(m):
-    """Display of the successes out of the starts right after a hit"""
+    """Display of the successes out of the starts right after contact"""
     return f"{m['dmg']}/6" if m and m.get("dmg") is not None else "not measured"
 
 
-def better(new, cur, min_gain, dmg_tol=DMG_TOL):
+def better(new, cur, min_gain, dmg_tol=DMG_TOL, orb_keep=False):
     """Whether to take the new plan. A reason string (when not taken) or None"""
     if new.get("t") is None:
         return "fails from the unshifted start"
@@ -331,14 +331,35 @@ def better(new, cur, min_gain, dmg_tol=DMG_TOL):
         return f"{new['ok']} successes out of 3 shifted starts (now {cur['ok']})"
     if new.get("n6", 0) < cur.get("n6", 0):
         return f"{new.get('n6')} successes out of 6 shifted starts (now {cur.get('n6')})"
-    for K, o in cur.get("orb", {}).items():
+    for K, o in ({} if orb_keep else cur.get("orb", {})).items():      # orb_keep: the current plan is used for that K (keep_orb_plan)
         if o >= MIN_OK and new.get("orb", {}).get(K, 0) < MIN_OK:
             return f"fails with an orb (K = {K}) (the current plan succeeds)"
     if cur.get("miss_safe") and new.get("miss_safe") is False:
         return "if the detonating shot misses, the player is hit at the detonation position (not with the current plan)"
     if dmg_tol is not None and "dmg" in cur and "dmg" in new and new["dmg"] < cur["dmg"] - dmg_tol:
-        return f"{new.get('dmg')}/6 successes when started right after being hit (now {cur['dmg']}/6)"
+        return f"{new.get('dmg')}/6 successes when started right after contact (now {cur['dmg']}/6)"
     return None
+
+
+def orb_lost(new, cur):
+    """The K values of orb formations that the current plan gets but the new plan does not"""
+    return [K for K, o in sorted(cur.get("orb", {}).items())
+            if o >= MIN_OK and new.get("orb", {}).get(K, 0) < MIN_OK]
+
+
+def keep_orb_plan(lib, key, c, cur_e, ks, cur, today):
+    """When the new plan fails orb formations (each K in ks), put the current plan at the head of character c's orb plans
+    (orb_plans) (merge --orb-keep). The agent looks there first in orb formations (tss_perfect_play.lookup)"""
+    for K in ks:
+        oe = copy.deepcopy(cur_e)
+        for f in ("chars_even", "chars_fever"):
+            oe.pop(f, None)
+        oe["note"] = (f"For orb formations (K = {K}: marked zako #{int(K) + 1} is the orb; {today}): "
+                      "the new plan fails with the orb, so the previous plan is used: " + cur_e.get("note", ""))
+        oe["for_chars"] = [c]
+        oe["chars"] = {str(c): cur["orb"][K]}
+        oe["orb_k"] = int(K)
+        lib.setdefault("orb_plans", {}).setdefault(key, {}).setdefault(K, []).insert(0, oe)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -481,7 +502,7 @@ def search_task(args):
         res["status"] = "cur_fails"
         log(f"  the current plan fails when run as in the agent ({cur['ok']} of 3 starts). Not searched")
         return ch, key, res, lines
-    log(f"  current plan: {cur['t']} F ({cur['ok']} of 3, {cur['n6']} of 6, right after a hit {dmg_txt(cur)}): "
+    log(f"  current plan: {cur['t']} F ({cur['ok']} of 3, {cur['n6']} of 6, right after contact {dmg_txt(cur)}): "
         f"{cur_e.get('note', '')[:50]}")
     min_gain = opt["min_gain"]
     best = [None]                    # (t, -ok, -n6, plan, measurements)
@@ -523,7 +544,7 @@ def search_task(args):
         cand = (m["t"], -m["ok"], -m["n6"], e, m)
         if best[0] is None or cand[:3] < best[0][:3]:
             best[0] = cand
-            log(f"    candidate ({src}): {m['t']} F ({m['ok']} of 3, {m['n6']} of 6, right after a hit {dmg_txt(m)})"
+            log(f"    candidate ({src}): {m['t']} F ({m['ok']} of 3, {m['n6']} of 6, right after contact {dmg_txt(m)})"
                 " <- fastest so far")
 
     methods = opt["methods"]
@@ -716,7 +737,7 @@ def cmd_show(a):
         c, n = r["cur"], r["new"]
         print(f"  character {r['char']:2d} {r['key']:10s} {c['t']:4d} F -> {n['t']:4d} F ({r['gain']:3d} F earlier)"
               f"  robustness {c['ok']}/3, {c['n6']}/6 -> {n['ok']}/3, {n['n6']}/6"
-              + (f", right after a hit {c['dmg']}/6 -> {n['dmg']}/6" if "dmg" in c and "dmg" in n else "")
+              + (f", right after contact {c['dmg']}/6 -> {n['dmg']}/6" if "dmg" in c and "dmg" in n else "")
               + f"  {n['entry'].get('note', '')[:40]}")
     if rows:
         print(f"total frames saved {sum(r['gain'] for r in rows)}")
@@ -741,6 +762,7 @@ def cmd_merge(a):
     print(f"{a.file}: checking {len(found)} faster plans again (created {doc.get('created')})", flush=True)
     checkers = {}
     acc = []                         # (key, char, plan, new measurements, current measurements)
+    keep = {}                        # (key, char) -> (current plan, K values that use it with an orb, current measurements) (--orb-keep)
     report = []
     for i, r in enumerate(found):
         ch, key = r["char"], r["key"]
@@ -765,15 +787,19 @@ def cmd_merge(a):
         if cur["t"] is None:
             why = None if m.get("t") is not None and m["ok"] >= MIN_OK else "the new plan fails too"
         else:
-            why = better(m, cur, a.min_gain, a.dmg_tol)
+            why = better(m, cur, a.min_gain, a.dmg_tol, a.orb_keep)
         same = (m.get("t") == r["new"].get("t") and m.get("ok") == r["new"].get("ok"))
         if why:
             print(f"{head}: not taken ({why})")
             report.append((ch, key, cur, m, why))
             continue
         print(f"{head}: {cur['t']} F -> {m['t']} F (of 3: {cur['ok']} -> {m['ok']}, of 6: {cur['n6']} -> {m['n6']}, "
-              f"right after a hit: {dmg_txt(cur)} -> {dmg_txt(m)})"
+              f"right after contact: {dmg_txt(cur)} -> {dmg_txt(m)})"
               + ("" if same else "  * differs from the search result"), flush=True)
+        ks = orb_lost(m, cur) if a.orb_keep and cur["t"] is not None else []
+        if ks:
+            print(f"{head}: with an orb (K = {', '.join(ks)}) the current plan is used (put in orb_plans)")
+            keep[(key, ch)] = (cur_e, ks, cur)
         acc.append((key, ch, e, m, cur))
         report.append((ch, key, cur, m, None))
     if not acc:
@@ -818,6 +844,9 @@ def cmd_merge(a):
             e.pop("star_by", None)
         lib["plans"][key].insert(0, e)
         new_entries.append((key, e, lst))
+        for ch, _, _, _ in lst:
+            if (key, ch) in keep:
+                keep_orb_plan(lib, key, CHAR_ALIAS.get(ch, ch), *keep[(key, ch)], today)
         # orb formations: update the list of characters whose normal plan fails (orb_fail) to the new plan's results
         for ch, _, m, _ in lst:
             c = CHAR_ALIAS.get(ch, ch)
@@ -862,9 +891,9 @@ def cmd_merge(a):
         f.write(f"# Merging faster plans ({jp_now()}, {os.path.basename(a.file)})\n\n")
         f.write("| Character | Key | Current plan | New plan | Result |\n|---|---|---|---|---|\n")
         for ch, key, cur, m, why in report:
-            ct = f"{cur['t']} F ({cur['ok']}/3, {cur['n6']}/6, right after a hit {dmg_txt(cur)})" \
+            ct = f"{cur['t']} F ({cur['ok']}/3, {cur['n6']}/6, right after contact {dmg_txt(cur)})" \
                 if cur and cur.get("t") is not None else "-"
-            nt = f"{m['t']} F ({m['ok']}/3, {m.get('n6')}/6, right after a hit {dmg_txt(m)})" if m and m.get("t") is not None else "-"
+            nt = f"{m['t']} F ({m['ok']}/3, {m.get('n6')}/6, right after contact {dmg_txt(m)})" if m and m.get("t") is not None else "-"
             f.write(f"| {ch} | {key} | {ct} | {nt} | {why or 'merged'} |\n")
     print(f"report: {rep}")
     print(f"To undo, copy {bak} over {a.lib} (the paths and dodge tables do no harm if left as they are)")
@@ -957,7 +986,7 @@ def main():
     s.add_argument("--wide", action="store_true", help="use 7 waiting positions instead of 3 in the simulator search (slower)")
     s.add_argument("--min-gain", type=int, default=MIN_GAIN, help=f"take only plans at least this much earlier (frames; default {MIN_GAIN})")
     s.add_argument("--dmg-tol", type=int, default=DMG_TOL,
-                   help=f"do not take plans whose successes started right after a hit (6 starts) are more than this below the current plan's (default {DMG_TOL})")
+                   help=f"do not take plans whose successes started right after contact (6 starts) are more than this below the current plan's (default {DMG_TOL})")
     s.add_argument("--refine", type=int, default=REFINE_CANDS,
                    help=f"fast candidates slightly short on robustness to try fixing by shifting shots (per formation; 0: none; default {REFINE_CANDS})")
     s.add_argument("--order", choices=("slow", "lib"), default="slow", help="slow: formations whose current plan is slow first (default)")
@@ -973,8 +1002,10 @@ def main():
     m.add_argument("--bios", default=None)
     m.add_argument("--chars", default=None, help="merge only the plans for these characters")
     m.add_argument("--min-gain", type=int, default=MIN_GAIN)
-    m.add_argument("--dmg-tol", type=int, default=DMG_TOL, help="do not take plans whose successes started right after a hit are more than this below the current plan's")
+    m.add_argument("--dmg-tol", type=int, default=DMG_TOL, help="do not take plans whose successes started right after contact are more than this below the current plan's")
     m.add_argument("--dry-run", action="store_true", help="only check; do not change the library")
+    m.add_argument("--orb-keep", action="store_true",
+                   help="also take plans that fall short of the current plan only in orb formations (K); the current plan is used for that K (put in orb_plans)")
     m.add_argument("--no-paths", action="store_true", help="do not rebuild the player paths")
     m.add_argument("--no-dodge", action="store_true", help="do not build the dodge tables")
     m.add_argument("--dodge", default=DODGE_PATH)

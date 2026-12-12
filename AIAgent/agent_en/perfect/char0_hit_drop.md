@@ -1,14 +1,14 @@
-# Character 0: plans whose post-hit success rate dropped compared with 1.3.1
+# Character 0: plans whose success rate right after formation-zako contact dropped compared with 1.3.1
 
 Checked on 2026-12-12. After 1.3.1 (commit 39bbe42, whose `tss_perfect_lib.json` sha1 starts with 28a0c3cb), faster plans were added for character 0 (handled as 10 in the library) in 41 formations: 25 merged on 2026-12-11 and 16 merged on 2026-12-12.
 
-The plan the agent picks with each library was compared in the simulator (`tss_plan_faster.Checker.dmg6`). Six ship states, 0–48 frames after a hit, were built from MAME records of character 0 being hit. Each plan was started from those states and the perfects were counted.
+The plan the agent picks with each library was compared in the simulator (`tss_plan_faster.Checker.dmg6`). Six ship states, 0–48 frames after contact with a formation zako, were built from MAME records of character 0 being hit. Each plan was started from those states and the perfects were counted.
 
 - Of the 41 formations, 25 dropped, 15 stayed the same and 1 improved (29/1@11, 2/6 → 3/6).
 - The 7 formations that dropped by 2/6 were reverted to the 1.3.1 plans by removing the added plan ("reverted" below). After that, 34 formations differ from 1.3.1. Of those, 18 dropped, each by only 1/6; the total went from 73 to 56.
 - Time is the frame at which the formation ended from the unshifted start.
 
-| Formation | Post-hit (1.3.1 → faster) | Change | Time (1.3.1 → faster) | Merged on | Now |
+| Formation | Right after contact (1.3.1 → faster) | Change | Time (1.3.1 → faster) | Merged on | Now |
 |---|---|---|---|---|---|
 | 13/0 | 5/6 → 3/6 | -2 | 246 F → 240 F | 2026-12-11 | reverted |
 | 13/1 | 5/6 → 3/6 | -2 | 246 F → 240 F | 2026-12-11 | reverted |
@@ -40,23 +40,23 @@ The plan the agent picks with each library was compared in the simulator (`tss_p
 
 Trainer ROM, NODEATH, character 0 on 2P. The 24 candidate formations from 2026-12-12 were split into 4 groups of 6, and each group ran for 10 minutes.
 
-| Library | Clean starts | Starts right after a hit |
+| Library | Clean starts | Starts right after contact |
 |---|---|---|
 | Previous library (6fc7870) | 288/288 | 45/66 |
 | All 24 candidates merged | 296/296 | 29/66 |
 | 16 merged, 8 weak ones left out | 308/308 | 35/59 |
 
-The 8 left out are 35/1@11, 35/0@11, 35/1@12, 35/0@12, 4/1@20, 14/0@17, 14/1@17 and 11/0; each dropped by 2/6 or more after a hit in the simulator. The 25 formations merged on 2026-12-11 were not run in MAME with the 1.3.1 plans, so there is no comparison for them.
+The 8 left out are 35/1@11, 35/0@11, 35/1@12, 35/0@12, 4/1@20, 14/0@17, 14/1@17 and 11/0; each dropped by 2/6 or more right after contact in the simulator. The 25 formations merged on 2026-12-11 were not run in MAME with the 1.3.1 plans, so there is no comparison for them.
 
 ## Plans made from human play (2026-12-12)
 
 For the formations in the table above, plans that trace the perfect runs in records of a human playing 1P (BLOK mode, character 0) were made (`tss_human_ref.py replay`). They were chosen as follows.
 
-- Not more than 3 F slower than the current plan, and with post-hit success no lower than both the current plan and the 1.3.1 plan. Among those, the one with the most post-hit successes.
+- Not more than 3 F slower than the current plan, and with success right after contact no lower than both the current plan and the 1.3.1 plan. Among those, the one with the most successes right after contact.
 - Runs that took the ☆ coin are not used. But formations 32-35 are special formations whose coin appears with the formation, so taking the coin is the standard way. The frame the coin is taken (`star_by`) is measured in the simulator and stored (`Checker.star_by` in `tss_plan_faster.py`).
 - They were re-verified with `tss_plan_faster.py merge` before being added (plans that fail in a formation with an orb were not added).
 
-| Formation | Current plan → plan from human play | Post-hit |
+| Formation | Current plan → plan from human play | Right after contact |
 |---|---|---|
 | 13/0 | 246 F → 237 F | 5/6 → 5/6 |
 | 13/1 | 246 F → 240 F | 5/6 → 5/6 |
@@ -78,12 +78,12 @@ For the formations in the table above, plans that trace the perfect runs in reco
 
 Formations not changed:
 - 0/0@8, 0/1@8, 11/1: every plan from human play failed in the formation with an orb (the current plan succeeds).
-- 18/1: on re-verification, the post-hit success was the same as the current plan.
-- 32/0@10, 33/0@18, 33/0@19, 33/0@20: no plan met the rule (the fast ones are weak after a hit, and the strong ones are more than 3 F slower).
+- 18/1: on re-verification, the success right after contact was the same as the current plan.
+- 32/0@10, 33/0@18, 33/0@19, 33/0@20: no plan met the rule (the fast ones are weak right after contact, and the strong ones are more than 3 F slower).
 
 MAME (training ROM, NODEATH, 2P is character 0, four instances at once for 10 minutes each):
 
-| Formations | Library | Clean starts | Starts right after a hit |
+| Formations | Library | Clean starts | Starts right after contact |
 |---|---|---|---|
 | 13/0, 13/1, 15/0@12, 22/0 | Plans from human play | 244/246 | 70/70 |
 | Same | Previous plans | 288/288 | 28/28 |
@@ -92,3 +92,69 @@ MAME (training ROM, NODEATH, 2P is character 0, four instances at once for 10 mi
 | 35/0, 33/1@20, 9/0@10 | Plans from human play | 316/316 | 60/60 |
 
 The 2 failures of 13/1 from clean starts happened at the same point in 2 of the 4 instances (the chain stopped at 8 of 12); the cause is not known.
+
+## Merging the rest of the search (evening of 2026-12-12)
+
+From the rest of the search results (`faster_result2.json`, updated 2026-12-12 18:01), the 32 faster plans not in the previous file were re-verified (`--dmg-tol 1`). The 5 whose success right after contact dropped by 2/6 or more (24/0@10, 10/0@15, 22/1@17, 26/1@12, 10/1@15) were not merged.
+
+With the other 27 merged, MAME gave 44/74 for starts right after contact, lower than 68/92 before (clean starts 320/320 and 291/291). So the 12 whose success right after contact dropped by 1/6 in the simulator were removed, and only the 15 below were kept (303 F faster in total).
+
+| Formation | Current plan → faster plan | Right after contact |
+|---|---|---|
+| 14/1@15 | 192 F → 138 F | 6/6 → 6/6 |
+| 14/0@15 | 192 F → 144 F | 6/6 → 6/6 |
+| 26/0@10 | 138 F → 93 F | 1/6 → 1/6 |
+| 24/1@13 | 165 F → 129 F | 1/6 → 1/6 |
+| 24/1@12 | 162 F → 138 F | 1/6 → 1/6 |
+| 9/0@11 | 144 F → 126 F | 1/6 → 1/6 |
+| 24/1@11 | 162 F → 147 F | 1/6 → 1/6 |
+| 22/0@16 | 171 F → 159 F | 4/6 → 4/6 |
+| 1/1@8 | 135 F → 126 F | 1/6 → 1/6 |
+| 17/1@10 | 162 F → 153 F | 1/6 → 1/6 |
+| 8/1 | 138 F → 129 F | 1/6 → 1/6 |
+| 17/0@11 | 153 F → 147 F | 1/6 → 1/6 |
+| 28/0@15 | 138 F → 132 F | 1/6 → 1/6 |
+| 28/1@15 | 138 F → 132 F | 1/6 → 1/6 |
+| 8/0 | 138 F → 132 F | 1/6 → 2/6 |
+
+Removed 12: 24/0@13, 24/1@10, 24/0@11, 24/0@12, 22/0@17, 25/0, 25/1, 9/0@12, 9/1@12, 18/1@19, 33/1@18, 33/1@19.
+
+In MAME, even the 15 that did not drop in the simulator gave 31/50 for starts right after contact, somewhat lower than 45/59 before. There are few starts per formation, so this is not conclusive (26/0@10 was 0/2, against 8/8 before).
+
+## Using the previous plan only with an orb (2026-12-12, night)
+
+The plans from human play for 0/0@8, 0/1@8 and 11/1 failed only for one K of the orb formation, so they were not merged. `tss_plan_faster.py merge` now has `--orb-keep`: for each K the new plan fails, the current plan is kept as an orb plan (`orb_plans`). The agent looks there first in orb formations, so it normally uses the new plan and the previous plan only with an orb at that K.
+
+| Formation | Current plan -> plan from human play | Right after contact | K that fails with an orb | Result |
+|---|---|---|---|---|
+| 0/1@8 | 150 F -> 153 F | 1/6 -> 5/6 | 3 | merged (K = 3 uses the previous 150 F plan) |
+| 0/0@8 | 150 F -> 144 F | 1/6 -> 4/6 | 2 | not merged |
+| 11/1 | 150 F -> 150 F | 1/6 -> 4/6 | 2 | not merged |
+
+Besides the orb, the plans for 0/0@8 and 11/1 get hit when the detonating shot misses and the player stays at the detonation position (the current plans do not). So they were not taken even with `--orb-keep`.
+
+The orb check (character 10, all 3328 cases) found no missing plan and no failure.
+
+## Plans made from human play (2026-12-12, night; record 20261212_233235)
+
+Plans were made from a record of human play of 11 of the 12 removed formations and 0/0@8. The rule is the same as before (at most 3 F slower than the current plan, successes right after contact at least those of the current plan and 1.3.1, and better in one of the two). They were merged with `--orb-keep`.
+
+| Formation | Current plan -> plan from human play | Right after contact | MAME right after contact (new / before) |
+|---|---|---|---|
+| 9/1@12 | 144 F -> 105 F | 1/6 -> 2/6 | 10/10 / 0/3 |
+| 9/0@12 | 144 F -> 111 F | 1/6 -> 2/6 | 7/7 / 1/7 |
+| 24/0@13 | 165 F -> 135 F | 1/6 -> 3/6 | 1/1 / 12/12 |
+| 22/0@17 | 162 F -> 153 F | 2/6 -> 5/6 | 3/3 / 14/14 |
+| 33/1@18 | 225 F -> 216 F | 6/6 -> 6/6 | 9/9 / 9/9 |
+| 25/0 | 165 F -> 153 F | 1/6 -> 3/6 | 5/6 / 5/7 |
+| 24/0@11 | 162 F -> 153 F | 1/6 -> 2/6 | 5/8 / 2/2 |
+| 24/1@10 | 174 F -> 162 F (the previous plan with an orb at K = 0) | 2/6 -> 3/6 | 4/4 / 5/5 |
+| 25/1 | 165 F -> 153 F | 1/6 -> 1/6 | 6/16 / 4/8 |
+
+In total this is 165 F faster (162 F with 0/1@8 from the previous section). For 24/0@11, 24/1@10 and 25/1, the plan with the most successes got hit when the detonating shot missed, so the next plan was used.
+
+Formations not changed:
+- 0/0@8, 24/0@12: every plan that met the rule got hit when the detonating shot missed (the current plan does not).
+- 18/1@19: no plan met the rule (the faster plans are weak right after contact).
+
+MAME (ND, 4 x 600 s; the 9 formations above and 0/1@8): clean starts 325/325 (before 305/305), starts right after contact 57/72 (before 57/74). The orb check (character 10, all 3328 cases) found no missing plan and no failure.

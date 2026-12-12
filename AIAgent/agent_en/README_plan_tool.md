@@ -119,10 +119,13 @@ For each character and formation with a current plan (by default, formations who
      formations whose first script wait is 0 also a start one frame late) are at least 2 and at least the current plan's
    - Its successes out of 6 shifted starts are at least the current plan's
    - In orb formations (when there is no orb plan), it succeeds whenever the current plan does
+     (with `--orb-keep` on merge, a plan that falls short only here is also taken, and for each K it fails the current plan is
+     kept as that character's orb plan (`orb_plans`). The agent looks there first in orb formations, so it normally uses the
+     new plan and the previous plan only with an orb at that K. Since 2026-12-12)
    - It is not hit when the detonating shot misses and the player stays at the detonation position (if the current plan is not)
-   - Its successes when started with the player right after being hit (6 starts, 0-48 frames after the hit; `perfect/hit_states.json`)
+   - Its successes when started with the player right after formation-zako contact (6 starts, 0-48 frames after the hit; `perfect/hit_states.json`)
      are not more than `--dmg-tol` (default 2) below the current plan's (since 2026-12-11; in real matches a formation often
-     comes right after the player is hit by a 1P attack). The states right after a hit were made per character from hits
+     comes right after the player is hit by a 1P attack). The states right after contact were made per character from hits
      recorded in MAME (character 0 uses 10's)
    `sim` candidates that end early but only lack successes from shifted starts (3 or 6) are also retried, up to `--refine`
    (default 4) per formation, with one firing action at a time shifted by +-2 or +-4 frames or by +-$180 sideways (up to 24 plans
