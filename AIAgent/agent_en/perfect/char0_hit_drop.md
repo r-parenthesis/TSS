@@ -226,3 +226,16 @@ Plans were made from records of human play of 6 of the 7 formations removed in t
 | 3/0@17 | 105 F -> 69 F | 1/6 -> 1/6 | 16/19 / 27/29 | reverted |
 
 As with the searched plans, plans that do not lose successes right after contact in the simulator often did worse in MAME. The 6 simulator starts right after contact do not seem to be enough to tell how a plan does in MAME. The orb check (character 10, all 3328 cases) found no missing plan and no failure.
+
+## Plans made from human play (2026-12-13, evening; record 20261213_154549)
+
+Plans were made from a record of human play of 24/1@16, 9/0@18 and 8/0@20 (same rule as before).
+
+| Formation | Current plan -> plan from human play | Right after contact (simulator) | MAME right after contact (new / before) | Result |
+|---|---|---|---|---|
+| 8/0@20 | 72 F -> 63 F | 1/6 -> 1/6 | 28/58 / 26/55 | merged |
+| 9/0@18 | 78 F -> 69 F | 1/6 -> 1/6 | 57/79 / 80/93 | reverted |
+
+MAME (ND, 4 x 600 s; before = 6f8f3a6): clean starts 322/322 (before 322/324; both failures before were with the current 9/0@18 plan). 9/1@20 (10/18, before 7/21) and 10/1@19 (11/19, before 2/7), run alongside, did better with the plans merged in the previous section.
+
+For 24/1@16, every plan from human play was more than 3 F slower than the current plan (108 F, 1/6 right after contact), so none met the rule (the best trade-offs between speed and successes right after contact were 114 F with 2/6, 120 F with 3/6 and 150 F with 6/6). The orb check (character 10, all 3328 cases) found no missing plan and no failure.
