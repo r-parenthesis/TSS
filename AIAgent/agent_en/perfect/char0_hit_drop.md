@@ -210,3 +210,19 @@ Of the continued search results (`faster_result2.json`, updated 2026-12-13 14:49
 For 9/0@19 and 9/1@19, both the current and the new plans succeed in 2 of 3 and 4 of 6 shifted starts.
 
 MAME (ND, 4 x 600 s; the 3 formations above in different orders; before = da58fea): clean starts 324/325 (before 257/259), starts right after contact 73/176 (before 89/222). Right after contact per formation: 8/1@20 22/46 (before 36/65), 9/0@19 25/66 (before 24/77), 9/1@19 26/64 (before 29/80). The one clean failure happened with the previous plan (used for even-health formations and the like). The orb check (character 10, all 3328 cases) found no missing plan and no failure.
+
+## Plans made from human play (2026-12-13; records 20261213_145306 and 20261213_150426)
+
+Plans were made from records of human play of 6 of the 7 formations removed in the previous section and of 3/0@17 (same rule as before; plans that get hit when the detonating shot misses are left out). With all 7 merged, MAME gave 91/135 (67%) for starts right after contact, lower than 137/172 (80%) before (2fcc0fb). Only the 2 formations that improved were kept (90 F faster in total).
+
+| Formation | Current plan -> plan from human play | Right after contact (simulator) | MAME right after contact (new / before) | Result |
+|---|---|---|---|---|
+| 10/1@19 | 186 F -> 117 F | 1/6 -> 3/6 | 11/16 / 9/16 | merged |
+| 9/1@20 | 87 F -> 66 F | 0/6 -> 1/6 | 7/13 / 2/10 | merged |
+| 3/1@17 | 117 F -> 69 F | 1/6 -> 1/6 | 11/16 / 14/16 | reverted |
+| 28/0@18 | 123 F -> 111 F | 1/6 -> 1/6 | 22/31 / 36/39 | reverted |
+| 9/0@15 | 90 F -> 81 F | 1/6 -> 1/6 | 21/28 / 45/53 | reverted |
+| 0/1@15 | 96 F -> 90 F | 1/6 -> 2/6 | 3/12 / 4/9 | reverted |
+| 3/0@17 | 105 F -> 69 F | 1/6 -> 1/6 | 16/19 / 27/29 | reverted |
+
+As with the searched plans, plans that do not lose successes right after contact in the simulator often did worse in MAME. The 6 simulator starts right after contact do not seem to be enough to tell how a plan does in MAME. The orb check (character 10, all 3328 cases) found no missing plan and no failure.
