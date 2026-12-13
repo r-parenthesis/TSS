@@ -41,6 +41,12 @@ local CONFIG = {
   log_every  = 60,     -- log interval (frames)
   result_file = nil,   -- e.g. "results.txt". At the end of every round, appends a line "frame 1P-life 2P-life winner (1P / 2P / draw) K.O.-type elapsed-frames"
                        -- (for comparing versions in agent vs agent matches). Results are also printed to MAME's console
+  -- record for finding where things stop (2026-12-13). Writes the stages within each frame (send the state, wait for
+  -- the reply, output the input) to a file, one line per frame. If MAME freezes, the last line shows where (README_trace.md).
+  -- nil: not written. Every trace_rotate frames, what was written so far is moved to "<name>.old" and the file starts over
+  -- (so it does not grow large)
+  trace_file   = "tss_trace.txt",
+  trace_rotate = 18000,  -- 18000 frames = about 5 minutes
   -- button assignment (game-side meaning to be confirmed; assumes A=shot, B=bomb)
   btn_fire   = "P2 A",
   btn_bomb   = "P2 B",
@@ -425,6 +431,56 @@ end
 --         the previous input when the reply for the next frame does not arrive within py_timeout (2026-12-09)
 --   All numbers are decimal. Coordinates are internal units (128 = 1 dot, Y larger toward the top).
 -- ---------------------------------------------------------------------------
+-- ---------------------------------------------------------------------------
+-- record for finding where things stop (CONFIG.trace_file. README_trace.md)
+--   One line per frame. A line starts with "<frame> +<ms since the previous frame>"; every 600 frames "@<time>" is added.
+--   Then a mark is added for each stage, in order:
+--     c / c+ / c-  going to connect to Python / connected / could not connect
+--     s            finished reading the state and putting it in the form to send
+--     w            starting to send (if it stopped here, the socket write did not return)
+--     W<ms> / Wx   finished sending (ms taken) / could not send
+--     r<ms>        the reply came (ms waited)
+--     t<ms> / th   the reply did not come within py_timeout / then the "input for the next frame" was used
+--     x            record only (does not wait for a reply)
+--     a            finished outputting the input
+--     e<ms>        this frame's Lua work finished (ms taken)
+--   With side = "both", each side's marks are preceded by 1P / 2P.
+--   If the last line ends with "e", the Lua work had finished and MAME stopped after that (in emulation or drawing).
+--   The file is written without a buffer (so what was written remains even if MAME is closed by force).
+--   ms are differences of os.clock (elapsed time on Windows, CPU time on Linux)
+-- ---------------------------------------------------------------------------
+local TRACE = { f = nil, n = 0, t_prev = nil, t_begin = 0 }
+local function trace_open()
+  if not CONFIG.trace_file then return end
+  TRACE.f = io.open(CONFIG.trace_file, "w")
+  if TRACE.f then
+    TRACE.f:setvbuf("no")
+    TRACE.f:write("# tss_p2_agent.lua trace, started " .. os.date("%Y-%m-%d %H:%M:%S"))
+  else
+    print("[agent] trace: WARNING: cannot open " .. CONFIG.trace_file)
+  end
+end
+trace_open()
+if TRACE.f then print("[agent] trace: writing to " .. CONFIG.trace_file) end
+local function tr(s) if TRACE.f then TRACE.f:write(s) end end
+local function ms_since(t0) return math.floor((os.clock() - t0) * 1000 + 0.5) end
+local function trace_begin(frame)
+  if not TRACE.f then return end
+  TRACE.n = TRACE.n + 1
+  if CONFIG.trace_rotate and TRACE.n % CONFIG.trace_rotate == 0 then
+    local old = CONFIG.trace_file .. ".old"
+    TRACE.f:close(); TRACE.f = nil
+    os.remove(old); os.rename(CONFIG.trace_file, old)
+    trace_open()
+    if not TRACE.f then return end
+  end
+  local now = os.clock()
+  local dt = TRACE.t_prev and math.floor((now - TRACE.t_prev) * 1000 + 0.5) or 0
+  TRACE.t_prev, TRACE.t_begin = now, now
+  TRACE.f:write(string.format("\n%d +%d%s", frame, dt, (TRACE.n % 600 == 1) and (" @" .. os.date("%H:%M:%S")) or ""))
+end
+local function trace_end() tr(" e" .. ms_since(TRACE.t_begin)) end
+
 -- One connection to Python per side controlled by the AI (new_conn).
 --   First sends "M <mode> <p1_cpu 0/1> <perfect_demo 0/1> <side>". With side = 1, Python swaps 1P and 2P in the received
 --   RAM and registers (older Python versions do not read side, so put tss_side_proxy.py in between for 1P)
@@ -436,9 +492,11 @@ local function new_conn(port, sd)
 end
 
 local function connect(c)
+  tr(" c")
   c.sock = emu.file("rw")
   local err = c.sock:open("socket." .. CONFIG.py_host .. ":" .. c.port)
   c.ok = (err == nil)
+  tr(c.ok and "+" or "-")
   if c.ok then
     c.rbuf = ""; print(string.format("[agent] %dP: connected to Python (port %d)", c.sd.n, c.port))
     pcall(function() c.sock:write(string.format("M %s %d %d %d\n", CONFIG.mode,
@@ -523,9 +581,18 @@ local function ensure_conn(c)
   return c.ok
 end
 
+-- send (writes marks before and after sending to the record for finding where things stop)
+local function sock_send(c, msg)
+  tr(" s w")
+  local t0 = os.clock()
+  local ok = pcall(function() c.sock:write(msg) end)
+  tr(ok and (" W" .. ms_since(t0)) or " Wx")
+  return ok
+end
+
 local function remote_decide(c, s)
   if not ensure_conn(c) then return local_decide(s) end
-  local ok = pcall(function() c.sock:write(encode(s)) end)
+  local ok = sock_send(c, encode(s))
   if not ok then c.ok = false; return local_decide(s) end
   -- Replies are "A <bits> <frame> [<bits for the next frame>]". Read all replies that have arrived, including late old
   -- ones, and use the newest. Return as soon as the reply for this frame arrives. After py_timeout, if the newest reply is
@@ -535,11 +602,13 @@ local function remote_decide(c, s)
   while true do
     local d = c.sock:read(4096)
     if d and #d > 0 then c.rbuf = c.rbuf .. d end
-    if read_replies(c, s.frame) then return c.last end
+    if read_replies(c, s.frame) then tr(" r" .. ms_since(t0)); return c.last end
     if os.clock() - t0 > CONFIG.py_timeout then
       c.stats.late = c.stats.late + 1
+      tr(" t" .. ms_since(t0))
       if c.nxt and c.nxt.frame == s.frame then
         c.stats.hinted = c.stats.hinted + 1
+        tr(" th")
         return c.nxt.a
       end
       return c.last
@@ -551,8 +620,9 @@ end
 -- would slow the game). Prefix an "X" line to tell Python to only record without deciding. W lines that have arrived are applied
 local function send_only(c, s)
   if not ensure_conn(c) then return end
-  local ok = pcall(function() c.sock:write("X\n" .. encode(s)) end)
+  local ok = sock_send(c, "X\n" .. encode(s))
   if not ok then c.ok = false; return end
+  tr(" x")
   local d = c.sock:read(4096)
   if d and #d > 0 then c.rbuf = c.rbuf .. d end
   read_replies(c, nil)
@@ -664,6 +734,7 @@ local function track_round()
 end
 
 emu.register_frame_done(function()
+  trace_begin(machine.screens[":screen"]:frame_number())
   tick_frame()
   local p1 = ADR.p1_obj
   local in_game = u8(p1 + OBJ.active) ~= 0
@@ -679,6 +750,7 @@ emu.register_frame_done(function()
   for _, act in ipairs(ACTIVE) do
     local sd, c = act.sd, act.conn
     local me = sd.obj
+    if #ACTIVE > 1 then tr(" " .. sd.n .. "P") end
     if CONFIG.mode == "record" then
       -- record only: send the state every frame during a match (replies are not used)
       if in_game and u8(me + OBJ.active) ~= 0 then remote_decide(c, read_state(sd)) end
@@ -695,6 +767,7 @@ emu.register_frame_done(function()
         local s = read_state(sd)
         local a = remote_decide(c, s)
         apply(sd, a)
+        tr(" a")
         if log and s.frame % CONFIG.log_every == 0 then
           log:write(string.format("%dP f=%d x=%04x y=%04x slowed=%s shots=%d gauge=%04x/%04x charging=%s bombs=%d bombing=%s boss=%s bshots=%d deaths=%d objs=%d in=%s%s%s%s%s%s late=%d hinted=%d\n",
             sd.n, s.frame, s.x, s.y, tostring(s.slowed), s.shots, s.gauge, s.gauge_max, tostring(s.charging), s.bombs, tostring(s.bombing),
@@ -713,8 +786,12 @@ emu.register_frame_done(function()
       end
     end
   end
+  trace_end()
 end)
 
 local stop_sub = emu.add_machine_stop_notifier(function()
   if log then log:close() end
+  tr("\n# stop " .. os.date("%Y-%m-%d %H:%M:%S") .. "\n")
+  if TRACE.f then TRACE.f:close(); TRACE.f = nil end
 end)
+TRACE.stop_sub = stop_sub   -- without a reference the notifier can be dropped (TRACE stays, as the per-frame work refers to it)
