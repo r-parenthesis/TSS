@@ -158,3 +158,55 @@ Formations not changed:
 - 18/1@19: no plan met the rule (the faster plans are weak right after contact).
 
 MAME (ND, 4 x 600 s; the 9 formations above and 0/1@8): clean starts 325/325 (before 305/305), starts right after contact 57/72 (before 57/74). The orb check (character 10, all 3328 cases) found no missing plan and no failure.
+
+## Merging the continued search (2026-12-13)
+
+Of the continued search results (`faster_result2.json`, updated 2026-12-13 09:18), the 64 faster plans not in the earlier files were checked again. In the previous section, plans that lost 1/6 right after contact also did worse in MAME, so this time they were merged with `--dmg-tol 0` (no plan with fewer successes right after contact than the current plan) and `--orb-keep`. 25 were taken (none kept the previous plan for an orb). Of these, the 7 whose success rate right after contact dropped in MAME were removed, and the 18 below were kept (333 F faster in total). The other 39 all had fewer successes right after contact than the current plan.
+
+| Formation | Current plan -> faster plan | Right after contact |
+|---|---|---|
+| 10/1@18 | 126 F -> 120 F | 2/6 -> 2/6 |
+| 26/1@8 | 243 F -> 186 F | 6/6 -> 6/6 |
+| 20/1@10 | 126 F -> 114 F | 1/6 -> 1/6 |
+| 28/1@18 | 120 F -> 111 F | 1/6 -> 1/6 |
+| 3/0@17 | 117 F -> 105 F | 1/6 -> 1/6 |
+| 24/1@16 | 117 F -> 108 F | 1/6 -> 1/6 |
+| 30/0@19 | 120 F -> 96 F | 1/6 -> 1/6 |
+| 10/0@20 | 114 F -> 108 F | 1/6 -> 1/6 |
+| 10/1@20 | 114 F -> 108 F | 1/6 -> 1/6 |
+| 10/0@19 | 186 F -> 114 F | 1/6 -> 1/6 |
+| 26/0@20 | 108 F -> 90 F | 1/6 -> 1/6 |
+| 26/1@20 | 111 F -> 81 F | 1/6 -> 1/6 |
+| 0/0@13 | 105 F -> 96 F | 1/6 -> 1/6 |
+| 26/0@15 | 102 F -> 90 F | 1/6 -> 1/6 |
+| 0/0@15 | 96 F -> 90 F | 1/6 -> 1/6 |
+| 23/0@15 | 96 F -> 90 F | 1/6 -> 1/6 |
+| 0/0@14 | 99 F -> 93 F | 1/6 -> 1/6 |
+| 9/0@20 | 87 F -> 54 F | 0/6 -> 0/6 |
+
+MAME (ND, 4 x 600 s; 25 formations; before = da58fea): clean starts 349/349 (before 298/298), starts right after contact 63/101 (before 81/123).
+
+The 7 removed (MAME right after contact, new / before): 3/1@17 (2/5 / 11/12), 10/1@19 (0/2 / 2/2), 28/0@18 (3/4 / 6/6), 1/0@8 (2/3 / 3/3), 9/0@15 (2/4 / 4/6), 9/1@20 (2/3 / 3/4), 0/1@15 (2/4 / 3/5).
+
+3/0@17 and 24/1@16 had no starts right after contact in the 25-formation check, so they were checked again on their own (showing only one formation repeats the same flow every time, so runs mixed with other formations to change the flow were added).
+
+| Formation | MAME right after contact (new) | MAME right after contact (before) | Simulator (new and before) |
+|---|---|---|---|
+| 3/0@17 | 24/34 (71%) | 26/31 (84%) | 1/6 (only 48 frames after contact succeeds) |
+| 24/1@16 | 17/41 (41%) | 15/33 (45%) | 1/6 (only 48 frames after contact succeeds) |
+
+3/0@17 is somewhat lower with the new plan, and 24/1@16 is about the same. Both have few starts and the difference is not clear, so both keep the new plans. The orb check (character 10, all 3328 cases) found no missing plan and no failure.
+
+## Merging the continued search (2026-12-13, afternoon)
+
+Of the continued search results (`faster_result2.json`, updated 2026-12-13 14:49), the 5 faster plans not in the earlier files were checked again with `--dmg-tol 0` and `--orb-keep`, as in the previous section. 3 were taken, 27 F faster in total (none kept the previous plan for an orb). 9/0@18 and 8/0@20 were not taken because their successes right after contact drop from 1/6 to 0/6.
+
+| Formation | Current plan -> faster plan | Right after contact |
+|---|---|---|
+| 8/1@20 | 72 F -> 63 F | 1/6 -> 1/6 |
+| 9/0@19 | 72 F -> 60 F | 0/6 -> 0/6 |
+| 9/1@19 | 72 F -> 66 F | 0/6 -> 0/6 |
+
+For 9/0@19 and 9/1@19, both the current and the new plans succeed in 2 of 3 and 4 of 6 shifted starts.
+
+MAME (ND, 4 x 600 s; the 3 formations above in different orders; before = da58fea): clean starts 324/325 (before 257/259), starts right after contact 73/176 (before 89/222). Right after contact per formation: 8/1@20 22/46 (before 36/65), 9/0@19 25/66 (before 24/77), 9/1@19 26/64 (before 29/80). The one clean failure happened with the previous plan (used for even-health formations and the like). The orb check (character 10, all 3328 cases) found no missing plan and no failure.
