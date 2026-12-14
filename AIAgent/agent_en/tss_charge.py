@@ -18,19 +18,25 @@ Aim (formation 12):
 
 Aim (bubble formations 32-35; 36-39 are the same scripts):
   The plans assume taking the star coin that comes with the formation. With the frame the formation appears = 0, the coin
-  turns to the star face at 40 and is released at 49 (it cannot be taken while carried; the same for every speed, script and
-  direction). So the extra attack should reach the position where the opponent's player is in the perfect plan at frame 49,
-  the first frame the opponent can take it. If that is not possible, reaching it by 79 (the star face ends) is enough.
+  turns to the star face at 40. It cannot be taken while carried; if not shot, it is released at 49 (the same for every
+  speed, script and direction), but the plans shoot the carrier, so it is released at 21-48. So the extra attack should
+  reach the position where the opponent's player is in the perfect plan at the first frame the opponent can take the star
+  coin (the later of 40 and the frame the coin is released in the plan; the 4th value in where). For "reach": "y"
+  characters (Yan, Griffon, de Kesbey), time the attack, after its hit detection starts, to come to the height of the star
+  coin's Y at that frame (the 5th value in where; measured by running the plan in the simulator). If that is not possible,
+  reaching it by 79 (the star face ends) is enough.
   These formations come after a warning, so decide at the warning start (the frame $C50A becomes 3; $C509, $C50B and $C50C
   already hold the next formation) ("cue": "warning"). The start is expected "predict" (121) frames of "warning_to_start"
   after the warning start (121-154 in the records; unchanged with own extra attack on the opponent's field), and the release
-  and charge start times are set from it. Characters whose attack takes longer than 49 frames to reach release before the
-  start. When releasing after the expected start, wait to see the real start and redo the time. If charging cannot start in
-  time (characters/positions with long charge + reach), do not send.
-  There is also a way to start charging before the warning ("enabled" of "pre_warning"; false by default, not used): when
-  the warning counter is 0 (a warning usually comes once the field is cleared), characters that cannot be in time from the
-  warning start begin charging with the warning start estimated from the zako left. Only about 1/3 of the warnings bring a
-  bubble formation, which cannot be told beforehand, so otherwise the shot is released at level 2 right away.
+  and charge start times are set from it. Characters whose attack takes longer than the aimed frame to reach release before
+  the start. When releasing after the expected start, wait to see the real start and redo the time. If charging cannot
+  start in time (characters/positions with long charge + reach), do not send.
+  There is also a way to start charging before the warning ("enabled" of "pre_warning"; "chars" can limit own characters):
+  when the warning counter is 0 (a warning usually comes once the field is cleared), characters that cannot be in time from
+  the warning start begin charging with the warning start estimated from the zako left ("warning_after_n"; when the median
+  of the estimate comes to the middle of the range in which the shot can be released on time). Only about 1/3 of the
+  warnings bring a bubble formation, which cannot be told beforehand, so otherwise the shot is released at level 2 right
+  away.
 
 No simulator look-ahead (one takes several to over ten ms, too long together with the other processing). Instead, decide
 by reading a little RAM every frame:
@@ -43,17 +49,25 @@ by reading a little RAM every frame:
      number n of zako left on the opponent's field ("start_after_n"; 10%, 50%, 90% in the records).
   3. When to start charging: so that the aimed frame falls in the time the shot can be released at level 2 (with a full gauge
      max $3000, HOLD_FULL frames of the 64 frames from level 2 to level 3; otherwise level 2 can be held up to HOLD_EXTRA
-     frames). With n left, start charging when the 90% value of the time to the start is at most "frames to level 2 + frames
-     level 2 can be held + frames to reach - aim" (starting earlier tends to release before the formation starts).
+     frames). With n left, start charging when the 50% value of the time to the start is at most the middle of "frames to
+     level 2 + frames to reach - aim" and "that + frames level 2 can be held" (less off whether the start comes earlier or
+     later than estimated).
   4. When the opponent's formation really starts (the frame the direction $C50C has changed and $C50A is neither 2 nor 3;
      with a warning, the direction changes at the warning start), redo
      the release time: release = start + aim - frames to reach + adjust. If that has passed, release as soon as level 2 is
      reached. If not charging (e.g. after a warning), start charging now if the attack can still reach before the 4th zako
      disappears.
   5. Frames to reach: "land" in "chars" (per own character and the opponent's player position; values at base speed
-     L = 8, 14, 20, linearly interpolated between). Frames to charge to level 2 come from "rate" (the P ROM table value).
+     L = 8, 14, 20 and own speed correction value $D22C (0-24; changes with perfects and as time passes, and the larger it
+     is, the faster the extra attack moves after its hit detection starts) = 0, 24, linearly interpolated between). $D22C is read when deciding, and
+     the decision is redone when the opponent's formation starts.
+     Frames to charge to level 2 come from "rate" (the P ROM table value).
      For Yan, Griffon and de Kesbey ("reach": "y"), whether the attack reached the aimed position is judged by Y (the
      height in the field) only (their extra attacks move far sideways by random numbers; land was measured that way too).
+     An extra attack has no hit detection for a while after it appears (for most characters, it rises from the bottom of
+     the opponent's field to the top edge, stops once, and comes down from there). Hit detection starts when +$34 of the
+     object becomes nonzero (about 60-100 frames after the release), so arrival is judged only with objects whose +$96 and
+     +$34 are both nonzero (land was measured that way too).
 
 While charging:
   - Perfect plans are not used (a running plan is stopped, and no plan starts for own formations that start meanwhile; no
@@ -64,7 +78,7 @@ While charging:
     soon as level 2 is reached (if a warning starts while charging for formation 12 and a bubble formation comes, release
     for the bubble formation).
 
-After a release, the time the extra attack reaches the aimed position (the player position in the plan; its height for
+After a release, the time the extra attack with hit detection reaches the aimed position (the player position in the plan; its height for
 characters with "reach": "y") is watched, and the difference from the aimed frame is logged ("[charge] ... reached the plan position"; the time it comes near the opponent's
 player is logged too, for reference. The list of differences is also in "[agent] charge attacks:" at the end of the match).
 
@@ -73,6 +87,7 @@ Usage: tss_p2_agent.py uses it by default (off with --no-charge-ex; another sett
 import json
 import math
 import os
+import statistics
 import struct
 import sys
 
@@ -83,6 +98,7 @@ FIRE = 16
 # RAM (offset from $100000). Self = 2P (when playing the 1P side, the RAM after tss_side swaps it)
 GAUGE, GAUGE_MAX = 0xD088, 0xD08A      # charge gauge / its max ($1000 per level)
 MY_CHAR, MY_L = 0xD007, 0xD212         # own character / base speed L
+MY_SPEED_CORR = 0xD22C                 # own side's speed correction value (0-24; changes with perfects and as time passes). The larger, the faster a released extra attack moves after its hit detection starts
 MY_STATE = 0x5940                      # player state (5 knocked back, 6 stunned)
 OPP_CHAR = 0xC007                      # opponent's character
 # opponent's script state (0 = spawning, 1 = finished spawning, 2 = next chosen, 3 = warning), number, speed, direction
@@ -95,11 +111,23 @@ OPP_P1 = 0x2500                        # opponent's player (Y, X; $1025xx)
 WARN_STATE = 3                         # $C50A = 3: warning ($C509, $C50B and $C50C already hold the next formation)
 STEP_RATE = 0x40                       # gauge increase per frame above level 1 (same for all characters)
 LEVEL = 0x1000
+EX_HIT = 0x34                          # extra attack object: nonzero when it has hit detection (0 during the entry move right after it appears)
+COIN_BAND = 0x400                      # came to the coin height: the extra attack's Y within this of the coin's Y
 CHAR_ALIAS = {0: 10}                   # for the opponent's character 0, use the plan positions of 10
 
 
 def _u16(m, a):
     return struct.unpack(">H", bytes(m[a:a + 2]))[0]
+
+
+def _monotone(tab):
+    """Make a table for n zako left [10%, 50%, 90%] non-decreasing in n (the maximum from the smaller n, so that the
+    spread of an n with few samples does not give an earlier start estimate with more zako left)"""
+    out, m = {}, None
+    for n in sorted(tab):
+        m = list(tab[n]) if m is None else [max(a, b) for a, b in zip(m, tab[n])]
+        out[n] = m
+    return out
 
 
 def opp_next(ram):
@@ -117,6 +145,16 @@ def opp_next(ram):
     return ram[OPP_GRP_PERM + 4 * g + k], 1 - ram[OPP_DIR], sp, ram[OPP_WARN]
 
 
+def coin_key(y):
+    """The star coin Y part of a land key (rounded to $400)"""
+    return f"{int(round(y / 0x400)) * 0x400:04x}"
+
+
+def _where(t):
+    """Log: the aimed position"""
+    return f"(star coin height Y {t['ty']:04x})" if t.get("ty") is not None else f"({t['pos']})"
+
+
 def opp_zako(ram):
     """Number of zako on the opponent's field"""
     return sum(1 for i in range(30) if ram[i * 0x100 + 0x28] and ram[i * 0x100 + 0x7B] in (1, 2, 3))
@@ -130,7 +168,9 @@ class ChargeEX:
     WAIT_OVER = 90        # release if the opponent's formation has not started this many frames after the level-2 wait
     RELEASE_FRAMES = 2    # frames A is kept released when releasing
     NEAR_LEVEL3 = 3 * STEP_RATE   # with a full max, release before the time when the gauge gets this close to $3000
+    AIM_TOL = 3           # tallying arrivals: up to this many frames before the aim counts as in the window (the coin height band is $400)
     COOLDOWN = 30         # after a release, wait this long before planning again
+    WARN_BIAS_N = 8       # offset added to the estimate before a warning: the median over this many recent warnings in this match
     PLAN_GUARD = 120      # do not start a perfect plan for own formations when charging is likely to start within this (it would be stopped midway)
 
     def __init__(self, path=CONFIG_PATH, log=None):
@@ -141,9 +181,11 @@ class ChargeEX:
         self.chars = {int(k): v for k, v in self.cfg.get("chars", {}).items()}
         self.level = int(self.cfg.get("level", 2))
         self.start_n = {int(k): v for k, v in self.cfg.get("start_after_n", {}).items() if not k.startswith("_")}
+        self.warn_n = _monotone({int(k): v for k, v in self.cfg.get("warning_after_n", {}).items() if not k.startswith("_")})
         self.warn_start = int(self.cfg.get("warning_to_start", {}).get("predict", 121))
-        # start charging before the warning ("pre_warning"; not used by default)
+        # start charging before the warning ("enabled" of "pre_warning")
         self.pre_warn = bool(self.cfg.get("pre_warning", {}).get("enabled", False))
+        self.pre_warn_chars = self.cfg.get("pre_warning", {}).get("chars")     # own characters to use it for (null: all)
         self.warn_scripts = sorted(k for k, v in self.targets.items()
                                    if self.targets.get(int(v.get("same_as", k)), {}).get("cue") == "warning"
                                    and "same_as" not in v)
@@ -166,6 +208,8 @@ class ChargeEX:
         self.in_window = 0        # of those, how many were between the aimed frame and the 4th zako's disappearance
         self.near_log = []        # time the attack came near the opponent's player minus the aimed frame (for reference)
         self.note_key = None      # do not log the same thing again and again
+        self.warn_track = None    # start estimates (50%) after the opponent's spawning ends with the warning counter at 0
+        self.warn_bias_log = []   # real start - estimate per formation after a warning (this opponent's clearing speed)
 
     # ---- values per character -------------------------------------------------------------
     def _char(self, ch):
@@ -181,46 +225,67 @@ class ChargeEX:
         rate = int((self._char(ch) or {}).get("rate", STEP_RATE)) or STEP_RATE
         return 1 + math.ceil(LEVEL / rate) + (LEVEL // STEP_RATE) * (self.level - 1)
 
-    def land(self, ch: int, L: int, pos: str):
-        """Frames from release until the attack reaches the opponent's player position pos ("X,Y") (interpolated by L), and the adjustment (adjust). (None, 0) if unknown"""
+    @staticmethod
+    def _interp(xs, vs, x):
+        """The value at x, linearly interpolated from the values vs at the points xs (None skipped). Outside the range, the end value. None if no points"""
+        pts = [(a, v) for a, v in zip(xs, vs) if v is not None]
+        if not pts:
+            return None
+        if x <= pts[0][0]:
+            return pts[0][1]
+        if x >= pts[-1][0]:
+            return pts[-1][1]
+        for (a0, v0), (a1, v1) in zip(pts, pts[1:]):
+            if a0 <= x <= a1:
+                return v0 + (v1 - v0) * (x - a0) / (a1 - a0)
+        return pts[-1][1]
+
+    def land(self, ch: int, L: int, pos: str, corr: int = 0):
+        """Frames from release until the attack reaches the opponent's player position pos ("X,Y") (interpolated by L and
+        the speed correction value $D22C corr), and the adjustment (adjust). (None, 0) if unknown. A land value is a list of [values per land_L]
+        per land_P ($D22C) (the old form of only [values per land_L] is for $D22C = 0)"""
         c = self._char(ch)
         if c is None or not c.get("land") or c["land"].get(pos) is None:
             return None, 0
-        pts = [(l, v) for l, v in zip(self.cfg.get("land_L", [8, 14, 20]), c["land"][pos]) if v is not None]
-        if not pts:
+        rows = c["land"][pos]
+        if not rows or not isinstance(rows[0], list):
+            rows = [rows]
+        lx = self.cfg.get("land_L", [8, 14, 20])
+        px = self.cfg.get("land_P", [0])[:len(rows)]
+        v = self._interp(px, [self._interp(lx, r, L) for r in rows], corr)
+        if v is None:
             return None, 0
-        if L <= pts[0][0]:
-            v = pts[0][1]
-        elif L >= pts[-1][0]:
-            v = pts[-1][1]
-        else:
-            v = pts[-1][1]
-            for (l0, v0), (l1, v1) in zip(pts, pts[1:]):
-                if l0 <= L <= l1:
-                    v = v0 + (v1 - v0) * (L - l0) / (l1 - l0)
-                    break
         return int(round(v)), int(c.get("adjust", 0))
 
     def y_only(self, ch: int) -> bool:
         """Characters whose arrival at the aimed position is judged by Y (the height in the field) only ("reach": "y")"""
         return (self._char(ch) or {}).get("reach") == "y"
 
-    def target(self, sc, sp, d, opp_ch, ch, L):
-        """The aim: dict(aim, end, pos, land, adjust). None if not configured"""
+    def target(self, sc, sp, d, opp_ch, ch, L, corr=0):
+        """The aim: dict(aim, end, pos, land, adjust, cue, ty, corr). None if not set. corr: own speed correction value $D22C (adjusts the reach time).
+        ty: for "reach": "y" characters when where has the star coin's Y (bubble formations), that Y (aim for the time the extra
+        attack comes to that height). Otherwise None (the player position in the plan)"""
         t = self.targets.get(sc)
         if t is None:
             return None
         base = self.targets.get(int(t["same_as"]), {}) if "same_as" in t else t
-        aim = base.get("aim", {}).get(str(sp))
         oc, key = str(CHAR_ALIAS.get(opp_ch, opp_ch)), f"{sp}/{d}"
         w = t.get("where", {}).get(key, {}).get(oc) or base.get("where", {}).get(key, {}).get(oc)
-        if aim is None or w is None:
+        if w is None:
             return None
-        land, adj = self.land(ch, L, w[2] if len(w) > 2 else w[0])    # 3rd: the position the reach was measured at (a nearby one)
+        aim = w[3] if len(w) > 3 else base.get("aim", {}).get(str(sp))     # 4th: the aimed frame (bubble formations)
+        if aim is None:
+            return None
+        ty = None
+        lkey = w[2] if len(w) > 2 else w[0]                                # 3rd: the position the reach was measured at (a nearby one)
+        if len(w) > 4 and self.y_only(ch):                                 # 5th: the star coin's Y at that frame
+            ty = int(w[4], 16)
+            lkey = f"{lkey}|{coin_key(ty)}"
+        land, adj = self.land(ch, L, lkey, corr)
         if land is None:
             return None
         return {"aim": int(aim), "end": int(w[1]), "pos": w[0], "land": land, "adjust": adj,
-                "cue": base.get("cue", "zako")}
+                "cue": base.get("cue", "zako"), "ty": ty, "corr": corr}
 
     def hold_max(self, gmax):
         """Frames the shot can be released after reaching level 2"""
@@ -259,12 +324,14 @@ class ChargeEX:
             if self.state != "idle":
                 self.log(f"[charge] round over: stop ({self.state})")
             self.state, self.plan, self.prev_dir, self.pending, self.cur, self.watch = "idle", None, None, False, None, None
-            self.prev_ost = self.warn_skip = None
+            self.prev_ost = self.warn_skip = self.warn_track = None
             return
         # the opponent's formation start: the frame the direction has changed (next chosen; with a warning, it changes at the warning start) and $C50A is neither 2 nor 3
         ost, odir = ram[OPP_STATE], ram[OPP_DIR]
-        warned = ost == WARN_STATE and self.prev_ost is not None and self.prev_ost != WARN_STATE
+        prev_ost = self.prev_ost
+        warned = ost == WARN_STATE and prev_ost is not None and prev_ost != WARN_STATE
         self.prev_ost = ost
+        self._track_warning(ram, now, ost, prev_ost)
         if self.prev_dir is not None and odir != self.prev_dir:
             self.pending = True
         self.prev_dir = odir
@@ -289,8 +356,8 @@ class ChargeEX:
         if started:
             if self.plan is not None:
                 self._on_start(st, now, ch, gmax)
-            elif self.state == "idle" and now >= self.cool_until and (self.watch is None or self.watch["f0"] is not None):
-                self._react(st, now, ch, gmax)          # do not charge again if a shot was released before the start (watch f0 is None)
+            elif self.state == "idle" and now >= self.cool_until and (self.watch is None or self.watch["f0"] not in (None, now)):
+                self._react(st, now, ch, gmax)          # do not charge again if a shot was released before the start (watch f0 is None or this start)
 
         if self.state == "hold":
             self._hold(st, agent, now, gauge, gmax)
@@ -312,16 +379,19 @@ class ChargeEX:
                 return
             n = opp_zako(ram)
             q = self.start_after(n)
+            if p.get("pre_warning"):
+                # a warning comes next: the time from n zako left to the warning start (warning_after_n; for 0 left, minus
+                # the time since then) plus the time from the warning to the start
+                q = self.warn_n.get(n, q) if self.warn_n else q
             if q is not None and p.get("pre_warning"):
-                # a warning comes next: subtract the time since 0 zako were left, add the time from the warning to the start
                 if n == 0:
                     el = now - p.setdefault("clear_at", now)
                 else:
                     p.pop("clear_at", None)
                     el = 0
-                q = [max(0, v - el) + self.warn_start for v in q]
+                q = [max(0, v - el) + self.warn_start + self.warn_bias() for v in q]
             p["eta"] = q
-            if q is None or q[2] > p["lead_hi"]:
+            if q is None or q[1] > p["lead_mid"]:
                 return
             p["n"] = n
         else:
@@ -338,6 +408,47 @@ class ChargeEX:
         self._begin(st, agent, perfect, now, gauge, gmax)
 
     # ---- deciding ----------------------------------------------------------------------------
+    def warn_bias(self):
+        """Offset added to the estimate before a warning (the median over the recent WARN_BIAS_N in this match; 0 if none yet)"""
+        d = self.warn_bias_log[-self.WARN_BIAS_N:]
+        return int(statistics.median(d)) if d else 0
+
+    def _track_warning(self, ram, now, ost, prev_ost):
+        """Once the opponent's formation has finished spawning with the warning counter at 0, keep the start estimate from n
+        zako left every frame (50% of warning_after_n + the time from the warning to the start); when the formation after
+        the warning starts, add the median difference from the real start to warn_bias_log. If this match's opponent clears
+        slower (faster) than in the records, the estimate is shifted by that much (watched whether charging or not)"""
+        tr = self.warn_track
+        if ost == 1 and prev_ost == 0:
+            tr = self.warn_track = {"pred": [], "warn": None, "clear": None} if ram[OPP_WARN] == 0 else None
+        if tr is None:
+            return
+        if ost == 1 and tr["warn"] is None:
+            n = opp_zako(ram)
+            if n == 0:
+                tr["clear"] = now if tr["clear"] is None else tr["clear"]
+            else:
+                tr["clear"] = None
+            q = self.warn_n.get(n)
+            if q is not None:
+                el = 0 if tr["clear"] is None else now - tr["clear"]
+                tr["pred"].append(now + max(0, q[1] - el) + self.warn_start)
+        elif ost == WARN_STATE and prev_ost != WARN_STATE:
+            tr["warn"] = now
+        elif tr["warn"] is not None and ost not in (2, WARN_STATE):
+            if tr["pred"]:
+                self.warn_bias_log.append(int(statistics.median(now - t for t in tr["pred"])))
+            self.warn_track = None
+        elif ost in (0, 2) and prev_ost == 1 and tr["warn"] is None:
+            self.warn_track = None               # no warning came
+
+    def _lead_mid(self, cf, tg, lead_hi):
+        """Aimed frames from the charge start to the opponent's formation start: start charging when the median (50%) of the
+        estimated start comes here. The middle of the range in which the shot can be released on time (from reaching level 2
+        just at the release time to the end of the time level 2 can be held; less off whether the start comes earlier or later
+        than estimated)"""
+        return (cf + self.START_PAD + tg["land"] - tg["aim"] - tg["adjust"] + lead_hi) // 2
+
     def _arm(self, st, ch, gmax):
         """During the opponent's formation: if its next formation is a target, set the condition to start charging (the start is not known yet)"""
         ram = st.ram
@@ -345,7 +456,7 @@ class ChargeEX:
         if nx is None:
             return
         sc, d, sp, warn = nx
-        if warn == 0 and self.pre_warn:
+        if warn == 0 and self.pre_warn and (self.pre_warn_chars is None or ch in self.pre_warn_chars):
             self._arm_pre_warning(st, ch, gmax, d, sp)
             if self.plan is not None:
                 return
@@ -358,21 +469,22 @@ class ChargeEX:
                 self.log(f"[charge] f{st.frame}: the opponent's next formation is {sc} unless a warning comes "
                          f"(counter 0): decide when it starts")
             return
-        tg = self.target(sc, sp, d, ram[OPP_CHAR], ch, ram[MY_L])
+        tg = self.target(sc, sp, d, ram[OPP_CHAR], ch, ram[MY_L], ram[MY_SPEED_CORR])
         if tg is None:
             return
         cf = self.charge_frames(ch)
         # range of frames from the charge start to the opponent's formation start: too short and the attack cannot reach before the 4th zako disappears, too long and the shot is released before the start
         lead_lo = cf + 1 + tg["land"] - (tg["end"] - self.END_MARGIN)
         lead_hi = cf + self.hold_max(gmax) + tg["land"] - tg["aim"] - tg["adjust"]
+        lead_mid = self._lead_mid(cf, tg, lead_hi)
         self.plan = dict(tg, script=sc, speed=sp, dir=d, f0=None, start=None, release=None, lead_lo=lead_lo,
-                         lead_hi=lead_hi, eta=None, cf=cf)
+                         lead_hi=lead_hi, lead_mid=lead_mid, eta=None, cf=cf)
         self.state = "planned"
         self.stats["planned"] += 1
         self.log(f"[charge] f{st.frame}: the opponent's next formation is {sc}/{d} (speed {sp}): aim to reach "
-                 f"({tg['pos']}) at +{tg['aim']} into it (by +{tg['end'] - self.END_MARGIN} at the latest; "
-                 f"land {tg['land']}, adjust {tg['adjust']:+d}, charge {cf}); start charging "
-                 f"{lead_lo}..{lead_hi} frames before it starts")
+                 f"{_where(tg)} at +{tg['aim']} into it (by +{tg['end'] - self.END_MARGIN} at the latest; "
+                 f"land {tg['land']} at $D22C {tg['corr']}, adjust {tg['adjust']:+d}, charge {cf}); start charging about "
+                 f"{lead_mid} ({lead_lo}..{lead_hi}) frames before it starts")
 
     def _arm_pre_warning(self, st, ch, gmax, d, sp):
         """The warning counter is 0 (a warning usually comes once the field is cleared): if charging from the warning start
@@ -381,7 +493,8 @@ class ChargeEX:
         formation), so the median frames to reach over the bubble formations 32-35 is used. When the warning starts, the
         release time is redone for its script (if it is not a bubble formation, release as soon as level 2 is reached)"""
         ram = st.ram
-        tgs = [t for t in (self.target(s, sp, d, ram[OPP_CHAR], ch, ram[MY_L]) for s in self.warn_scripts) if t is not None]
+        tgs = [t for t in (self.target(s, sp, d, ram[OPP_CHAR], ch, ram[MY_L], ram[MY_SPEED_CORR]) for s in self.warn_scripts)
+               if t is not None]
         if not tgs:
             return
         tg = sorted(tgs, key=lambda t: t["land"])[len(tgs) // 2]
@@ -390,14 +503,15 @@ class ChargeEX:
             return                               # charging from the warning start is in time
         lead_lo = cf + 1 + tg["land"] - (tg["end"] - self.END_MARGIN)
         lead_hi = cf + self.hold_max(gmax) + tg["land"] - tg["aim"] - tg["adjust"]
+        lead_mid = self._lead_mid(cf, tg, lead_hi)
         self.plan = dict(tg, script="bubble", speed=sp, dir=d, f0=None, start=None, release=None, lead_lo=lead_lo,
-                         lead_hi=lead_hi, eta=None, cf=cf, pre_warning=True)
+                         lead_hi=lead_hi, lead_mid=lead_mid, eta=None, cf=cf, pre_warning=True)
         self.state = "planned"
         self.stats["planned"] += 1
         self.log(f"[charge] f{st.frame}: the opponent's warning counter is 0: if a warning brings a bubble formation "
-                 f"(direction {d}, speed {sp}), aim to reach about ({tg['pos']}) at +{tg['aim']} into it (land {tg['land']}, "
-                 f"charge {cf}); start charging {lead_lo}..{lead_hi} frames before it starts (it starts about "
-                 f"{self.warn_start} frames after the warning)")
+                 f"(direction {d}, speed {sp}), aim to reach about {_where(tg)} at +{tg['aim']} into it "
+                 f"(land {tg['land']} at $D22C {tg['corr']}, charge {cf}); start charging about {lead_mid} ({lead_lo}..{lead_hi}) "
+                 f"frames before it starts (it starts about {self.warn_start} frames after the warning)")
 
     def _on_warning(self, st, now, ch, gmax):
         """The opponent's warning started: if the next formation ($C509) is a target decided at a warning ("cue": "warning";
@@ -407,7 +521,7 @@ class ChargeEX:
         sc, sp, d = ram[OPP_SCRIPT], ram[OPP_SPEED], ram[OPP_DIR]
         if self.state not in ("idle", "planned", "hold") or self._char(ch) is None or gmax < self.level * LEVEL:
             return
-        tg = self.target(sc, sp, d, ram[OPP_CHAR], ch, ram[MY_L])
+        tg = self.target(sc, sp, d, ram[OPP_CHAR], ch, ram[MY_L], ram[MY_SPEED_CORR])
         if tg is None or tg["cue"] != "warning":
             p = self.plan
             if self.state == "hold" and p.get("pre_warning") and p.get("release") is None:
@@ -426,7 +540,7 @@ class ChargeEX:
             p.update(tg, script=sc, speed=sp, dir=d, f0=None, f0_pred=f0p, release=release)
             self.log(f"[charge] f{st.frame}: the opponent's warning started: its next formation is {sc}/{d} (speed {sp}), "
                      f"likely starting at +{self.warn_start}: release the charge at +{max(release, p['began'] + cf) - now} "
-                     f"(aim +{tg['aim']}, ({tg['pos']}), land {tg['land']})")
+                     f"(aim +{tg['aim']}, {_where(tg)}, land {tg['land']} at $D22C {tg['corr']})")
             return
         start = release - cf - self.START_PAD
         if max(now, start) + cf + tg["land"] > f0p + tg["end"] - self.END_MARGIN:
@@ -442,8 +556,8 @@ class ChargeEX:
         self.state = "planned"
         self.stats["planned"] += 1
         self.log(f"[charge] f{st.frame}: the opponent's warning started: its next formation is {sc}/{d} (speed {sp}), "
-                 f"likely starting at +{self.warn_start}: aim to reach ({tg['pos']}) at +{tg['aim']} into it (by "
-                 f"+{tg['end'] - self.END_MARGIN} at the latest; land {tg['land']}, adjust {tg['adjust']:+d}, charge {cf}); "
+                 f"likely starting at +{self.warn_start}: aim to reach {_where(tg)} at +{tg['aim']} into it (by "
+                 f"+{tg['end'] - self.END_MARGIN} at the latest; land {tg['land']} at $D22C {tg['corr']}, adjust {tg['adjust']:+d}, charge {cf}); "
                  f"start charging at +{max(now, start) - now}, release at +{max(release, max(now, start) + cf) - now}")
 
     def _react(self, st, now, ch, gmax):
@@ -455,7 +569,7 @@ class ChargeEX:
             return
         if sc not in self.targets or self._char(ch) is None or gmax < self.level * LEVEL or ram[MY_STATE] in (5, 6):
             return
-        tg = self.target(sc, sp, d, ram[OPP_CHAR], ch, ram[MY_L])
+        tg = self.target(sc, sp, d, ram[OPP_CHAR], ch, ram[MY_L], ram[MY_SPEED_CORR])
         if tg is None:
             return
         self.plan = dict(tg, script=sc, speed=sp, dir=d, f0=None, start=None, release=None, lead_lo=None,
@@ -478,10 +592,9 @@ class ChargeEX:
                 self.state, self.plan = "idle", None
                 self._react(st, now, ch, gmax)
             return
-        if sp != p["speed"] or d != p["dir"]:
-            tg = self.target(sc, sp, d, st.ram[OPP_CHAR], ch, st.ram[MY_L])
-            if tg is not None:
-                p.update(tg, speed=sp, dir=d)
+        tg = self.target(sc, sp, d, st.ram[OPP_CHAR], ch, st.ram[MY_L], st.ram[MY_SPEED_CORR])
+        if tg is not None:
+            p.update(tg, speed=sp, dir=d)                # if the speed, direction or $D22C changed, so does the reach time
         release = f0 + p["aim"] - p["land"] + p["adjust"]
         p.update(f0=f0, release=release)
         if self.state == "hold":
@@ -500,7 +613,7 @@ class ChargeEX:
         p["start"] = max(now, release - p["cf"] - self.START_PAD)
         self.log(f"[charge] f{st.frame}: the opponent's formation {sc}/{d} (speed {sp}) started: start charging at "
                  f"+{p['start'] - now}, release at +{max(release, now + p['cf']) - now} (aim +{p['aim']}, "
-                 f"({p['pos']}), land {p['land']})")
+                 f"{_where(p)}, land {p['land']} at $D22C {p['corr']})")
 
     def _begin(self, st, agent, perfect, now, gauge, gmax):
         """Start charging"""
@@ -522,12 +635,13 @@ class ChargeEX:
             self.stats["pre_warning"] += 1
             self.log(f"[charge] f{st.frame}: start charging (character {st.ram[MY_CHAR]}, gauge max {gmax:#06x}) before "
                      f"the opponent's warning: {p['n']} zako left on the opponent's field; if a bubble formation comes, "
-                     f"it likely starts in {q[0]}..{q[2]} frames (ok {p['lead_lo']}..{p['lead_hi']})")
+                     f"it likely starts in {q[0]}..{q[2]} frames (median {q[1]}; ok {p['lead_lo']}..{p['lead_hi']}, aim {p['lead_mid']}; "
+                     f"{self.warn_bias():+d} from this match's warnings)")
         elif p.get("f0") is None:
             q = p["eta"]
             self.log(f"[charge] f{st.frame}: start charging (character {st.ram[MY_CHAR]}, gauge max {gmax:#06x}): "
                      f"{p['n']} zako left on the opponent's field, its next formation {p['script']} likely starts in "
-                     f"{q[0]}..{q[2]} frames (ok {p['lead_lo']}..{p['lead_hi']})")
+                     f"{q[0]}..{q[2]} frames (median {q[1]}; ok {p['lead_lo']}..{p['lead_hi']}, aim {p['lead_mid']})")
         else:
             self.log(f"[charge] f{st.frame}: start charging (character {st.ram[MY_CHAR]}, gauge max {gmax:#06x}): "
                      f"release at +{max(p['release'], now + p['cf']) - now}")
@@ -573,7 +687,8 @@ class ChargeEX:
             xy = [int(v, 16) for v in p["pos"].split(",")]
             self.watch = {"rel": now, "f0": p.get("f0"), "aim": p["aim"], "end": p["end"], "script": p["script"],
                           "target": p["script"], "until": now + 400, "pos": xy, "t_pos": None, "t_pl": None,
-                          "y_only": self.y_only(ram[MY_CHAR])}
+                          "y_only": self.y_only(ram[MY_CHAR]), "ty": p.get("ty"),
+                          "old": {i for i in range(30) if ram[i * 0x100 + 0x28] and ram[i * 0x100 + 0x7B] == 12}}
             agent.charge_fire = "release"
             self.rel_left -= 1
             return
@@ -590,9 +705,17 @@ class ChargeEX:
         py, px = struct.unpack(">HH", bytes(ram[OPP_P1:OPP_P1 + 4]))
         for i in range(30):
             o = i * 0x100
-            if ram[o + 0x28] and ram[o + 0x7B] == 12 and ram[o + 0x96]:
+            ex = ram[o + 0x28] and ram[o + 0x7B] == 12
+            if i in w["old"]:                  # skip extra attacks that were there before the release (earlier ones, sent back ones)
+                if not ex:
+                    w["old"].discard(i)
+                continue
+            if ex and ram[o + 0x96] and ram[o + EX_HIT]:
                 y, x = struct.unpack(">HH", bytes(ram[o:o + 4]))
-                if (w["t_pos"] is None and w["pos"] is not None and abs(y - w["pos"][1]) <= 0x1000
+                if w["t_pos"] is None and w["ty"] is not None:
+                    if abs(y - w["ty"]) <= COIN_BAND:
+                        w["t_pos"] = now                         # came to the star coin height
+                elif (w["t_pos"] is None and w["pos"] is not None and abs(y - w["pos"][1]) <= 0x1000
                         and (w["y_only"] or abs(x - w["pos"][0]) <= 0x1000)):
                     w["t_pos"] = now
                 if w["t_pl"] is None and abs(y - py) <= 0x1000 and abs(x - px) <= 0x1000:
@@ -619,14 +742,15 @@ class ChargeEX:
             return
         if w["t_pos"] is None:
             self.land_log.append(None)
-            res = "did not reach the plan position"
+            res = "did not reach the " + ("star coin height" if w["ty"] is not None else "plan position")
         else:
             t = w["t_pos"] - f0
             d = t - w["aim"]
-            ok = w["aim"] <= t <= w["end"]
+            ok = w["aim"] - self.AIM_TOL <= t <= w["end"]
             self.land_log.append(d)
             self.in_window += ok
-            res = (f"reached the plan position ({w['pos'][0]:04x},{w['pos'][1]:04x})" + (" (Y only)" if w["y_only"] else "")
+            res = ((f"reached the star coin height (Y {w['ty']:04x})" if w["ty"] is not None else
+                    f"reached the plan position ({w['pos'][0]:04x},{w['pos'][1]:04x})" + (" (Y only)" if w["y_only"] else ""))
                    + f" {at(w['t_pos'])} into the opponent's "
                    f"formation {w['script']} (aim +{w['aim']}, {d:+d}; {'in' if ok else 'out of'} the window up to +{w['end']})")
         if w["t_pl"] is not None:
@@ -638,4 +762,6 @@ class ChargeEX:
         n = sorted(self.near_log)
         return (f"{self.stats}, reaching the plan position vs aim (frames): " + (" ".join(f"{x:+d}" for x in d) if d else "-")
                 + f", in the window {self.in_window}/{len(d)}, not reached {self.land_log.count(None)}; "
-                  f"near the opponent's player vs aim: " + (" ".join(f"{x:+d}" for x in n) if n else "-"))
+                  f"near the opponent's player vs aim: " + (" ".join(f"{x:+d}" for x in n) if n else "-")
+                + f"; the opponent's warnings vs the estimate (frames): "
+                + (" ".join(f"{x:+d}" for x in self.warn_bias_log) if self.warn_bias_log else "-"))
