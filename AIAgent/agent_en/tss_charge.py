@@ -35,8 +35,8 @@ Aim (bubble formations 32-35; 36-39 are the same scripts):
   when the warning counter is 0 (a warning usually comes once the field is cleared), characters that cannot be in time from
   the warning start begin charging with the warning start estimated from the zako left ("warning_after_n"; when the median
   of the estimate comes to the middle of the range in which the shot can be released on time). Only about 1/3 of the
-  warnings bring a bubble formation, which cannot be told beforehand, so otherwise the shot is released at level 2 right
-  away.
+  warnings bring a bubble formation, which cannot be told beforehand, so otherwise, before level 2, the shot is released
+  at level 1 and charging stops (no extra attack).
 
 No simulator look-ahead (one takes several to over ten ms, too long together with the other processing). Instead, decide
 by reading a little RAM every frame:
@@ -74,9 +74,12 @@ While charging:
     new plan starts when charging is likely to start within PLAN_GUARD frames).
   - Movement comes from the normal movement (Agent.decide, which dodges danger); only A is kept pressed.
   - At the release time, A is released for RELEASE_FRAMES frames. If level 3 is near, release before the time.
-  - If the charge is lost (the gauge drops, e.g. stun), stop. If the formation that started is not the aimed one, release as
-    soon as level 2 is reached (if a warning starts while charging for formation 12 and a bubble formation comes, release
-    for the bubble formation).
+  - Just before level 2, if reaching level 2 now would mean releasing before the release time (level 3 comes, or it cannot
+    wait that long), release at level 1 (no extra attack, the max does not drop) and charge again (_too_early; not when the
+    delay would be too large).
+  - If the charge is lost (the gauge drops, e.g. stun), stop. If the formation that started is not the aimed one, release at
+    level 1 and stop before level 2, or release right away at level 2 (if a warning starts while charging for formation 12
+    and a bubble formation comes, release for the bubble formation).
 
 After a release, the time the extra attack with hit detection reaches the aimed position (the player position in the plan; its height for
 characters with "reach": "y") is watched, and the difference from the aimed frame is logged ("[charge] ... reached the plan position"; the time it comes near the opponent's
@@ -169,6 +172,7 @@ class ChargeEX:
     RELEASE_FRAMES = 2    # frames A is kept released when releasing
     NEAR_LEVEL3 = 3 * STEP_RATE   # with a full max, release before the time when the gauge gets this close to $3000
     AIM_TOL = 3           # tallying arrivals: up to this many frames before the aim counts as in the window (the coin height band is $400)
+    RECHARGE_NEAR = 4 * STEP_RATE   # this close to level 2, check whether reaching level 2 now would be too early (if so, release at level 1 and charge again)
     COOLDOWN = 30         # after a release, wait this long before planning again
     WARN_BIAS_N = 8       # offset added to the estimate before a warning: the median over this many recent warnings in this match
     PLAN_GUARD = 120      # do not start a perfect plan for own formations when charging is likely to start within this (it would be stopped midway)
@@ -195,7 +199,7 @@ class ChargeEX:
         self.prev_gauge = 0
         self.rel_left = 0
         self.stats = {"planned": 0, "fired": 0, "late": 0, "skipped_late": 0, "broken": 0, "early_l3": 0, "timeout": 0,
-                      "not_target": 0, "pre_warning": 0}
+                      "not_target": 0, "pre_warning": 0, "recharge": 0, "cancelled": 0}
         self.errors = 0
         self.now = 0
         self.prev_dir = None      # opponent's direction (a change means the next formation was chosen)
@@ -374,26 +378,9 @@ class ChargeEX:
             return
         if p.get("start") is None:
             # the start is not seen yet: decide whether to start charging from the zako left on the opponent's field
-            if ost != 1:
-                p["eta"] = None
-                return
-            n = opp_zako(ram)
-            q = self.start_after(n)
-            if p.get("pre_warning"):
-                # a warning comes next: the time from n zako left to the warning start (warning_after_n; for 0 left, minus
-                # the time since then) plus the time from the warning to the start
-                q = self.warn_n.get(n, q) if self.warn_n else q
-            if q is not None and p.get("pre_warning"):
-                if n == 0:
-                    el = now - p.setdefault("clear_at", now)
-                else:
-                    p.pop("clear_at", None)
-                    el = 0
-                q = [max(0, v - el) + self.warn_start + self.warn_bias() for v in q]
-            p["eta"] = q
+            q = p["eta"] = self._eta(ram, now, p)
             if q is None or q[1] > p["lead_mid"]:
                 return
-            p["n"] = n
         else:
             if now < p["start"]:
                 return
@@ -408,6 +395,51 @@ class ChargeEX:
         self._begin(st, agent, perfect, now, gauge, gmax)
 
     # ---- deciding ----------------------------------------------------------------------------
+    def _eta(self, ram, now, p):
+        """Estimate [10%, 50%, 90%] (frames) until a formation whose start is not seen yet starts. Only after the opponent's
+        formation has finished spawning ($C50A = 1; None otherwise). From the number n of zako left"""
+        if ram[OPP_STATE] != 1:
+            return None
+        n = p["n"] = opp_zako(ram)
+        q = self.start_after(n)
+        if p.get("pre_warning"):
+            # a warning comes next: the time from n zako left to the warning start (warning_after_n; for 0 left, minus
+            # the time since then) plus the time from the warning to the start and this match's offset
+            q = self.warn_n.get(n, q) if self.warn_n else q
+            if q is not None:
+                if n == 0:
+                    el = now - p.setdefault("clear_at", now)
+                else:
+                    p.pop("clear_at", None)
+                    el = 0
+                q = [max(0, v - el) + self.warn_start + self.warn_bias() for v in q]
+        return q
+
+    def _too_early(self, ram, now, gauge, gmax):
+        """Just before level 2: if reaching level 2 now would mean releasing before the release time (level 3 comes, or it
+        cannot wait that long), the reason (charge again). Without a release time yet, the middle (50%) of the start estimate
+        is used. Charging again makes it late, so only when the attack still reaches by the last frame of the window, or the
+        delay is less than 4 times the earliness (an early attack tends to arrive before the opponent's formation starts,
+        so earliness weighs more than delay)"""
+        p = self.plan
+        late_ok = (self.level * LEVEL - gauge + STEP_RATE - 1) // STEP_RATE + self.hold_max(gmax)
+        if p.get("release") is not None:
+            rel = p["release"] - now
+            why = f"the release time is +{rel}"
+        else:
+            q = self._eta(ram, now, p)
+            if q is None:
+                return None
+            rel = q[1] + p["aim"] - p["land"] + p["adjust"]
+            why = (f"{p['n']} zako left on the opponent's field, its next formation "
+                   + ("(if a bubble formation comes) " if p.get("pre_warning") else f"{p['script']} ")
+                   + f"likely starts in {q[0]}..{q[2]} frames (median {q[1]}): the release would be at about +{rel}")
+        early = rel - late_ok
+        late = self.RELEASE_FRAMES + 1 + p["cf"] + self.START_PAD - rel
+        if early <= self.AIM_TOL or (late > p["end"] - self.END_MARGIN - p["aim"] and late >= 4 * early):
+            return None
+        return why + (f"; charging again reaches level {self.level} {late} frames late" if late > 0 else "")
+
     def warn_bias(self):
         """Offset added to the estimate before a warning (the median over the recent WARN_BIAS_N in this match; 0 if none yet)"""
         d = self.warn_bias_log[-self.WARN_BIAS_N:]
@@ -528,7 +560,7 @@ class ChargeEX:
                 # charged before the warning, but it is not a bubble formation: release as soon as level 2 is reached
                 self.stats["not_target"] += 1
                 self.log(f"[charge] f{st.frame}: the opponent's warning brings formation {sc}, not a bubble formation: "
-                         f"release at level {self.level}")
+                         f"release it (an extra attack only if already at level {self.level})")
                 p.update(release=now, script=sc, aim=None)
             return
         f0p = now + self.warn_start
@@ -586,7 +618,7 @@ class ChargeEX:
             if self.state == "hold":
                 self.stats["not_target"] += 1
                 self.log(f"[charge] f{st.frame}: the opponent's formation is {sc}, not {p['script']}: "
-                         f"release at level {self.level}")
+                         f"release it (an extra attack only if already at level {self.level})")
                 p.update(f0=f0, release=now, script=sc, aim=None)
             else:
                 self.state, self.plan = "idle", None
@@ -657,8 +689,36 @@ class ChargeEX:
             self.state, self.plan = "idle", None
             self.cool_until = now + self.COOLDOWN
             return
+        if p.get("recharge_left"):
+            # releasing at level 1 (no extra attack, the max does not drop): press again when done
+            p["recharge_left"] -= 1
+            if not p["recharge_left"]:
+                p["began"] = now + 1
+            self.prev_gauge = 0
+            agent.charge_fire = "release"
+            return
         self.prev_gauge = gauge
         lv = gauge // LEVEL
+        if lv < self.level and p.get("aim") is None:
+            # not a target formation: before level 2, release at level 1 and stop (no extra attack)
+            self.stats["cancelled"] += 1
+            self.log(f"[charge] f{st.frame}: release at level {lv} (gauge {gauge:#06x}) without an extra attack: "
+                     f"the opponent's formation {p['script']} is not a target")
+            self.state, self.plan = "release", None
+            self.rel_left = self.RELEASE_FRAMES - 1
+            agent.charge_fire = "release"
+            return
+        if lv < self.level and gauge >= self.level * LEVEL - self.RECHARGE_NEAR:
+            why = self._too_early(ram, now, gauge, gmax)
+            if why:
+                # reaching level 2 now would be too early: release at level 1 and charge again
+                self.stats["recharge"] += 1
+                self.log(f"[charge] f{st.frame}: release at level {lv} (gauge {gauge:#06x}) without an extra attack and "
+                         f"charge again: level {self.level} now would be too early ({why}; level {self.level} can be held "
+                         f"up to +{(self.level * LEVEL - gauge + STEP_RATE - 1) // STEP_RATE + self.hold_max(gmax)})")
+                p["recharge_left"] = self.RELEASE_FRAMES
+                self._hold(st, agent, now, gauge, gmax)
+                return
         why = None
         # when releasing after the start expected from the warning, wait for the real start (_on_start redoes the release time)
         wait_f0 = p.get("f0") is None and p.get("f0_pred") is not None and p["release"] >= p["f0_pred"]

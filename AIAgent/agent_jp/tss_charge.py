@@ -28,7 +28,8 @@ Twinkle Star Sprites  溜め撃ち（段階 2）で、相手の編隊に合わ�
   警告の前から溜め始めるしくみもある（"pre_warning" の "enabled"。"chars" で自分のキャラクターを絞れる）: 警告のカウンタが
   0 のとき（フィールドが片付くと、たいてい警告になる）、警告の始まりからでは間に合わないキャラクターは、残りのザコの数から
   警告の始まりを見込んで溜め始める（"warning_after_n"。見込みの真ん中の値が、時刻どおりに放せる範囲の真ん中に来たとき）。泡の編隊になるのは
-  警告の 1/3 ほどで、前もっては分からないので、ならなければ段階 2 ですぐ放す。
+  警告の 1/3 ほどで、前もっては分からないので、ならなければ、段階 2 になる前なら段階 1 で放してやめる（エキストラアタックを
+  出さない）。
 
 シミュレーターの先読みはしない（1 回に数ミリ秒〜十数ミリ秒かかり、ほかの処理と合わせると長すぎる）。代わりに、毎フレーム
 RAM を少し読むだけで決める:
@@ -63,7 +64,10 @@ RAM を少し読むだけで決める:
     PLAN_GUARD フレーム以内になりそうなら、新しい手順を始めない）。
   - 動きは、ふだんの動き（Agent.decide。危ないものを避ける）で決め、A だけ押し続ける。
   - 放す時刻になったら、RELEASE_FRAMES フレーム A を放す。段階 3 になりそうなら、時刻の前でも放す。
-  - 気絶などで溜めが消えたら（ゲージが減ったら）、やめる。始まった編隊が狙った編隊でなければ、段階 2 になったらすぐ放す
+  - 段階 2 の手前で、このまま段階 2 になると放す時刻より前に放すことになる（段階 3 になる・待ちきれない）なら、段階 1 で
+    放して（エキストラアタックは出ず、上限も減らない）溜め直す（_too_early。遅れが大きすぎるときは溜め直さない）。
+  - 気絶などで溜めが消えたら（ゲージが減ったら）、やめる。始まった編隊が狙った編隊でなければ、段階 2 になる前なら
+    段階 1 で放してやめ、段階 2 になっていればすぐ放す
     （編隊 12 のために溜めている間に警告が始まり、泡の編隊になるときは、泡の編隊に合わせて放す）。
 
 放した後は、当たり判定の出たエキストラアタックが狙った位置（手順の自機の位置。"reach": "y" のキャラクターは、その高さ）に届いた時刻を見て、狙ったフレームとのずれをログに書く
@@ -157,6 +161,7 @@ class ChargeEX:
     RELEASE_FRAMES = 2    # 放すときに A を放しておくフレーム数
     NEAR_LEVEL3 = 3 * STEP_RATE   # 上限が満タンで、ゲージがこれだけ $3000 に近づいたら、時刻の前でも放す
     AIM_TOL = 3           # 届いた時刻の集計: 狙いのこれだけ前までは幅の中とする（コインの高さは $400 の幅で見るので、少し前に入る）
+    RECHARGE_NEAR = 4 * STEP_RATE   # 段階 2 のこれだけ手前で、このまま段階 2 になると早すぎるかを見る（早すぎれば段階 1 で放して溜め直す）
     COOLDOWN = 30         # 放した後、次を考え始めるまで
     WARN_BIAS_N = 8       # 警告の前の見込みに足すずれ: この対戦の、最近のこれだけの警告の真ん中の値
     PLAN_GUARD = 120      # 溜め始めるのがこれ以内になりそうなら、自分の編隊のパーフェクトの手順を始めない（途中でやめることになる）
@@ -183,7 +188,7 @@ class ChargeEX:
         self.prev_gauge = 0
         self.rel_left = 0
         self.stats = {"planned": 0, "fired": 0, "late": 0, "skipped_late": 0, "broken": 0, "early_l3": 0, "timeout": 0,
-                      "not_target": 0, "pre_warning": 0}
+                      "not_target": 0, "pre_warning": 0, "recharge": 0, "cancelled": 0}
         self.errors = 0
         self.now = 0
         self.prev_dir = None      # 相手の向き（変わったら、次の編隊を選んだ）
@@ -362,26 +367,9 @@ class ChargeEX:
             return
         if p.get("start") is None:
             # 始まりがまだ見えない: 相手の残りのザコの数で、溜め始めるかを決める
-            if ost != 1:
-                p["eta"] = None
-                return
-            n = opp_zako(ram)
-            q = self.start_after(n)
-            if p.get("pre_warning"):
-                # 次は警告: 残り n 匹から警告の始まりまで（warning_after_n。残り 0 匹になってからは、その時間を引く）に、
-                # 警告から始まるまでを足す
-                q = self.warn_n.get(n, q) if self.warn_n else q
-            if q is not None and p.get("pre_warning"):
-                if n == 0:
-                    el = now - p.setdefault("clear_at", now)
-                else:
-                    p.pop("clear_at", None)
-                    el = 0
-                q = [max(0, v - el) + self.warn_start + self.warn_bias() for v in q]
-            p["eta"] = q
+            q = p["eta"] = self._eta(ram, now, p)
             if q is None or q[1] > p["lead_mid"]:
                 return
-            p["n"] = n
         else:
             if now < p["start"]:
                 return
@@ -396,6 +384,50 @@ class ChargeEX:
         self._begin(st, agent, perfect, now, gauge, gmax)
 
     # ---- 決め方 -------------------------------------------------------------------------------
+    def _eta(self, ram, now, p):
+        """始まりがまだ見えない編隊の、始まりまでの見込み [10%, 50%, 90%]（フレーム）。相手の編隊が出し終わった後
+        （$C50A = 1）だけ（ほかは None）。残りのザコの数 n から見込む"""
+        if ram[OPP_STATE] != 1:
+            return None
+        n = p["n"] = opp_zako(ram)
+        q = self.start_after(n)
+        if p.get("pre_warning"):
+            # 次は警告: 残り n 匹から警告の始まりまで（warning_after_n。残り 0 匹になってからは、その時間を引く）に、
+            # 警告から始まるまでと、この対戦のずれを足す
+            q = self.warn_n.get(n, q) if self.warn_n else q
+            if q is not None:
+                if n == 0:
+                    el = now - p.setdefault("clear_at", now)
+                else:
+                    p.pop("clear_at", None)
+                    el = 0
+                q = [max(0, v - el) + self.warn_start + self.warn_bias() for v in q]
+        return q
+
+    def _too_early(self, ram, now, gauge, gmax):
+        """段階 2 の手前で: このまま段階 2 になると、放す時刻より前に放すことになる（段階 3 になる・待ちきれない）なら、
+        その理由（溜め直す）。放す時刻が決まっていなければ、始まりの見込みの真ん中（50%）で考える。溜め直すと遅れるので、
+        遅れても届けばよい最後のフレームまでに届くか、遅れが早すぎる分の 4 倍より小さいときだけ（早すぎると、相手の編隊が
+        始まる前に届きやすいので、遅れるより重く見る）"""
+        p = self.plan
+        late_ok = (self.level * LEVEL - gauge + STEP_RATE - 1) // STEP_RATE + self.hold_max(gmax)
+        if p.get("release") is not None:
+            rel = p["release"] - now
+            why = f"the release time is +{rel}"
+        else:
+            q = self._eta(ram, now, p)
+            if q is None:
+                return None
+            rel = q[1] + p["aim"] - p["land"] + p["adjust"]
+            why = (f"{p['n']} zako left on the opponent's field, its next formation "
+                   + ("(if a bubble formation comes) " if p.get("pre_warning") else f"{p['script']} ")
+                   + f"likely starts in {q[0]}..{q[2]} frames (median {q[1]}): the release would be at about +{rel}")
+        early = rel - late_ok
+        late = self.RELEASE_FRAMES + 1 + p["cf"] + self.START_PAD - rel
+        if early <= self.AIM_TOL or (late > p["end"] - self.END_MARGIN - p["aim"] and late >= 4 * early):
+            return None
+        return why + (f"; charging again reaches level {self.level} {late} frames late" if late > 0 else "")
+
     def warn_bias(self):
         """警告の前の見込みに足すずれ（この対戦の、最近の WARN_BIAS_N 回の真ん中の値。まだなければ 0）"""
         d = self.warn_bias_log[-self.WARN_BIAS_N:]
@@ -512,7 +544,7 @@ class ChargeEX:
                 # 警告の前から溜めていたが、泡の編隊ではない: 段階 2 になったらすぐ放す
                 self.stats["not_target"] += 1
                 self.log(f"[charge] f{st.frame}: the opponent's warning brings formation {sc}, not a bubble formation: "
-                         f"release at level {self.level}")
+                         f"release it (an extra attack only if already at level {self.level})")
                 p.update(release=now, script=sc, aim=None)
             return
         f0p = now + self.warn_start
@@ -570,7 +602,7 @@ class ChargeEX:
             if self.state == "hold":
                 self.stats["not_target"] += 1
                 self.log(f"[charge] f{st.frame}: the opponent's formation is {sc}, not {p['script']}: "
-                         f"release at level {self.level}")
+                         f"release it (an extra attack only if already at level {self.level})")
                 p.update(f0=f0, release=now, script=sc, aim=None)
             else:
                 self.state, self.plan = "idle", None
@@ -641,8 +673,36 @@ class ChargeEX:
             self.state, self.plan = "idle", None
             self.cool_until = now + self.COOLDOWN
             return
+        if p.get("recharge_left"):
+            # 段階 1 で放している（エキストラアタックは出ず、上限も減らない）: 終わったら押し直す
+            p["recharge_left"] -= 1
+            if not p["recharge_left"]:
+                p["began"] = now + 1
+            self.prev_gauge = 0
+            agent.charge_fire = "release"
+            return
         self.prev_gauge = gauge
         lv = gauge // LEVEL
+        if lv < self.level and p.get("aim") is None:
+            # 送る編隊ではなかった: 段階 2 になる前なら、段階 1 で放してやめる（エキストラアタックを出さない）
+            self.stats["cancelled"] += 1
+            self.log(f"[charge] f{st.frame}: release at level {lv} (gauge {gauge:#06x}) without an extra attack: "
+                     f"the opponent's formation {p['script']} is not a target")
+            self.state, self.plan = "release", None
+            self.rel_left = self.RELEASE_FRAMES - 1
+            agent.charge_fire = "release"
+            return
+        if lv < self.level and gauge >= self.level * LEVEL - self.RECHARGE_NEAR:
+            why = self._too_early(ram, now, gauge, gmax)
+            if why:
+                # このまま段階 2 になると早すぎる: 段階 1 で放して、溜め直す
+                self.stats["recharge"] += 1
+                self.log(f"[charge] f{st.frame}: release at level {lv} (gauge {gauge:#06x}) without an extra attack and "
+                         f"charge again: level {self.level} now would be too early ({why}; level {self.level} can be held "
+                         f"up to +{(self.level * LEVEL - gauge + STEP_RATE - 1) // STEP_RATE + self.hold_max(gmax)})")
+                p["recharge_left"] = self.RELEASE_FRAMES
+                self._hold(st, agent, now, gauge, gmax)
+                return
         why = None
         # 警告から見込んだ始まりより後に放すなら、実際に始まるのを見てから（_on_start で放す時刻を決め直す）
         wait_f0 = p.get("f0") is None and p.get("f0_pred") is not None and p["release"] >= p["f0_pred"]

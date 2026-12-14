@@ -223,8 +223,20 @@ zako left and begin charging before the warning.
    - Release time = start + aimed frame - frames to reach + `adjust`
    - If that has passed, release as soon as level 2 is reached.
    - If not charging, start charging now if the attack can still reach by the last frame of the window.
-   - If the formation that started is not the aimed one, release as soon as level 2 is reached (if a warning starts
-     while charging for formation 12 and a bubble formation comes, release for the bubble formation).
+   - If the formation that started is not the aimed one, release at level 1 and stop before level 2 (no extra attack).
+     At level 2, release right away (if a warning starts while charging for formation 12 and a bubble formation comes,
+     release for the bubble formation). The same when a warning does not bring a bubble formation.
+5. **When too early, release at level 1 and charge again** (2026-12-14): 4 frames before level 2 (gauge `$1F00` or more),
+   the agent checks whether reaching level 2 now would mean releasing before the release time (level 3 comes with the max
+   full; otherwise it cannot wait that long). Without a release time yet, the middle (50%) of the start estimate is used.
+   - Releasing at level 1 (gauge below `$2000`) fires no extra attack and does not lower the gauge max (checked in the
+     simulator). So if it would be more than 3 frames (`AIM_TOL`) early, the shot is released at level 1 and charged again.
+   - Charging again delays level 2. It is done only when the attack still reaches by the last frame of the window, or the
+     delay is less than 4 times the earliness (an early attack tends to arrive before the opponent's formation starts, so
+     earliness weighs more than delay).
+   - The previous version released before level 3 when the warning came later than estimated (too early) and then charged
+     and released again after the warning (3 times in the three 2026-12-14 records). It also released at level 2 about 7
+     times when the warning did not bring a bubble formation.
 
 While charging, perfect plans are not used (a running plan is stopped, and no plan starts for own formations that start
 meanwhile; no new plan starts when charging is likely to start within 120 frames).
@@ -343,6 +355,7 @@ Bubble formation (from the simulator; character 3; charging before the warning):
 - `came near the opponent's player`: when it came near the opponent's player (for reference).
 - Extra attacks that were already on the opponent's field before the release (sent earlier, or sent back) are not watched (the previous version sometimes watched them and logged "reached 1 frame after the release").
 - When it cannot be in time, `too late to charge (...): skip` is logged and nothing is sent.
+- `release at level 1 (...) without an extra attack and charge again: level 2 now would be too early (...)`: too early, so the shot was released at level 1 and charged again. `release at level 1 (...) without an extra attack: the opponent's formation N is not a target`: not a target formation, so the shot was released at level 1 and charging stopped (`recharge` and `cancelled` in the tally at the end of a match).
 - At the end of a match, `[agent] charge attacks: {...}, reaching the plan position vs aim (frames): ..., in the window
   N/M` shows the counts and the list of differences.
 
@@ -395,6 +408,19 @@ In total, the attack reached between 3 frames before the aim and the end of the 
   starts) remain.
 - The previous version (not watching the hit detection, charging from the warning start) was mostly late, or not sent
   because it could not be in time.
+
+### Simulator (charging again when too early)
+
+Compared with the previous version (070345d), with an opponent that clears slowly (it moves left and right while
+shooting; the start tends to be later than estimated) and one that clears fast (the same as the tests above).
+`$10D22C` = 0. Counts are arrivals between 3 frames before the aim and the end of the window.
+
+| Test | Previous version | Current version |
+|---|---|---|
+| Formation 12, slow clearing (216) | 144 (released before level 3: 73) | 196 (charged again 72, released before level 3: 9) |
+| Formation 12, fast clearing (216) | 206 | 210 (charged again 5) |
+| Bubble formations, slow clearing (144) | 35 (early 30, late 2, not sent / not reached 77) | 99 (early 19, late 15, not sent / not reached 11, charged again 98) |
+| Bubble formations, fast clearing (144) | 125 | 125 (charged again 0) |
 
 ### MAME (match)
 
