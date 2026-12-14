@@ -475,6 +475,7 @@ HIT_STATES = (5, 6)
 HIT_STATES_REAL = True
 
 PERFECT = None           # formation perfect plans (tss_perfect_play.PerfectPlayer). Loaded with --perfect in main()
+CHARGE = None            # extra attacks with a charged shot (tss_charge.ChargeEX). Made in main() (off with --no-charge-ex)
 
 
 def predict_field(s: "State", frames: int, p2_input=None, kinds=None, p1_input=None):
@@ -812,8 +813,8 @@ class Agent:
         own field. Looking ahead (_cand_args) fires under the same condition (2026-12-08 versus-mode test, round 3: the look-ahead
         always fired, so it judged moving down-left safe because the shot would destroy the falling sent attack (health 1), but
         in play there was no target (the attack was still outside the shot's path), so the player did not fire and was hit)"""
-        if self.has_target(s):
-            return True
+        if getattr(self, "charge_fire", None) is not None or self.has_target(s):
+            return True                    # while charging, fire_at decides holding / releasing
         return any(o.kind in self.ATTACK_KINDS and o.y > s.y and FIELD_X[0] <= o.x <= FIELD_X[1] for o in s.objects)
 
     def has_target(self, s: State) -> bool:
@@ -1489,6 +1490,7 @@ class Agent:
         self.lure_side = None
         self.goal = None          # (x, y, "wait" / "decoy", key): waiting position for the next formation (tss_perfect_play.PerfectPlayer.prep_goal)
         self.fire_timer = 0
+        self.charge_fire = None     # charged shot (set every frame by tss_charge.ChargeEX): None / "hold" (keep A pressed) / "release"
         self.boss_mode = False      # BOSS_RUSH: shooting the boss now
         self.boss_since = 0
         self.boss_frames = 0
@@ -1538,7 +1540,13 @@ class Agent:
 
     # --- firing: press and release (holding charges a shot) -------------------------------
     def fire_at(self, t: int) -> int:
-        """A to press t frames later (t = 1 is the next frame). While shooting a boss (boss_mode), period BOSS_FIRE_PERIOD"""
+        """A to press t frames later (t = 1 is the next frame). While shooting a boss (boss_mode), period BOSS_FIRE_PERIOD.
+        While charging a shot (charge_fire = "hold") keep A pressed; when releasing ("release"), release it for 2 frames"""
+        cf = getattr(self, "charge_fire", None)
+        if cf == "hold":
+            return FIRE
+        if cf == "release" and t <= 2:
+            return 0
         p = self.BOSS_FIRE_PERIOD if self.boss_mode else 6
         return FIRE if (self.fire_timer + t - 1) % p < max(1, p // 2) else 0
 
@@ -1698,7 +1706,7 @@ class Agent:
                 for _ in range(ticks):
                     self.plan = self.plan_seq.pop(0)
                     self.plan_age += 1
-                bits = self.plan | (self.prev[2] & FIRE)
+                bits = self.plan | ((self.prev[2] & FIRE) if self.charge_fire is None else self.fire_at(1))
                 self.prev = (s.x, s.y, bits)
                 return bits
         else:
@@ -1961,7 +1969,7 @@ class Agent:
             self.plan_age += 1
         self.fire_on = self.fire_ok(s)
         fire = self.fire_at(1) if self.fire_on else 0
-        if (self.goal is not None and self.goal[2] == "wait"
+        if (self.goal is not None and self.goal[2] == "wait" and self.charge_fire is None
                 and max(abs(s.x - self.goal[0]), abs(s.y - self.goal[1])) <= self.GOAL_HOLD_FIRE
                 and not any(o.kind in (1, 2, 3) for o in s.objects)):
             fire = 0
@@ -2134,6 +2142,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
     import select
     agent = Agent()
     perfect = PERFECT
+    charge = CHARGE
     attach_perfect(agent, perfect)
     seq = None
     if SEQ_PREDICT:
@@ -2304,6 +2313,19 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                     else:
                         # if the thinking code raises an exception, keep going (so the record is not interrupted). Exceptions are shown the 1st time and every 100th
                         try:
+                            if charge is not None:
+                                # charged shot: decide when to start charging / release, and set agent.charge_fire (before the plans; no plan starts while charging)
+                                try:
+                                    charge.update(st, agent, perfect)
+                                except Exception:
+                                    agent.charge_fire = None
+                                    charge.errors += 1
+                                    if charge.errors == 1 or charge.errors % 100 == 0:
+                                        import traceback
+                                        print(f"[charge] ERROR at frame {st.frame} (#{charge.errors}):\n{traceback.format_exc()}",
+                                              file=sys.stderr, flush=True)
+                                if perfect is not None:
+                                    perfect.charge_hold = charge.busy()
                             pb = perfect.step(st) if perfect is not None else None
                             # when the game is stopped (e.g. the practice menu is open; the game logic count $10BB0A does not increase),
                             # return at once without lookahead (lookahead in a stopped state is slow, and late replies would overflow MAME's send queue)
@@ -2323,6 +2345,11 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                                 bits = agent.decide(st)
                                 if NEXT_HINT and hasattr(agent, "next_hint"):
                                     hint = _next_hint(agent, bits)
+                                if agent.charge_fire is not None:
+                                    # charged shot: keep A pressed / release it (the normal fire pattern is not used)
+                                    bits = (bits & ~FIRE) | agent.fire_at(1)
+                                    if hint is not None:
+                                        hint = (hint & ~FIRE) | (FIRE if agent.charge_fire == "hold" else 0)
                             last_bits = bits
                         except Exception:
                             errors += 1
@@ -2373,6 +2400,8 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
             rec.close()
         agent.end_hurt_round()                # also report the hits of a round cut off by disconnecting
         print(f"[agent] normal play: {agent.stats}", file=sys.stderr)
+        if charge is not None:
+            print(f"[agent] charge attacks: {charge.summary()}", file=sys.stderr)
         if perfect is not None and hasattr(perfect, "aim_stats"):
             print(f"[agent] aim shift: {perfect.aim_stats}, move recheck: {getattr(perfect, 'move_stats', {})}", file=sys.stderr)
             print(f"[agent] dodges: {perfect.dodge_stats}, return check: {getattr(perfect, 'return_stats', {})}",
@@ -2535,6 +2564,11 @@ def main():
                     help="in the lookahead, do not count entering knock-back stiffness / stun ($105940 = 5, 6) as a hit (only life loss)")
     ap.add_argument("--no-inv-death", action="store_true",
                     help="do not reflect the invincibility after stun ($10597C) in the reaper arrival prediction")
+    ap.add_argument("--no-charge-ex", action="store_true",
+                    help="do not send extra attacks with a level-2 charged shot (by default, they are sent when the opponent "
+                         "gets a formation in perfect/charge_ex.json (now formation 12 and the bubble formations 32-39). README_charge.md)")
+    ap.add_argument("--charge-config", default=None, metavar="JSON",
+                    help="settings file for the charged shot (default perfect/charge_ex.json: aimed frames, frames to reach per character, adjustment)")
     ap.add_argument("--no-stun-mash", action="store_true",
                     help="while stunned (player state 6), disable alternately pressing up/left/A and down/right every frame to recover faster")
     ap.add_argument("--prep-gap", type=float, default=None, metavar="DOTS",
@@ -2653,6 +2687,13 @@ def main():
               + ("  DEMO" if a.perfect_demo else "") + ("  MENU" if a.perfect_menu else ""), file=sys.stderr)
     elif a.perfect_demo:
         print("[agent] --perfect-demo needs a plan file", file=sys.stderr)
+    global CHARGE
+    if not (a.no_charge_ex or a.practice_1p or a.perfect_demo):
+        from tss_charge import ChargeEX, CONFIG_PATH
+        cpath = a.charge_config or CONFIG_PATH
+        CHARGE = ChargeEX(cpath)
+        print(f"[agent] charge attacks: level {CHARGE.level} extra attacks for the opponent's formations "
+              f"{sorted(CHARGE.targets)} ({cpath})", file=sys.stderr)
     Agent.CHASE = not a.no_chase
     Agent.BOSS_RUSH = not a.no_boss_rush
     Agent.BOSS_PREP = not a.no_boss_prep

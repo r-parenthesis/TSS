@@ -472,6 +472,7 @@ HIT_STATES = (5, 6)
 HIT_STATES_REAL = True
 
 PERFECT = None           # 編隊のパーフェクトの手順（tss_perfect_play.PerfectPlayer）。main() の --perfect で読み込む
+CHARGE = None            # 溜め撃ちのエキストラアタック（tss_charge.ChargeEX）。main() で作る（--no-charge-ex で止める）
 
 
 def predict_field(s: "State", frames: int, p2_input=None, kinds=None, p1_input=None):
@@ -806,8 +807,8 @@ class Agent:
         先読み（_cand_args）も同じ条件で撃つものとする（2026-12-08 の対戦モードの試験のラウンド 3: 先読みはいつも撃つものと
         して、落ちてくる送られた攻撃（体力 1）をショットで消せるので左下へ動いても安全と見たが、実際は撃つ目標がない
         （攻撃はまだショットの通り道の外）ので撃たず、その攻撃に当たった）"""
-        if self.has_target(s):
-            return True
+        if getattr(self, "charge_fire", None) is not None or self.has_target(s):
+            return True                    # 溜め撃ちの間は、fire_at が押し続ける・放すを決める
         return any(o.kind in self.ATTACK_KINDS and o.y > s.y and FIELD_X[0] <= o.x <= FIELD_X[1] for o in s.objects)
 
     def has_target(self, s: State) -> bool:
@@ -1473,6 +1474,7 @@ class Agent:
         self.lure_side = None
         self.goal = None          # (x, y, "wait" / "decoy", キー): 次の編隊の待機位置（tss_perfect_play.PerfectPlayer.prep_goal）
         self.fire_timer = 0
+        self.charge_fire = None     # 溜め撃ち（tss_charge.ChargeEX が毎フレーム決める）: None / "hold"（A を押し続ける）/ "release"（放す）
         self.boss_mode = False      # BOSS_RUSH: shooting the boss now
         self.boss_since = 0
         self.boss_frames = 0
@@ -1522,7 +1524,13 @@ class Agent:
 
     # --- 射撃: 押して離す形（押しっぱなしは溜め撃ち） -------------------------------
     def fire_at(self, t: int) -> int:
-        """t フレーム後（t = 1 が次のフレーム）に押す A。ボスを撃つ間（boss_mode）は BOSS_FIRE_PERIOD フレームごと"""
+        """t フレーム後（t = 1 が次のフレーム）に押す A。ボスを撃つ間（boss_mode）は BOSS_FIRE_PERIOD フレームごと。
+        溜め撃ちで溜めている間（charge_fire = "hold"）は押し続け、放すとき（"release"）は 2 フレーム放す"""
+        cf = getattr(self, "charge_fire", None)
+        if cf == "hold":
+            return FIRE
+        if cf == "release" and t <= 2:
+            return 0
         p = self.BOSS_FIRE_PERIOD if self.boss_mode else 6
         return FIRE if (self.fire_timer + t - 1) % p < max(1, p // 2) else 0
 
@@ -1682,7 +1690,7 @@ class Agent:
                 for _ in range(ticks):
                     self.plan = self.plan_seq.pop(0)
                     self.plan_age += 1
-                bits = self.plan | (self.prev[2] & FIRE)
+                bits = self.plan | ((self.prev[2] & FIRE) if self.charge_fire is None else self.fire_at(1))
                 self.prev = (s.x, s.y, bits)
                 return bits
         else:
@@ -1946,7 +1954,7 @@ class Agent:
             self.plan_age += 1
         self.fire_on = self.fire_ok(s)
         fire = self.fire_at(1) if self.fire_on else 0
-        if (self.goal is not None and self.goal[2] == "wait"
+        if (self.goal is not None and self.goal[2] == "wait" and self.charge_fire is None
                 and max(abs(s.x - self.goal[0]), abs(s.y - self.goal[1])) <= self.GOAL_HOLD_FIRE
                 and not any(o.kind in (1, 2, 3) for o in s.objects)):
             fire = 0
@@ -2119,6 +2127,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
     import select
     agent = Agent()
     perfect = PERFECT
+    charge = CHARGE
     attach_perfect(agent, perfect)
     seq = None
     if SEQ_PREDICT:
@@ -2289,6 +2298,19 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                     else:
                         # 考える処理で例外が出ても、止まらずに続ける（記録が途切れないように）。例外は 1 回目と 100 回ごとに表示する
                         try:
+                            if charge is not None:
+                                # 溜め撃ち: 溜め始める・放す時刻を決め、agent.charge_fire を決める（手順より先。溜めている間は手順を始めない）
+                                try:
+                                    charge.update(st, agent, perfect)
+                                except Exception:
+                                    agent.charge_fire = None
+                                    charge.errors += 1
+                                    if charge.errors == 1 or charge.errors % 100 == 0:
+                                        import traceback
+                                        print(f"[charge] ERROR at frame {st.frame} (#{charge.errors}):\n{traceback.format_exc()}",
+                                              file=sys.stderr, flush=True)
+                                if perfect is not None:
+                                    perfect.charge_hold = charge.busy()
                             pb = perfect.step(st) if perfect is not None else None
                             # ゲームが止まっている（練習メニューを開いている間など。$10BB0A のゲームの処理の回数が増えない）ときは、
                             # 先読みをせずにすぐ返す（止まった局面の先読みは遅く、返事が遅れて MAME 側の送り待ちがあふれるのを防ぐ）
@@ -2308,6 +2330,11 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                                 bits = agent.decide(st)
                                 if NEXT_HINT and hasattr(agent, "next_hint"):
                                     hint = _next_hint(agent, bits)
+                                if agent.charge_fire is not None:
+                                    # 溜め撃ち: A は押し続ける・放す（ふだんの動きの撃つ・撃たないは使わない）
+                                    bits = (bits & ~FIRE) | agent.fire_at(1)
+                                    if hint is not None:
+                                        hint = (hint & ~FIRE) | (FIRE if agent.charge_fire == "hold" else 0)
                             last_bits = bits
                         except Exception:
                             errors += 1
@@ -2358,6 +2385,8 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
             rec.close()
         agent.end_hurt_round()                # 途中で切れたラウンドの被弾も出す
         print(f"[agent] normal play: {agent.stats}", file=sys.stderr)
+        if charge is not None:
+            print(f"[agent] charge attacks: {charge.summary()}", file=sys.stderr)
         if perfect is not None and hasattr(perfect, "aim_stats"):
             print(f"[agent] aim shift: {perfect.aim_stats}, move recheck: {getattr(perfect, 'move_stats', {})}", file=sys.stderr)
             print(f"[agent] dodges: {perfect.dodge_stats}, return check: {getattr(perfect, 'return_stats', {})}",
@@ -2518,6 +2547,11 @@ def main():
                     help="先読みで、はじかれた硬直・気絶（$105940 = 5・6）に入るのを被弾とみなさない（体力が減るときだけ被弾）")
     ap.add_argument("--no-inv-death", action="store_true",
                     help="気絶が解けた後の無敵時間（$10597C）を、死神の到達予測に反映しない")
+    ap.add_argument("--no-charge-ex", action="store_true",
+                    help="溜め撃ち（段階 2）のエキストラアタックを送らない（既定では、相手に perfect/charge_ex.json の編隊"
+                         "（今は編隊 12 と泡の編隊 32〜39）が出るときに送る。README_charge.md）")
+    ap.add_argument("--charge-config", default=None, metavar="JSON",
+                    help="溜め撃ちの設定のファイル（既定 perfect/charge_ex.json。狙うフレーム・キャラクターごとの届くまでのフレーム数・調整）")
     ap.add_argument("--no-stun-mash", action="store_true",
                     help="気絶中（自機の状態 6）に、上・左・A と下・右を 1 フレームごとに交互に押して早く回復する動きを止める")
     ap.add_argument("--prep-gap", type=float, default=None, metavar="DOTS",
@@ -2636,6 +2670,13 @@ def main():
               + ("  DEMO" if a.perfect_demo else "") + ("  MENU" if a.perfect_menu else ""), file=sys.stderr)
     elif a.perfect_demo:
         print("[agent] --perfect-demo には手順のファイルが必要です", file=sys.stderr)
+    global CHARGE
+    if not (a.no_charge_ex or a.practice_1p or a.perfect_demo):
+        from tss_charge import ChargeEX, CONFIG_PATH
+        cpath = a.charge_config or CONFIG_PATH
+        CHARGE = ChargeEX(cpath)
+        print(f"[agent] charge attacks: level {CHARGE.level} extra attacks for the opponent's formations "
+              f"{sorted(CHARGE.targets)} ({cpath})", file=sys.stderr)
     Agent.CHASE = not a.no_chase
     Agent.BOSS_RUSH = not a.no_boss_rush
     Agent.BOSS_PREP = not a.no_boss_prep

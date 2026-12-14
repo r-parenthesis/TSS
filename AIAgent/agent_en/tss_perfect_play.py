@@ -1112,6 +1112,12 @@ class PerfectPlayer:
         self.prev_ptr = ptr
         if not started:
             return None
+        if getattr(self, "charge_hold", False):
+            # while A is held for a charged shot (tss_charge.ChargeEX), and shortly before it, do not start a plan
+            # (plans press and release A, which would lose the charge)
+            self.log(f"[perfect] formation {sc}/{d}: charging (or about to charge) a level-2 shot for an extra attack (skip)")
+            self.prep_last = None
+            return None
         first_now = self.lib["script_waits"][sc] != 0 if P.NATURAL_START else ram[S2 + 0x50D] == 0
         if self.seq is not None:
             self.started_n = len(self.seq.spawns[1])     # formations chosen so far have already started
