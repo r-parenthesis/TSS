@@ -96,13 +96,13 @@ class StartSurvey:
                  f"({off:+d} dots from the center; + = opposite to the formation), last {NEAR} frames {self.cur['near']}")
         return self.cur
 
-    def plan(self, key, gx, gy, dist, prepared):
-        """手順を始めた: 待つ位置と、そこからの距離"""
+    def plan(self, key, gx, gy, dist, prepared, picked=False):
+        """手順を始めた: 待つ位置と、そこからの距離。picked: 自機の側に合わせて、主な手順の代わりに選んだ手順（PerfectPlayer.side_pick）"""
         if self.cur is None:
             return
         gside, goff = side_of(gx, self.cur["dir"])
         self.cur.update({"key": key, "gx": gx, "gy": gy, "gside": gside, "goff": goff, "dist": dist,
-                         "prepared": prepared})
+                         "prepared": prepared, "picked": picked})
 
     def end(self, outcome, why=""):
         """結果: "perfect" / "fail" / "round_over" / "skip"（why に理由）/ "unknown"。記録を書いて閉じる"""
@@ -190,6 +190,12 @@ def report(a):
             xs = [r for r in rs if r.get("gside") == gs and r["side"] == sd]
             if xs:
                 line(f"待つ {gs} / 自機 {sd}", xs)
+    print("\n■ 自機の側に合わせて選んだ手順（side_pick）と主な手順")
+    for pk, name in ((True, "側で選んだ手順"), (False, "主な手順")):
+        for sd in ("same", "opp"):
+            xs = [r for r in rs if r.get("dist") is not None and bool(r.get("picked")) == pk and r["side"] == sd]
+            if xs:
+                line(f"{name} / {sd}", xs)
     print("\n■ 手順を始めなかった理由")
     c = collections.Counter((r["side"], norm_why(r["why"])) for r in rs if r["outcome"] == "skip")
     for (sd, w), n in c.most_common():

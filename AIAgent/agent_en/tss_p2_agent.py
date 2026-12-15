@@ -2446,6 +2446,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                   f"did not start {getattr(perfect, 'boss_skips', 0)}", file=sys.stderr)
             print(f"[agent] reaper check before plans: checked {perfect.death_checks}, did not start {perfect.death_skips}; "
                   f"gave up during plans {getattr(perfect, 'death_aborts', 0)}", file=sys.stderr)
+            print(f"[agent] plans chosen by the player's side: {getattr(perfect, 'side_picks', 0)}", file=sys.stderr)
         print(f"[agent] MAME disconnected (decided {decided}, skipped {skipped}, mid-logic {mid_skips}, errors {errors}, broken {bad}, boss-rush frames {agent.boss_frames}, bosses destroyed {agent.boss_kills} / left {agent.boss_escapes}, reaper-center moves {agent.death_center_n}, center holds {agent.center_holds}, emergencies {agent.emergencies}, budget cuts {agent.budget_cuts} / emergency skips {agent.budget_skips})", file=sys.stderr)
         conn.close()
 
@@ -2493,6 +2494,12 @@ def main():
                          "(default: library order)")
     ap.add_argument("--perfect-even", action="store_true",
                     help="demo: put formations out as same-HP formations ($x512 = 1: no bubble zako, all zako of a group get the same HP)")
+    ap.add_argument("--perfect-demo-side", default=None, metavar="SIDE[:DOTS[:Y]]",
+                    help="demo: put the player DOTS dots (default 20) on that side of the center line (same: the same side as the "
+                         "formation's direction, opp: the opposite side) at Y (default 0x7200) and spawn the formation. Plans are "
+                         "chosen as in real matches: the main plan and the choice by the player's side")
+    ap.add_argument("--no-side-pick", action="store_true",
+                    help="do not choose plans by the player's side when the formation appears (PerfectPlayer.SIDE_SELECT; main plans only)")
     ap.add_argument("--perfect-fever", action="store_true",
                     help="demo: put formations out in fever ($x251 = 1, timer $x252 = $300: bubble-marked zako become normal zako)")
     ap.add_argument("--perfect-menu", action="store_true",
@@ -2689,6 +2696,12 @@ def main():
         PERFECT.DANGER_MODE = "path" if a.danger_path else a.danger
         PERFECT.DEMO_EVEN = a.perfect_even
         PERFECT.DEMO_FEVER = a.perfect_fever
+        PERFECT.SIDE_SELECT = not a.no_side_pick
+        if a.perfect_demo_side:
+            ps = a.perfect_demo_side.split(":")
+            if ps[0] not in ("same", "opp"):
+                raise SystemExit("--perfect-demo-side takes same or opp (e.g. opp:20:0x7200)")
+            PERFECT.DEMO_SIDE = (ps[0], int(ps[1]) if len(ps) > 1 else 20, int(ps[2], 0) if len(ps) > 2 else 0x7200)
         PERFECT.FRAME_BUDGET = a.frame_budget if a.frame_budget > 0 else None
         PERFECT.BOSS_CHECK = not a.no_boss_check
         PerfectPlayer.PLAN_LEAD = a.plan_lead

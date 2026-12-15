@@ -2431,6 +2431,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                   f"did not start {getattr(perfect, 'boss_skips', 0)}", file=sys.stderr)
             print(f"[agent] reaper check before plans: checked {perfect.death_checks}, did not start {perfect.death_skips}; "
                   f"gave up during plans {getattr(perfect, 'death_aborts', 0)}", file=sys.stderr)
+            print(f"[agent] plans chosen by the player's side: {getattr(perfect, 'side_picks', 0)}", file=sys.stderr)
         print(f"[agent] MAME disconnected (decided {decided}, skipped {skipped}, mid-logic {mid_skips}, errors {errors}, broken {bad}, boss-rush frames {agent.boss_frames}, bosses destroyed {agent.boss_kills} / left {agent.boss_escapes}, reaper-center moves {agent.death_center_n}, center holds {agent.center_holds}, emergencies {agent.emergencies}, budget cuts {agent.budget_cuts} / emergency skips {agent.budget_skips})", file=sys.stderr)
         conn.close()
 
@@ -2478,6 +2479,11 @@ def main():
                          "（省略時はライブラリの並び）")
     ap.add_argument("--perfect-even", action="store_true",
                     help="デモ: 編隊を体力がそろう編隊（$x512 = 1。泡ザコが出ず、組の全員の体力がそろう）として出す")
+    ap.add_argument("--perfect-demo-side", default=None, metavar="SIDE[:DOTS[:Y]]",
+                    help="デモ: 自機を正中線のその側（same: 編隊の向きと同じ側、opp: 反対側）の DOTS ドット（既定 20）、"
+                         "Y（既定 0x7200）に置いて編隊を出す。手順は実際の対戦と同じく、主な手順と自機の側による選び直しで決める")
+    ap.add_argument("--no-side-pick", action="store_true",
+                    help="編隊が出たときの自機の側に合わせて手順を選び直さない（PerfectPlayer.SIDE_SELECT。主な手順だけを使う）")
     ap.add_argument("--perfect-fever", action="store_true",
                     help="デモ: 編隊をフィーバー中（$x251 = 1、タイマー $x252 = $300）に出す（泡の印のザコが普通のザコになる）")
     ap.add_argument("--perfect-menu", action="store_true",
@@ -2672,6 +2678,12 @@ def main():
         PERFECT.DANGER_MODE = "path" if a.danger_path else a.danger
         PERFECT.DEMO_EVEN = a.perfect_even
         PERFECT.DEMO_FEVER = a.perfect_fever
+        PERFECT.SIDE_SELECT = not a.no_side_pick
+        if a.perfect_demo_side:
+            ps = a.perfect_demo_side.split(":")
+            if ps[0] not in ("same", "opp"):
+                raise SystemExit("--perfect-demo-side は same か opp（例 opp:20:0x7200）")
+            PERFECT.DEMO_SIDE = (ps[0], int(ps[1]) if len(ps) > 1 else 20, int(ps[2], 0) if len(ps) > 2 else 0x7200)
         PERFECT.FRAME_BUDGET = a.frame_budget if a.frame_budget > 0 else None
         PERFECT.BOSS_CHECK = not a.no_boss_check
         PerfectPlayer.PLAN_LEAD = a.plan_lead

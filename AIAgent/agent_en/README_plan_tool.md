@@ -80,6 +80,10 @@ file to the Claude Code conversation and the plans can be merged into the librar
    - `HUMAN_REC`: human play records (used as hints; leave as is if you have none)
    - `JOBS`: parallel jobs (about the number of CPU cores - 1)
    - `HOURS`: stop starting new formations after this many hours (0 runs to the end)
+   - `SIDE`: leave empty (default) to search for faster plans. With `same` / `opp` / `both`, search for plans that succeed
+     more often when the player is on that side of the center line (`same` is the side the formation comes from, `opp`
+     the other side; see "Searching plans for each side of the player" below)
+   - `SIDE_SLACK`: with `SIDE`, plans up to this many frames slower than the main plan are also taken (default 30)
    - `OUT`: result file (default `faster_result.json`)
    If you stop it (close the window or press Ctrl+C), running it again continues where it stopped. The result file is
    rewritten each time a formation is finished, so a partial file can be used as it is.
@@ -92,9 +96,31 @@ The commands can also be used directly:
 | Command | What it does |
 |---|---|
 | `search --rom ... --bios ... [--chars 3,12] [--keys 25/1@12,...] [--speeds 9-14] [--records records...] [--jobs N] [--hours H] [-o file]` | search for faster plans |
+| `search ... --side same\|opp\|both [--side-slack 30]` | search for plans that succeed more often for each side of the player ("Searching plans for each side of the player" below). 2026-12-15 |
 | `show file` | list the results (for each character and formation, the perfect frame and robustness of the current and new plans) |
 | `merge file --rom ... --bios ... [--dry-run] [--chars 3]` | check the results again and merge them into the library (where the agent under development is) |
 | `nominal --rom ... --bios ... [--chars 2,5] [--keys ...] [--jobs N] [--dry-run]` | check the plan the agent picks for each character with the unshifted start (exactly at the plan's waiting position) and stop using plans that fail for that character (`chars`, `chars_even`, `chars_fever` set to 0). 2026-12-11 |
+| `sides --rom ... --bios ... [--chars 1,2] [--keys ...] [--jobs N] [--dry-run]` | measure the successes of plans when the player starts on the same side or the opposite side of the center line (`chars_side`) and write them to the library. The agent uses them to choose plans by the player's side when a formation appears ("Choosing plans by the player's side" in README_start_survey.md). Builds dodge tables and player paths for the plans chosen by side if missing. 2026-12-15 |
+
+### Searching plans for each side of the player (--side, 2026-12-15)
+
+When a formation appears and the player is far from the plan's waiting position, on one side of the center line, the agent
+switches to a plan that succeeds more often when started from that side (`chars_side`; "Choosing plans by the player's side"
+in README_start_survey.md). With `--side`, search looks for plans for this switch instead of faster plans.
+
+1. For each character, formation and side, the plan the agent now uses on that side (the main plan and
+   `PerfectPlayer.side_pick`) is started with the player at the 3 spots on that side (`PerfectPlayer.SIDE_STARTS`) and the
+   successes are counted. If all 3 succeed, nothing is searched. Pairs with fewer successes in the library (measured by
+   `sides`) are searched first.
+2. Candidates (`lib`, `human`, `sim` of `--method`) are tried from that side in the same way, and those that succeed more
+   often are kept. They must also succeed at least twice from the normal starts (3 starts around the waiting position),
+   finish the perfect no more than `--side-slack` frames (default 30) after the main plan, and, started right after contact,
+   not succeed more than `--dmg-tol` times less than the current plan. The one with the most successes from that side,
+   then the fastest, is chosen.
+3. `merge` checks them again and appends the taken plans after the formation's plans. The main plan does not change; the
+   agent chooses them only when the player is on that side (not in formations with equal health or during a fever). If the
+   same `merge` replaces the main plan of the same character and formation with a faster plan, the side plan is not taken
+   (search again).
 
 ### How search works
 

@@ -451,6 +451,7 @@ class PerfectPlayer:
         self.move_check_next = -1
         self.death_arrival = None  # tss_p2_agent.death_arrival (reaper arrival prediction)
         self.death_skips = self.death_checks = self.death_aborts = 0
+        self.side_picks = 0      # plans chosen instead of the main plan to suit the player's side (side_pick)
         self.boss_skips = self.boss_checks = 0
         try:
             from tss_plan_paths import PlanPaths
@@ -493,7 +494,7 @@ class PerfectPlayer:
         return sc, d, (int(sp) if sp else base_speed)
 
     # --- demo: spawn a formation (same writes as tss_perfect.Env.start_script) --------------------------------
-    def _inject(self, key, entry, even=None, orb=None):
+    def _inject(self, key, entry, even=None, orb=None, ship=None):
         sc, d, speed = self.parse_key(key, self.lib["speed"])
         w = self.shim.u.mem_write
         for i in range(32):
@@ -529,7 +530,7 @@ class PerfectPlayer:
         w(0x10D50A, b"\0")
         w(0x10D50C, bytes([d]))
         w(0x10D50B, bytes([speed]))
-        px, py = entry.get("px", 0xB400), entry.get("py", 0x5800)
+        px, py = ship if ship is not None else (entry.get("px", 0xB400), entry.get("py", 0x5800))
         w(0x105902, struct.pack(">H", px))
         w(0x105900, struct.pack(">H", py))
         w(0x10D088, b"\0\0")                    # clear the charge gauge and charging flag (so leftover holding does not fire a charged shot)
@@ -1097,7 +1098,18 @@ class PerfectPlayer:
             plans = [e for e in plans if not e.get("star_at") and not e.get("hurt_at")
                      and self.char_ok(e, self.DEMO_EVEN, fev)] or plans
             entry = plans[self.fails.get(key, 0) % len(plans)]
-            self._inject(key, entry)
+            pos = None
+            if self.DEMO_SIDE is not None:
+                # --perfect-demo-side: put the player on that side and spawn the formation. Plans are chosen as in real matches (main plan and side_pick)
+                side_, dots_, y_ = self.DEMO_SIDE
+                pos = (self.side_start_x(side_, d_, dots_), y_)
+                entry = plans[0]
+                entry2, picked = self.side_pick(key, entry, pos[0], d_, self.DEMO_EVEN, fev, y=pos[1])
+                if picked:
+                    self.log(f"[perfect] formation {key}: {picked}")
+                    self.side_picks += 1
+                    entry = entry2
+            self._inject(key, entry, ship=pos)
             self.pending_start, self.pending_orb = (key, entry, s.frame), None
             # This state with the writes is plan frame 0 (same as the "first group not out yet" state in a normal match). The input
             # returned here takes effect on frame 1, when the formation appears. Returning 0 drops the frame-1 input and leaves the
@@ -1146,6 +1158,13 @@ class PerfectPlayer:
                 self.log(f"[perfect] formation {key}: no plan usable in a real match (star coin / hit / too slow character) (skip)")
             self.survey.end("skip", "no plan" if key is None else "no usable plan")
             return None
+        picked = None
+        if orb is None:
+            entry2, picked = self.side_pick(key, entry, s.x, d, even, fever, y=s.y)
+            if picked:
+                self.log(f"[perfect] formation {key}: {picked}")
+                self.side_picks += 1
+                entry = entry2
         if not self.demo and self.DEATH_CHECK:
             why = self._death_check(s, key, entry)
             if why:
@@ -1179,7 +1198,7 @@ class PerfectPlayer:
         dist = max(abs(s.x - gx), abs(s.y - gy)) // DOT
         self.prep_stats.append(dist)
         prepared = self.prep_last[3] if self.prep_last is not None else "-"
-        self.survey.plan(key, gx, gy, dist, prepared)
+        self.survey.plan(key, gx, gy, dist, prepared, picked=bool(picked))
         since = s.frame - getattr(self, "prep_since", s.frame) if self.prep_last is not None else -1
         self.log(f"[perfect] f={s.frame} formation {key}: start {dist} dots from the waiting position (prepared for {prepared}, "
                  f"last mode {self.prep_last[2] if self.prep_last else '-'} for {since} frames)")
@@ -1216,6 +1235,7 @@ class PerfectPlayer:
     EVEN_PLANS = True
     DEMO_EVEN = False          # demo: put formations out as same-HP formations (tss_p2_agent.py --perfect-even)
     DEMO_FEVER = False         # demo: put formations out in fever (tss_p2_agent.py --perfect-fever)
+    DEMO_SIDE = None           # demo: the side to put the player on ("same" / "opp", dots from the center line, Y) (tss_p2_agent.py --perfect-demo-side)
 
     # characters with the same performance: character 0 uses plans checked with character 10
     #   (same speed table. In the simulator, running 40 keys with only the character number set to 0 was identical every frame)
@@ -1549,6 +1569,62 @@ class PerfectPlayer:
     def _star_coin(s):
         c = getattr(s, "coin", None)
         return c is not None and c.type == 0 and c.state in (1, 2)
+
+    # Choose the plan by the player's side when the formation appears (seen from the 2P center line CENTER_X: the same side as
+    # the formation's direction "same" / the opposite side "opp"). Uses "chars_side" of the library ({char: {"same": successes,
+    # "opp": successes}}, measured by tss_plan_faster.py sides from the 3 SIDE_STARTS on that side). If the main plan (the one
+    # lookup chooses) succeeds SIDE_KEEP times or more from that side, it is used as is. Otherwise the plan with the most
+    # successes from that side (the earlier one in the library on ties) is used, only if it has more than the main plan.
+    # If the player is near the main plan's waiting position (within SIDE_NEAR), the main plan is kept.
+    # The reaper and boss checks run only on the plan chosen this way (the number of lookaheads does not change). 2026-12-15
+    SIDE_SELECT = True
+    SIDE_KEEP = 3
+    SIDE_CENTER_DOTS = 4
+    SIDE_NEAR = 8 * DOT        # within this of the main plan's waiting position, keep it (main plans are checked from ±8 dots of it)
+    SIDE_STARTS = ((12, 0x6400), (20, 0x7200), (36, 0x8000))   # (dots from the center line, Y). Middle of the player positions at formation starts in MAME matches
+
+    def side_of(self, x, d):
+        """The player's side seen from formation direction d ("same" / "opp"; None within SIDE_CENTER_DOTS of the center line) and the dots from the center line (positive on the opposite side)"""
+        off = (x - self.CENTER_X) // DOT if d == 0 else (self.CENTER_X - x) // DOT
+        if abs(off) <= self.SIDE_CENTER_DOTS:
+            return None, off
+        return ("opp" if off > 0 else "same"), off
+
+    @classmethod
+    def side_start_x(cls, side, d, dots):
+        """X on that side, dots from the center line"""
+        sign = 1 if side == "opp" else -1
+        return cls.CENTER_X + (sign if d == 0 else -sign) * dots * DOT
+
+    def side_count(self, entry, side):
+        c = self.CHAR_ALIAS.get(self.agent_char, self.agent_char)
+        v = entry.get("chars_side", {}).get(str(c))
+        return None if v is None else v.get(side)
+
+    def side_pick(self, key, entry, x, d, even=False, fever=False, y=None):
+        """The plan for the player's X. Returns (plan, description). The description is None if the main plan is kept.
+        Not used for same-HP formations and during fever (not measured in those states)"""
+        if not self.SIDE_SELECT or entry is None or x is None or even or fever:
+            return entry, None
+        if y is not None and max(abs(x - entry.get("px", 0xB400)), abs(y - max(0x5000, entry.get("py", 0x5800)))) <= self.SIDE_NEAR:
+            return entry, None
+        side, off = self.side_of(x, d)
+        if side is None:
+            return entry, None
+        cur = self.side_count(entry, side)
+        if cur is None or cur >= self.SIDE_KEEP:
+            return entry, None
+        best, bn = None, cur
+        for e in self.lib["plans"].get(key, []):
+            if e is entry or e.get("star_at") or e.get("hurt_at") or not self.char_ok(e):
+                continue
+            n = self.side_count(e, side)
+            if n is not None and n > bn:
+                best, bn = e, n
+        if best is None:
+            return entry, None
+        return best, (f"the player is on the {side} side ({off:+d} dots from the center): use the plan that succeeds {bn}/3 "
+                      f"from that side ({best.get('note', '')[:40]}) instead of the main plan ({cur}/3)")
 
     SIDE_RULE = {16}
     CENTER_X = 0xB400

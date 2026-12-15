@@ -101,13 +101,13 @@ class StartSurvey:
                  f"({off:+d} dots from the center; + = opposite to the formation), last {NEAR} frames {self.cur['near']}")
         return self.cur
 
-    def plan(self, key, gx, gy, dist, prepared):
-        """A plan started: its waiting position and the distance from it"""
+    def plan(self, key, gx, gy, dist, prepared, picked=False):
+        """A plan started: its waiting position and the distance from it. picked: chosen instead of the main plan to suit the player's side (PerfectPlayer.side_pick)"""
         if self.cur is None:
             return
         gside, goff = side_of(gx, self.cur["dir"])
         self.cur.update({"key": key, "gx": gx, "gy": gy, "gside": gside, "goff": goff, "dist": dist,
-                         "prepared": prepared})
+                         "prepared": prepared, "picked": picked})
 
     def end(self, outcome, why=""):
         """Result: "perfect" / "fail" / "round_over" / "skip" (reason in why) / "unknown". Writes and closes the record"""
@@ -195,6 +195,12 @@ def report(a):
             xs = [r for r in rs if r.get("gside") == gs and r["side"] == sd]
             if xs:
                 line(f"wait {gs} / player {sd}", xs)
+    print("\n# Plans chosen for the player's side (side_pick) and main plans")
+    for pk, name in ((True, "side pick"), (False, "main plan")):
+        for sd in ("same", "opp"):
+            xs = [r for r in rs if r.get("dist") is not None and bool(r.get("picked")) == pk and r["side"] == sd]
+            if xs:
+                line(f"{name} / {sd}", xs)
     print("\n# Reasons for not starting the plan")
     c = collections.Counter((r["side"], norm_why(r["why"])) for r in rs if r["outcome"] == "skip")
     for (sd, w), n in c.most_common():

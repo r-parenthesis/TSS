@@ -69,3 +69,39 @@ so it was stopped around frame 175000. 594 formations up to then:
   `dodge` 21%, `toward` 21%, `plan` 14%, `over:boss` 9%.
 
 This is from one match only; decide after collecting more.
+
+## Choosing plans by the player's side (2026-12-15)
+
+Following the results above, when a formation appears and the player is far from the plan's waiting position, the agent
+now switches to a plan that succeeds more often when started from the player's side (`PerfectPlayer.side_pick`).
+
+- The switch is made when starting a normal formation without an orb (not in formations with equal health or during a
+  fever, as the counts were not measured in those states). If the player is within `SIDE_NEAR` (8 dots) of the main plan's
+  waiting position, the main plan is kept.
+- Within `SIDE_CENTER_DOTS` (4 dots) of the center line the side is not decided (the main plan is kept). Outside it, the
+  side the formation comes from is `same` and the other side is `opp`.
+- If the main plan's success count on that side (`chars_side`) is below `SIDE_KEEP` (3), the agent uses the plan with the
+  most successes on that side among the plans usable for the character (excluding plans for the star coin or for being
+  hit), only if it has more than the main plan.
+- The counts are measured by `tss_plan_faster.py sides`, starting with the player at 3 spots on that side (`SIDE_STARTS`:
+  12 dots from the center line at Y $6400, 20 dots at Y $7200, 36 dots at Y $8000), and are written to `chars_side` in the
+  library. 34,373 pairs were measured for characters 1-12. With the switch, the total successes out of 3 rise from 1,636 to
+  3,556 on the same side (1,249 pairs) and from 1,844 to 4,283 on the opposite side (1,511 pairs) (simulator).
+- The reaper check is done only on the one plan chosen, so the look-ahead does not grow. The switch itself takes about
+  3.6 µs.
+- The log shows `[perfect] formation ...: the player is on the ... side` lines, and `[agent] plans chosen by the player's
+  side: N` at disconnect. Survey records (`plan`) get `"picked"`.
+- `--no-side-pick` turns the switch off. `--perfect-demo-side SIDE[:DOTS[:Y]]` (default 20 dots, Y $7200) starts the demo
+  with the player on that side.
+
+### Check with the MAME demo (character 3, player at 20 dots from the center line, Y $7200)
+
+32 pairs per side were picked from formations (below 32) whose plan changes with the switch, and 4 runs of 600 s each
+were made without the reaper (NODEATH). Perfects with the switch and with `--no-side-pick` (main plan kept):
+
+| Player's side | With the switch | Main plan kept | Pairs better | Pairs worse |
+|---|---|---|---|---|
+| Same side | 295/342 (86%) | 136/286 (48%) | 18 | 2 |
+| Opposite side | 307/354 (87%) | 133/280 (48%) | 19 | 0 |
+
+The 2 worse pairs (10/0@14: 8/11 vs 9/9, 3/1@12: 9/12 vs 11/11) differ only slightly.

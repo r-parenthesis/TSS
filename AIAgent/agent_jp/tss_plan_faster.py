@@ -26,6 +26,10 @@ Twinkle Star Sprites  今の手順より早くパーフェクトが決まる手�
            エージェントがそのキャラクターで選ぶ手順を、ずらさない開始（手順の待つ位置ちょうど）で確かめ、失敗する手順は
            そのキャラクターでは使わない（"chars" などを 0 にする）。ライブラリの "chars" は、開始を 3 通りにずらしたうちの
            成功数で、2 以上なら使うので、ずらさない開始で失敗する手順も使われることがあった（2026-12-11）
+       python tss_plan_faster.py sides --rom twinspri.zip --bios neogeo.zip --jobs 4
+           手順を、自機を正中線の同じ側・反対側（PerfectPlayer.SIDE_STARTS の 3 か所ずつ）に置いて始めたときの成功数を測り、
+           ライブラリの "chars_side" に書く。エージェントは、編隊が出たときの自機の側でこれを見て手順を選び直す
+           （PerfectPlayer.side_pick）。選び直す手順に、かわしてよい時刻の表と自機の通り道がなければ作る（2026-12-15）
 
 キー: 「台本/向き」（速さ 9）または「台本/向き@速さ」。キャラクター番号は 0〜12（0 は 10 の手順を使う）。
 """
@@ -71,7 +75,7 @@ REFINE_VARIANTS = 24               # 1 つの候補につき試す、ずらし�
 # 候補にするとき、手順の中身以外（確かめた結果など）は落とす
 META = ("chars", "chars_even", "chars_fever", "for_chars", "robust", "mame", "perfect_at", "shot_targets", "found",
         "shot_targets_by_char",
-        "even_from", "faster", "orb_k", "star_at", "hurt_at", "char_speed")
+        "even_from", "faster", "orb_k", "star_at", "hurt_at", "char_speed", "chars_side")
 
 
 def jp_now():
@@ -267,6 +271,17 @@ class Checker:
     def current(self, sc, d, sp):
         """そのキャラクターでエージェントが使う手順 (キー, 手順)（通常の編隊として）"""
         return self.pp.lookup(sc, d, sp)
+
+    def side_n(self, sc, d, sp, e, side):
+        """自機をその側（PerfectPlayer.SIDE_STARTS の 3 か所）に置いて始めたときの成功数"""
+        PPc = self.PP.PerfectPlayer
+        px, py = e.get("px", 0xB400), e.get("py", 0x5800)
+        return sum(self.run(sc, d, sp, e, dx=PPc.side_start_x(side, d, dots) - px, dy=y - py)[0] for dots, y in PPc.SIDE_STARTS)
+
+    def side_plan(self, key, d, main, side):
+        """その側でエージェントが使う手順（主な手順と PerfectPlayer.side_pick）"""
+        e, _ = self.pp.side_pick(key, main, self.PP.PerfectPlayer.side_start_x(side, d, 20), d, y=0x7200)
+        return e
 
     def orb_keys(self, key, sc):
         """オーブ入りの編隊で、通常の手順を使う K の一覧（オーブ入りの手順がこのキャラクターにあれば、そちらを使うので除く）"""
@@ -474,6 +489,8 @@ def _checker(rom, bios, ch, lib_path):
 
 def search_task(args):
     rom, bios, lib_path, ch, key, refs, mirror_refs, opt = args
+    if opt.get("side"):
+        return side_search_task(args)
     lines = []
     log = lines.append
     t0 = time.time()
@@ -578,6 +595,106 @@ def search_task(args):
     return ch, key, res, lines
 
 
+def side_search_task(args):
+    """--side: 自機をその側に置いて始めたときに、今エージェントがその側で使う手順（主な手順と side_pick）より多く成功する
+    手順を探す。速さより成功を優先し、主な手順より side_slack フレームまで遅い手順も採る。ふつうの開始（待つ位置から
+    3 通り）で MIN_OK 回以上成功し、接触直後の成功が今の手順より dmg_tol 回を超えて少なくないものだけ"""
+    rom, bios, lib_path, ch, key, refs, mirror_refs, opt = args
+    side = opt["side"]
+    lines = []
+    log = lines.append
+    t0 = time.time()
+    chk = _checker(rom, bios, ch, lib_path)
+    lib = chk.lib
+    sc, d, sp = parse_key(key, lib["speed"])
+    k_used, main = chk.current(sc, d, sp)
+    res = {"char": ch, "key": key, "side": side}
+    if main is None or k_used != key:
+        res["status"] = "no_plan"
+        log("  今の手順がない（このキャラクターでは使えない）")
+        return ch, key, res, lines
+    cur_e = chk.side_plan(key, d, main, side)
+    n0 = chk.side_n(sc, d, sp, cur_e, side)
+    t_main = chk.count(sc, d, sp, main)[1]
+    fever_too = any("chars_fever" in e for e in lib["plans"].get(key, []))
+    cur = chk.measure(key, sc, d, sp, cur_e, fever_too, [], early=False)
+    res["cur"] = dict(cur, side_n=n0, main=cur_e is main, note=cur_e.get("note", "")[:80])
+    log(f"  {side} の側で今使う手順: その側から 3 回のうち {n0} 回成功、{cur.get('t')} F（{'主な手順' if cur_e is main else '側で選ぶ手順'}）: "
+        f"{cur_e.get('note', '')[:50]}")
+    if n0 >= len(chk.PP.PerfectPlayer.SIDE_STARTS):
+        res["status"] = "side_ok"
+        return ch, key, res, lines
+    t_lim = (t_main or cur.get("t") or 600) + opt.get("side_slack", 30)
+    best = [None]                    # (-n, t, -ok, -n6, e, m)
+    seen = set()
+    n_tried = [0]
+    dmg_tol = opt.get("dmg_tol", DMG_TOL)
+
+    def consider(e, refine=True):
+        e = copy.deepcopy(e)
+        sig = content_sig(e)
+        if sig in seen:
+            return
+        seen.add(sig)
+        n_tried[0] += 1
+        n = chk.side_n(sc, d, sp, e, side)
+        nb = -best[0][0] if best[0] else n0 + 1
+        if n <= n0 or n < nb:
+            return
+        try:
+            e["shot_targets"] = chk.shot_targets(sc, d, sp, e)
+        except Exception:
+            e.pop("shot_targets", None)
+        ok0, t = chk.count(sc, d, sp, e)
+        if t is None or ok0 < MIN_OK or t > t_lim:
+            return
+        m = chk.measure(key, sc, d, sp, e, fever_too, [])
+        src = e.get("source_note", e.get("source", ""))
+        if m.get("dmg") is not None and cur.get("dmg") is not None and m["dmg"] < cur["dmg"] - dmg_tol:
+            log(f"    候補（{src}）: その側から {n}/3 だが、接触直後の成功が {m['dmg']}/6（今は {cur['dmg']}/6）")
+            return
+        m["side_n"] = n
+        cand = (-n, m["t"], -m["ok"], -m.get("n6", 0), e, m)
+        if best[0] is None or cand[:4] < best[0][:4]:
+            best[0] = cand
+            log(f"    候補（{src}）: その側から {n}/3、{m['t']} F（3 通りのうち {m['ok']}、接触直後 {dmg_txt(m)}）← いちばんよい")
+
+    methods = opt["methods"]
+    if "lib" in methods:
+        for e in cands_lib(lib, key, cur_e):
+            consider(e)
+        for e in cands_mirror(lib, sc, d, sp):
+            consider(e)
+    if "human" in methods and (refs or mirror_refs):
+        full = chk.full_count(sc, d, sp)
+        good = lambda r: (r["perfect"] and not r.get("contaminated") and (sc in STAR_FORMS or not r.get("star"))
+                          and r["n"] >= full)
+        rs = [r for r in refs if good(r)][:opt["max_refs"]]
+        ms = [r for r in mirror_refs if good(r)][:opt["max_refs"]]
+        for e in cands_human(chk, rs, sc, d, sp, log):
+            consider(e)
+        if ms:
+            import tss_perfect_play as PP
+            for e in cands_human(chk, ms, sc, 1 - d, sp, log):
+                m_ = PP.mirror_entry(e)
+                m_["source_note"] = "人のプレイ（逆向きの左右反転）"
+                consider(m_)
+    if "sim" in methods:
+        for e in cands_sim(chk, sc, d, sp, lambda: t_lim, opt["holds"], opt["windows"], log):
+            consider(e)
+    if best[0] is None:
+        res["status"] = "none"
+        log(f"  -> その側でよく成功する手順は見つからなかった（候補 {n_tried[0]}、{time.time() - t0:.0f} 秒）")
+        return ch, key, res, lines
+    nn, t, _, _, e, m = best[0]
+    e.pop("source_note", None)
+    res["status"] = "side_better"
+    res["new"] = dict(m, entry=e)
+    res["gain"] = -nn - n0
+    log(f"  -> その側から {n0}/3 → {-nn}/3、{cur.get('t')} F → {t} F（候補 {n_tried[0]}、{time.time() - t0:.0f} 秒）")
+    return ch, key, res, lines
+
+
 def _init_worker(here):
     if here not in sys.path:
         sys.path.insert(0, here)
@@ -628,10 +745,27 @@ def cmd_search(a):
         doc = {"format": FORMAT, "tool": TOOL_VERSION, "created": jp_now(), "rom_sha1": rom_sha1(a.rom),
                "lib_sha1": file_sha1(a.lib), "settings": {}, "checked": {}, "found": []}
     doc["settings"] = {"min_gain": a.min_gain, "dmg_tol": a.dmg_tol, "refine": a.refine, "methods": a.method, "windows": a.windows, "wide": a.wide, "chars": a.chars,
-                       "speeds": a.speeds, "records": len(expand(a.records))}
-    pairs = [p for p in pairs if f"{p[0]} {p[1]}" not in doc["checked"]]
+                       "speeds": a.speeds, "records": len(expand(a.records)), "side": a.side, "side_slack": a.side_slack}
+    ck = lambda c, k, sd: f"{c} {k}" + (f" {sd}" if sd else "")
+    sides = (["same", "opp"] if a.side == "both" else [a.side]) if a.side else [None]
+    pairs = [(c, k, sd) for c, k in pairs for sd in sides if ck(c, k, sd) not in doc["checked"]]
     # 今の手順のパーフェクトのフレーム（ライブラリの perfect_at）が遅い編隊から調べる（縮められる余地が大きい）
-    if a.order == "slow":
+    if a.side:
+        # その側で今使う手順の、ライブラリの成功数（chars_side）が少ない組から調べる
+        import tss_perfect_play as PP
+        pp_ = PP.PerfectPlayer(lib, log=lambda *x: None)
+
+        def est_side(p):
+            pp_.agent_char = p[0]
+            sc, d, sp = parse_key(p[1], bs)
+            k_, e0 = pp_.lookup(sc, d, sp)
+            if e0 is None:
+                return 9
+            e1, _ = pp_.side_pick(p[1], e0, PP.PerfectPlayer.side_start_x(p[2], d, 20), d, y=0x7200)
+            n = pp_.side_count(e1, p[2])
+            return 9 if n is None else n
+        pairs.sort(key=est_side)
+    elif a.order == "slow":
         def est(p):
             sc, d, sp = parse_key(p[1], bs)
             pl = lib["plans"].get(p[1], [])
@@ -651,14 +785,14 @@ def cmd_search(a):
             print(f"人のプレイの記録: {len(recs)} ファイル、パーフェクトだった編隊 {sum(len(v) for v in refs_by_key.values())}"
                   "（星コインを取ったもの・欠けのある編隊のものは使わない）")
     opt = {"min_gain": a.min_gain, "dmg_tol": a.dmg_tol, "refine": a.refine, "methods": methods, "holds": SIM_HOLDS_WIDE if a.wide else SIM_HOLDS, "windows": a.windows,
-           "max_refs": a.max_refs}
+           "max_refs": a.max_refs, "side_slack": a.side_slack}
     tasks = []
-    for ch, key in pairs:
+    for ch, key, sd in pairs:
         sc, d, sp = parse_key(key, bs)
         refs = refs_by_key.get(key, [])
         mirror = refs_by_key.get(key_of(sc, 1 - d, sp, bs), [])
         tasks.append((os.path.abspath(a.rom), os.path.abspath(a.bios) if a.bios else None, os.path.abspath(a.lib), ch, key,
-                      refs, mirror, opt))
+                      refs, mirror, dict(opt, side=sd) if sd else opt))
     print(f"調べる組（キャラクター・編隊）: {len(tasks)}（探し方: {'・'.join(methods)}、並べる数 {a.jobs}）-> {out_path}", flush=True)
     t0 = time.time()
     deadline = t0 + a.hours * 3600 if a.hours else None
@@ -674,12 +808,13 @@ def cmd_search(a):
     def done(r):
         ch, key, res, lines = r
         n_done[0] += 1
-        print(f"[{n_done[0]}/{len(tasks)}] キャラクター {ch} {key}", flush=True)
+        print(f"[{n_done[0]}/{len(tasks)}] キャラクター {ch} {key}" + (f" [{res['side']}]" if res.get("side") else ""), flush=True)
         for ln in lines:
             print(ln, flush=True)
-        doc["checked"][f"{ch} {key}"] = {x: res.get(x) for x in ("status", "gain")} | {"cur_t": (res.get("cur") or {}).get("t")}
-        if res.get("status") == "faster":
-            doc["found"] = [x for x in doc["found"] if not (x["char"] == ch and x["key"] == key)] + [res]
+        sd = res.get("side")
+        doc["checked"][ck(ch, key, sd)] = {x: res.get(x) for x in ("status", "gain")} | {"cur_t": (res.get("cur") or {}).get("t")}
+        if res.get("status") in ("faster", "side_better"):
+            doc["found"] = [x for x in doc["found"] if not (x["char"] == ch and x["key"] == key and x.get("side") == sd)] + [res]
         save()
 
     save()
@@ -708,7 +843,8 @@ def cmd_search(a):
             done(search_task(t))
     left = len(tasks) - n_done[0]
     print(f"\n{'時間の上限で止めた（残り ' + str(left) + ' 組。同じコマンドで続きから）' if left else '完了'}: "
-          f"速い手順 {len(doc['found'])} 個（{time.time() - t0:.0f} 秒）-> {out_path}")
+          f"速い手順 {sum(not x.get('side') for x in doc['found'])} 個、側の手順 {sum(bool(x.get('side')) for x in doc['found'])} 個"
+          f"（{time.time() - t0:.0f} 秒）-> {out_path}")
     print("このファイルを Claude Code の会話にアップロードし、「反映して」と頼んでください。")
 
 
@@ -724,8 +860,16 @@ def cmd_show(a):
         st[v.get("status")] = st.get(v.get("status"), 0) + 1
     print(f"{a.file}: 作成 {doc.get('created')}、更新 {doc.get('updated')}、道具 {doc.get('tool')}")
     print(f"調べた組 {len(doc['checked'])}（速い手順あり {st.get('faster', 0)}、なし {st.get('none', 0)}、"
-          f"今の手順が失敗 {st.get('cur_fails', 0)}、手順なし {st.get('no_plan', 0)}）")
-    rows = sorted(doc["found"], key=lambda r: -r["gain"])
+          f"今の手順が失敗 {st.get('cur_fails', 0)}、手順なし {st.get('no_plan', 0)}、"
+          f"側の手順あり {st.get('side_better', 0)}、その側でも今の手順で足りる {st.get('side_ok', 0)}）")
+    side_rows = [r for r in doc["found"] if r.get("side")]
+    for r in sorted(side_rows, key=lambda r: (r["char"], r["key"], r["side"])):
+        c, n = r["cur"], r["new"]
+        print(f"  キャラクター {r['char']:2d} {r['key']:10s} [{r['side']:4s}] その側から {c['side_n']}/3 → {n['side_n']}/3"
+              f"  {c.get('t')} F → {n['t']} F  確かさ {n['ok']}/3・{n.get('n6')}/6"
+              + (f"・接触直後 {c['dmg']}/6 → {n['dmg']}/6" if "dmg" in c and "dmg" in n else "")
+              + f"  {n['entry'].get('note', '')[:40]}")
+    rows = sorted([r for r in doc["found"] if not r.get("side")], key=lambda r: -r["gain"])
     for r in rows:
         c, n = r["cur"], r["new"]
         print(f"  キャラクター {r['char']:2d} {r['key']:10s} {c['t']:4d} F → {n['t']:4d} F（{r['gain']:3d} F 早い）"
@@ -738,6 +882,112 @@ def cmd_show(a):
 
 # ---------------------------------------------------------------------------------------------
 # merge（開発中のエージェントのところで実行する）
+
+def merge_side_check(rows, checkers, a, lib, report, main_changed):
+    """--side で探した手順（側の手順）を確かめ直す。採るのは、自機をその側に置いて始めたときの成功が、今エージェントが
+    その側で使う手順（主な手順と side_pick）より多く、ふつうの開始（3 通り）で MIN_OK 回以上成功し、接触直後の成功が
+    今の手順より --dmg-tol 回を超えて少なくないものだけ。戻り値 [(キー, キャラクター, 側, 手順, 新しい測った結果, 今の測った結果)]"""
+    bs = lib["speed"]
+    out = []
+    for i, r in enumerate(rows):
+        ch, key, side = r["char"], r["key"], r["side"]
+        other = "opp" if side == "same" else "same"
+        if ch not in checkers:
+            checkers[ch] = Checker(a.rom, a.bios, ch, lib)
+        chk = checkers[ch]
+        sc, d, sp = parse_key(key, bs)
+        head = f"[側 {i + 1}/{len(rows)}] キャラクター {ch} {key} [{side}]"
+        k_used, main = chk.current(sc, d, sp)
+        if main is None or k_used != key:
+            print(f"{head}: 今のライブラリでは、このキャラクターにこの編隊の手順がない（飛ばす）")
+            report.append((ch, f"{key} [{side}]", None, None, "今の手順がない"))
+            continue
+        if (key, ch) in main_changed:
+            print(f"{head}: 主な手順を速い手順に替えるので、側の手順は採らない（探し直してください）")
+            report.append((ch, f"{key} [{side}]", None, None, "主な手順が変わる（探し直す）"))
+            continue
+        e = copy.deepcopy(r["new"]["entry"])
+        if e.get("star_at") or e.get("hurt_at"):
+            print(f"{head}: 採らない（星コインや被弾のための手順は、側では選ばない）")
+            report.append((ch, f"{key} [{side}]", None, None, "星コインや被弾のための手順"))
+            continue
+        c = CHAR_ALIAS.get(ch, ch)
+        if chk.pp.side_count(main, side) is None:      # 主な手順に側の成功数がないと、エージェントは側で選び直さない
+            main.setdefault("chars_side", {})[str(c)] = {sd: chk.side_n(sc, d, sp, main, sd) for sd in ("same", "opp")}
+            print(f"{head}: 主な手順に側ごとの成功数を書いた（{main['chars_side'][str(c)]}）")
+        cur_e = chk.side_plan(key, d, main, side)
+        n0 = chk.side_n(sc, d, sp, cur_e, side)
+        fever_too = any("chars_fever" in x for x in lib["plans"].get(key, []))
+        cur = chk.measure(key, sc, d, sp, cur_e, fever_too, [], early=False)
+        e["shot_targets"] = chk.shot_targets(sc, d, sp, e)
+        n = chk.side_n(sc, d, sp, e, side)
+        m = chk.measure(key, sc, d, sp, e, fever_too, [])
+        label = f"{key} [{side} {n0}/3→{n}/3]"
+        why = None
+        if m.get("t") is None:
+            why = "ずらさない開始で失敗"
+        elif m["ok"] < MIN_OK:
+            why = f"開始を 3 通りにずらしたうちの成功が {m['ok']}"
+        elif n <= n0:
+            why = f"その側から {n}/3（今その側で使う手順は {n0}/3）"
+        elif a.dmg_tol is not None and "dmg" in cur and "dmg" in m and m["dmg"] < cur["dmg"] - a.dmg_tol:
+            why = f"接触直後から始めたうちの成功が {m['dmg']}/6（今は {cur['dmg']}/6）"
+        elif cur.get("miss_safe") and m.get("miss_safe") is False:
+            why = "起爆のショットを外すと、起爆の位置で被弾する（今の手順はしない）"
+        if why:
+            print(f"{head}: 採らない（{why}）")
+            report.append((ch, label, cur, m, why))
+            continue
+        m["side"] = {side: n, other: chk.side_n(sc, d, sp, e, other)}
+        print(f"{head}: その側から {n0}/3 → {n}/3、{cur.get('t')} F → {m['t']} F（3 通りのうち {m['ok']}、"
+              f"接触直後 {dmg_txt(cur)} → {dmg_txt(m)}）", flush=True)
+        out.append((key, ch, side, e, m, cur))
+        report.append((ch, label, cur, m, None))
+    return out
+
+
+def merge_side_add(lib, sacc, checkers, today):
+    """確かめ直した側の手順を、キーの手順の最後に足す（主な手順は変わらない）。体力がそろう編隊・フィーバー中には使わない。
+    戻り値は cmd_merge の new_entries と同じ形の一覧"""
+    groups = {}
+    for key, ch, side, e, m, cur in sacc:
+        groups.setdefault((key, content_sig(e)), []).append((ch, side, e, m, cur))
+    out = []
+    for (key, sig), lst in groups.items():
+        chars = sorted({CHAR_ALIAS.get(ch, ch) for ch, _, _, _, _ in lst})
+        sides = sorted({sd for _, sd, _, _, _ in lst})
+        e = copy.deepcopy(lst[0][2])
+        h8 = hashlib.sha1(sig.encode()).hexdigest()[:8]
+        for k in ("source_note", "faster", "star_by", "chars_side", "chars_even", "chars_fever"):
+            e.pop(k, None)
+        e["note"] = f"側の手順（{today}・キャラクター {','.join(map(str, chars))}・{'/'.join(sides)}・{h8}）: " + e.get("note", "")
+        e["source"] = e.get("source") or "side"
+        e["for_chars"] = chars
+        e["chars"] = {str(CHAR_ALIAS.get(ch, ch)): m["ok"] for ch, _, _, m, _ in lst}
+        e["chars_even"] = {str(c): 0 for c in chars}
+        e["chars_fever"] = {str(c): 0 for c in chars}
+        e["chars_side"] = {str(CHAR_ALIAS.get(ch, ch)): m["side"] for ch, _, _, m, _ in lst}
+        for ch, _, _, m, _ in lst:          # 同じ手順を両方の側で採ったときは、測った側の数をまとめる
+            e["chars_side"][str(CHAR_ALIAS.get(ch, ch))].update(m["side"])
+        e["robust"] = f"{min(m.get('n6', 0) for _, _, _, m, _ in lst)}/6"
+        e["perfect_at"] = min(m["t"] for _, _, _, m, _ in lst)
+        e["found"] = today
+        sb = [m.get("star_by") for _, _, _, m, _ in lst if m.get("star_by") is not None]
+        if sb:
+            e["star_by"] = max(sb)
+        lib["plans"][key].append(e)
+        out.append((key, e, [(ch, e, m, cur) for ch, _, _, m, cur in lst]))
+        print(f"{key}: キャラクター {chars} の側（{'/'.join(sides)}）の手順を最後に足した")
+    bs = lib["speed"]
+    for key, ch, side, e, m, cur in sacc:       # エージェントがその側でこの手順を選ぶか
+        chk = checkers[ch]
+        sc, d, sp = parse_key(key, bs)
+        _, main = chk.current(sc, d, sp)
+        pick = chk.side_plan(key, d, main, side)
+        if content_sig(pick) != content_sig(e):
+            print(f"注意: キャラクター {ch} {key} [{side}]: 足した手順を、エージェントはその側で選ばない（{pick.get('note', '')[:40]}）")
+    return out
+
 
 def cmd_merge(a):
     doc = json.load(open(a.file, encoding="utf-8"))
@@ -752,7 +1002,9 @@ def cmd_merge(a):
     if a.chars:
         cs = {int(c) for c in a.chars.split(",")}
         found = [r for r in found if r["char"] in cs]
-    print(f"{a.file}: 速い手順 {len(found)} 個を確かめ直します（作成 {doc.get('created')}）", flush=True)
+    side_found = [r for r in found if r.get("side")]
+    found = [r for r in found if not r.get("side")]
+    print(f"{a.file}: 速い手順 {len(found)} 個、側の手順 {len(side_found)} 個を確かめ直します（作成 {doc.get('created')}）", flush=True)
     checkers = {}
     acc = []                         # (key, char, 手順, 新しい測った結果, 今の測った結果)
     keep = {}                        # (key, char) → (今の手順, オーブ入りでそれを使う K の一覧, 今の測った結果)（--orb-keep）
@@ -795,11 +1047,12 @@ def cmd_merge(a):
             keep[(key, ch)] = (cur_e, ks, cur)
         acc.append((key, ch, e, m, cur))
         report.append((ch, key, cur, m, None))
-    if not acc:
+    sacc = merge_side_check(side_found, checkers, a, lib, report, {(k, c) for k, c, _, _, _ in acc})
+    if not acc and not sacc:
         print("反映する手順はありません")
         return
     if a.dry_run:
-        print(f"--dry-run: {len(acc)} 個を反映できます（ライブラリは変えていない）")
+        print(f"--dry-run: 速い手順 {len(acc)} 個、側の手順 {len(sacc)} 個を反映できます（ライブラリは変えていない）")
         return
     os.makedirs(BACKUP_DIR, exist_ok=True)
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -852,6 +1105,7 @@ def cmd_merge(a):
                     fl.append(c)
                     fl.sort()
         print(f"{key}: キャラクター {chars} の手順を先頭に入れた")
+    new_entries += merge_side_add(lib, sacc, checkers, today)
     with open(a.lib, "w", encoding="utf-8") as f:
         json.dump(lib, f, ensure_ascii=False)
     keys = sorted({k for k, _, _ in new_entries})
@@ -959,6 +1213,125 @@ def cmd_nominal(a):
     print(f"-> {a.lib}（バックアップ: {bak}）")
 
 
+def sides_task(args):
+    """1 つのキャラクターとキーの組。そのキャラクターで使える手順（通常の編隊として）を、自機をその側（PerfectPlayer.SIDE_STARTS の
+    3 か所）に置いて始めたときの成功数を測る。戻り値 (ch, [(キー, 手順の番号, note の先頭 60 文字, {"same": n, "opp": n}), ...], 試した回数)"""
+    rom, bios, lib_path, ch, keys = args
+    chk = _checker(rom, bios, ch, lib_path)
+    lib = chk.lib
+    PPc = chk.PP.PerfectPlayer
+    out, runs = [], 0
+    for key in keys:
+        sc, d, sp = parse_key(key, lib["speed"])
+        for i, e in enumerate(lib["plans"].get(key) or []):
+            if e.get("star_at") or e.get("hurt_at") or not chk.pp.char_ok(e):
+                continue
+            px, py = e.get("px", 0xB400), e.get("py", 0x5800)
+            res = {}
+            for side in ("same", "opp"):
+                n = 0
+                for dots, y in PPc.SIDE_STARTS:
+                    n += chk.run(sc, d, sp, e, dx=PPc.side_start_x(side, d, dots) - px, dy=y - py)[0]
+                    runs += 1
+                res[side] = n
+            out.append((key, i, e.get("note", "")[:60], res))
+    return ch, out, runs
+
+
+def _has_dodge(prof, key, e):
+    import tss_dodge as DG
+    p = prof.get(DG.alt_key(key, e))
+    if p is None:
+        p = prof.get(key)
+        if p and p.get("entry_note") is not None and p["entry_note"] != e.get("note", "")[:60]:
+            return False
+    return bool(p and p.get("ok"))
+
+
+def cmd_sides(a):
+    """自機の側ごとの成功数（"chars_side"）を測ってライブラリに書き、エージェントが側で選び直す手順に、かわしてよい時刻の表と
+    自機の通り道がなければ作る"""
+    from concurrent.futures import ProcessPoolExecutor
+    import tss_perfect_play as PP
+    lib = load_lib(a.lib)
+    chars = [int(x) for x in a.chars.split(",")] if a.chars else [c for c in range(1, 13)]
+    keys = a.keys.split(",") if a.keys else sorted(lib["plans"])
+    bios = a.bios or os.path.join(os.path.dirname(a.rom), "neogeo.zip")
+    n_split = max(1, a.jobs) * 2
+    tasks = [(a.rom, bios, a.lib, ch, keys[i::n_split]) for ch in chars for i in range(n_split)]
+    t0 = time.time()
+    res, runs = [], 0
+    with ProcessPoolExecutor(a.jobs, initializer=_init_worker, initargs=(HERE,)) as ex:
+        for j, (ch, out, n) in enumerate(ex.map(sides_task, tasks)):
+            res += [(CHAR_ALIAS.get(ch, ch),) + r for r in out]
+            runs += n
+            if (j + 1) % n_split == 0:
+                print(f"キャラクター {ch}: 手順 {sum(1 for r in res if r[0] == CHAR_ALIAS.get(ch, ch))} 個を測った（{time.time() - t0:.0f} 秒）", flush=True)
+    print(f"{len(res)} 組・{runs} 回（{time.time() - t0:.0f} 秒）")
+    for c, key, i, note, r in res:
+        e = lib["plans"][key][i]
+        assert e.get("note", "")[:60] == note
+        e.setdefault("chars_side", {})[str(c)] = r
+    lib["side_starts"] = [list(x) for x in PP.PerfectPlayer.SIDE_STARTS]
+    # エージェントが側で選び直す手順（キャラクター・側ごと）
+    pp = PP.PerfectPlayer(lib, log=lambda *x: None)
+    picks = {}
+    gain = {"same": [0, 0, 0], "opp": [0, 0, 0]}      # [選び直す編隊の数, 主な手順の成功数, 選んだ手順の成功数]
+    for c in sorted({r[0] for r in res}):
+        pp.agent_char = c
+        for key in keys:
+            sc, d, sp = parse_key(key, lib["speed"])
+            k_, e0 = pp.lookup(sc, d, sp)
+            if e0 is None or k_ != key:
+                continue
+            for side in ("same", "opp"):
+                e1, why = pp.side_pick(key, e0, PP.PerfectPlayer.side_start_x(side, d, 20), d, y=0x7200)
+                if why:
+                    g = gain[side]
+                    g[0] += 1
+                    g[1] += pp.side_count(e0, side)
+                    g[2] += pp.side_count(e1, side)
+                    picks.setdefault((key, id(e1)), (key, e1, c))
+    for side, (n, s0, s1) in gain.items():
+        print(f"{side}: 選び直す（キャラクター・編隊の）組 {n}、その側から始めた成功 {s0} → {s1}（{3 * n} 回のうち）")
+    if a.dry_run:
+        return
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    bak = os.path.join(BACKUP_DIR, f"tss_perfect_lib_{stamp}.json")
+    shutil.copyfile(a.lib, bak)
+    with open(a.lib, "w", encoding="utf-8") as f:
+        json.dump(lib, f, ensure_ascii=False)
+    print(f"-> {a.lib}（バックアップ: {bak}）")
+    # 選び直す手順の、かわしてよい時刻の表（なければ作る）と自機の通り道（なければ作る）
+    import tss_dodge as DG
+    from tss_plan_paths import PlanPaths, OUT_PATH as PATHS_PATH
+    prof = json.load(open(a.dodge, encoding="utf-8")) if os.path.exists(a.dodge) else {}
+    paths = PlanPaths(PATHS_PATH)
+    need_path = sorted({key for key, e, c in picks.values() if paths.get(key, e, lib["plans"][key]) is None})
+    todo = [(key, e, c) for key, e, c in picks.values() if not _has_dodge(prof, key, e)]
+    print(f"かわしてよい時刻の表を {len(todo)} 個作ります（選び直す手順 {len(picks)} 個のうち、表のないもの）", flush=True)
+    chks = {}
+    for j, (key, e, c) in enumerate(todo):
+        if c not in chks:
+            chks[c] = Checker(a.rom, bios, c, lib)
+        r = DG.build_one(chks[c].h, key, e, lib["speed"], log=lambda *x: None)
+        if r is None:
+            r = {"step": DG.STEP, "t_end": None, "ok": {}, "base_fail": True}
+        r["entry_note"] = e.get("note", "")[:60]
+        prof[DG.alt_key(key, e)] = r
+        if (j + 1) % 20 == 0 or j + 1 == len(todo):
+            print(f"  [{j + 1}/{len(todo)}]", flush=True)
+            tmp = a.dodge + ".tmp"
+            json.dump(prof, open(tmp, "w"))
+            os.replace(tmp, a.dodge)
+    if need_path:
+        print(f"自機の通り道を {len(need_path)} キー分作り直しています…", flush=True)
+        cmd = [sys.executable, os.path.join(HERE, "tss_plan_paths.py"), "build", "--rom", a.rom, "--keys", ",".join(need_path),
+               "--redo", "--lib", a.lib, "--bios", bios]
+        subprocess.run(cmd, check=False)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--lib", default=LIB_PATH, help="手順のライブラリ（既定 perfect/tss_perfect_lib.json）")
@@ -986,6 +1359,10 @@ def main():
     s.add_argument("--limit", type=int, default=0, help="調べる組の数の上限")
     s.add_argument("--hours", type=float, default=0, help="この時間（時間）で新しい組を始めるのをやめる")
     s.add_argument("--jobs", type=int, default=1, help="並べて調べる数（CPU のコア数 - 1 くらい）")
+    s.add_argument("--side", choices=("same", "opp", "both"), default=None,
+                   help="速い手順の代わりに、自機をその側（same: 編隊の向きと同じ側、opp: 反対側、both: 両方）に置いて始めたときに、今その側で使う手順より多く成功する手順を探す。見つけた手順は、反映すると側で選ぶ手順として足す（主な手順は変えない）")
+    s.add_argument("--side-slack", type=int, default=30,
+                   help="--side: 主な手順よりこれだけ遅い手順まで採る（フレーム。既定 30）")
     s.add_argument("-o", "--out", default=None, help="結果のファイル（既定 faster_<日付>_<時刻>.json。あれば続きから）")
     w = sub.add_parser("show", help="結果の一覧")
     w.add_argument("file")
@@ -1010,8 +1387,16 @@ def main():
     n.add_argument("--keys", default=None, help="調べる編隊のキー（カンマ区切り。省略するとすべて）")
     n.add_argument("--jobs", type=int, default=1)
     n.add_argument("--dry-run", action="store_true", help="確かめるだけで、ライブラリは変えない")
+    sd = sub.add_parser("sides", help="自機の側ごとの成功数（chars_side）を測ってライブラリに書く")
+    sd.add_argument("--rom", required=True)
+    sd.add_argument("--bios", default=None)
+    sd.add_argument("--chars", default=None, help="キャラクター番号（カンマ区切り。既定 1〜12。0 は 10 の結果を使う）")
+    sd.add_argument("--keys", default=None, help="調べる編隊のキー（カンマ区切り。省略するとすべて）")
+    sd.add_argument("--jobs", type=int, default=1)
+    sd.add_argument("--dodge", default=DODGE_PATH)
+    sd.add_argument("--dry-run", action="store_true", help="測るだけで、ライブラリは変えない")
     a = ap.parse_args()
-    {"search": cmd_search, "show": cmd_show, "merge": cmd_merge, "nominal": cmd_nominal}[a.cmd](a)
+    {"search": cmd_search, "show": cmd_show, "merge": cmd_merge, "nominal": cmd_nominal, "sides": cmd_sides}[a.cmd](a)
 
 
 if __name__ == "__main__":

@@ -30,6 +30,11 @@ into the agent under development
            a plan that fails is not used for that character ("chars" etc. set to 0). The library's "chars" is the number of
            successes out of 3 sideways-shifted starts and a plan is used at 2 or more, so plans failing from the unshifted start
            could be used (2026-12-11)
+       python tss_plan_faster.py sides --rom twinspri.zip --bios neogeo.zip --jobs 4
+           Measures the successes of plans when the player starts on the same side or the opposite side of the center line
+           (3 PerfectPlayer.SIDE_STARTS each) and writes them to "chars_side" of the library. The agent uses them to choose
+           the plan by the player's side when a formation appears (PerfectPlayer.side_pick). Builds dodge tables and player
+           paths for the plans chosen by side if missing (2026-12-15)
 
 Key: "script/direction" (speed 9) or "script/direction@speed". Character numbers are 0-12 (0 uses the plans of 10).
 """
@@ -76,7 +81,7 @@ REFINE_VARIANTS = 24               # shifted plans tried per candidate
 # when making candidates, everything but the plan itself (check results etc.) is dropped
 META = ("chars", "chars_even", "chars_fever", "for_chars", "robust", "mame", "perfect_at", "shot_targets", "found",
         "shot_targets_by_char",
-        "even_from", "faster", "orb_k", "star_at", "hurt_at", "char_speed")
+        "even_from", "faster", "orb_k", "star_at", "hurt_at", "char_speed", "chars_side")
 
 
 def jp_now():
@@ -273,6 +278,17 @@ class Checker:
     def current(self, sc, d, sp):
         """The plan the agent uses for this character, (key, plan) (as a normal formation)"""
         return self.pp.lookup(sc, d, sp)
+
+    def side_n(self, sc, d, sp, e, side):
+        """Successes when the player starts on that side (the 3 PerfectPlayer.SIDE_STARTS)"""
+        PPc = self.PP.PerfectPlayer
+        px, py = e.get("px", 0xB400), e.get("py", 0x5800)
+        return sum(self.run(sc, d, sp, e, dx=PPc.side_start_x(side, d, dots) - px, dy=y - py)[0] for dots, y in PPc.SIDE_STARTS)
+
+    def side_plan(self, key, d, main, side):
+        """The plan the agent uses on that side (the main plan and PerfectPlayer.side_pick)"""
+        e, _ = self.pp.side_pick(key, main, self.PP.PerfectPlayer.side_start_x(side, d, 20), d, y=0x7200)
+        return e
 
     def orb_keys(self, key, sc):
         """K values for which orb formations use the normal plan (left out when this character has an orb plan, which is used instead)"""
@@ -481,6 +497,8 @@ def _checker(rom, bios, ch, lib_path):
 
 def search_task(args):
     rom, bios, lib_path, ch, key, refs, mirror_refs, opt = args
+    if opt.get("side"):
+        return side_search_task(args)
     lines = []
     log = lines.append
     t0 = time.time()
@@ -585,6 +603,107 @@ def search_task(args):
     return ch, key, res, lines
 
 
+def side_search_task(args):
+    """--side: search for plans that succeed more often, when the player starts on that side, than the plan the agent uses
+    there now (the main plan and side_pick). Success comes before speed: plans up to side_slack frames slower than the main
+    plan are accepted. Only plans that succeed MIN_OK times or more from the usual starts (3 around the waiting position)
+    and whose successes after zako contact are not more than dmg_tol below the current plan's"""
+    rom, bios, lib_path, ch, key, refs, mirror_refs, opt = args
+    side = opt["side"]
+    lines = []
+    log = lines.append
+    t0 = time.time()
+    chk = _checker(rom, bios, ch, lib_path)
+    lib = chk.lib
+    sc, d, sp = parse_key(key, lib["speed"])
+    k_used, main = chk.current(sc, d, sp)
+    res = {"char": ch, "key": key, "side": side}
+    if main is None or k_used != key:
+        res["status"] = "no_plan"
+        log("  no current plan (not usable for this character)")
+        return ch, key, res, lines
+    cur_e = chk.side_plan(key, d, main, side)
+    n0 = chk.side_n(sc, d, sp, cur_e, side)
+    t_main = chk.count(sc, d, sp, main)[1]
+    fever_too = any("chars_fever" in e for e in lib["plans"].get(key, []))
+    cur = chk.measure(key, sc, d, sp, cur_e, fever_too, [], early=False)
+    res["cur"] = dict(cur, side_n=n0, main=cur_e is main, note=cur_e.get("note", "")[:80])
+    log(f"  plan used on the {side} side now: {n0} of 3 from that side, {cur.get('t')} F ({'main plan' if cur_e is main else 'chosen by side'}): "
+        f"{cur_e.get('note', '')[:50]}")
+    if n0 >= len(chk.PP.PerfectPlayer.SIDE_STARTS):
+        res["status"] = "side_ok"
+        return ch, key, res, lines
+    t_lim = (t_main or cur.get("t") or 600) + opt.get("side_slack", 30)
+    best = [None]                    # (-n, t, -ok, -n6, e, m)
+    seen = set()
+    n_tried = [0]
+    dmg_tol = opt.get("dmg_tol", DMG_TOL)
+
+    def consider(e, refine=True):
+        e = copy.deepcopy(e)
+        sig = content_sig(e)
+        if sig in seen:
+            return
+        seen.add(sig)
+        n_tried[0] += 1
+        n = chk.side_n(sc, d, sp, e, side)
+        nb = -best[0][0] if best[0] else n0 + 1
+        if n <= n0 or n < nb:
+            return
+        try:
+            e["shot_targets"] = chk.shot_targets(sc, d, sp, e)
+        except Exception:
+            e.pop("shot_targets", None)
+        ok0, t = chk.count(sc, d, sp, e)
+        if t is None or ok0 < MIN_OK or t > t_lim:
+            return
+        m = chk.measure(key, sc, d, sp, e, fever_too, [])
+        src = e.get("source_note", e.get("source", ""))
+        if m.get("dmg") is not None and cur.get("dmg") is not None and m["dmg"] < cur["dmg"] - dmg_tol:
+            log(f"    candidate ({src}): {n}/3 from that side, but {m['dmg']}/6 after zako contact (now {cur['dmg']}/6)")
+            return
+        m["side_n"] = n
+        cand = (-n, m["t"], -m["ok"], -m.get("n6", 0), e, m)
+        if best[0] is None or cand[:4] < best[0][:4]:
+            best[0] = cand
+            log(f"    candidate ({src}): {n}/3 from that side, {m['t']} F ({m['ok']} of 3, after contact {dmg_txt(m)}) <- best")
+
+    methods = opt["methods"]
+    if "lib" in methods:
+        for e in cands_lib(lib, key, cur_e):
+            consider(e)
+        for e in cands_mirror(lib, sc, d, sp):
+            consider(e)
+    if "human" in methods and (refs or mirror_refs):
+        full = chk.full_count(sc, d, sp)
+        good = lambda r: (r["perfect"] and not r.get("contaminated") and (sc in STAR_FORMS or not r.get("star"))
+                          and r["n"] >= full)
+        rs = [r for r in refs if good(r)][:opt["max_refs"]]
+        ms = [r for r in mirror_refs if good(r)][:opt["max_refs"]]
+        for e in cands_human(chk, rs, sc, d, sp, log):
+            consider(e)
+        if ms:
+            import tss_perfect_play as PP
+            for e in cands_human(chk, ms, sc, 1 - d, sp, log):
+                m_ = PP.mirror_entry(e)
+                m_["source_note"] = "human play (mirrored from the other direction)"
+                consider(m_)
+    if "sim" in methods:
+        for e in cands_sim(chk, sc, d, sp, lambda: t_lim, opt["holds"], opt["windows"], log):
+            consider(e)
+    if best[0] is None:
+        res["status"] = "none"
+        log(f"  -> no plan that succeeds more often from that side (candidates {n_tried[0]}, {time.time() - t0:.0f} s)")
+        return ch, key, res, lines
+    nn, t, _, _, e, m = best[0]
+    e.pop("source_note", None)
+    res["status"] = "side_better"
+    res["new"] = dict(m, entry=e)
+    res["gain"] = -nn - n0
+    log(f"  -> from that side {n0}/3 -> {-nn}/3, {cur.get('t')} F -> {t} F (candidates {n_tried[0]}, {time.time() - t0:.0f} s)")
+    return ch, key, res, lines
+
+
 def _init_worker(here):
     if here not in sys.path:
         sys.path.insert(0, here)
@@ -635,10 +754,27 @@ def cmd_search(a):
         doc = {"format": FORMAT, "tool": TOOL_VERSION, "created": jp_now(), "rom_sha1": rom_sha1(a.rom),
                "lib_sha1": file_sha1(a.lib), "settings": {}, "checked": {}, "found": []}
     doc["settings"] = {"min_gain": a.min_gain, "dmg_tol": a.dmg_tol, "refine": a.refine, "methods": a.method, "windows": a.windows, "wide": a.wide, "chars": a.chars,
-                       "speeds": a.speeds, "records": len(expand(a.records))}
-    pairs = [p for p in pairs if f"{p[0]} {p[1]}" not in doc["checked"]]
+                       "speeds": a.speeds, "records": len(expand(a.records)), "side": a.side, "side_slack": a.side_slack}
+    ck = lambda c, k, sd: f"{c} {k}" + (f" {sd}" if sd else "")
+    sides = (["same", "opp"] if a.side == "both" else [a.side]) if a.side else [None]
+    pairs = [(c, k, sd) for c, k in pairs for sd in sides if ck(c, k, sd) not in doc["checked"]]
     # check formations whose current perfect frame (perfect_at in the library) is late first (more room to shorten)
-    if a.order == "slow":
+    if a.side:
+        # start from the pairs whose current plan on that side has the fewest successes in the library (chars_side)
+        import tss_perfect_play as PP
+        pp_ = PP.PerfectPlayer(lib, log=lambda *x: None)
+
+        def est_side(p):
+            pp_.agent_char = p[0]
+            sc, d, sp = parse_key(p[1], bs)
+            k_, e0 = pp_.lookup(sc, d, sp)
+            if e0 is None:
+                return 9
+            e1, _ = pp_.side_pick(p[1], e0, PP.PerfectPlayer.side_start_x(p[2], d, 20), d, y=0x7200)
+            n = pp_.side_count(e1, p[2])
+            return 9 if n is None else n
+        pairs.sort(key=est_side)
+    elif a.order == "slow":
         def est(p):
             sc, d, sp = parse_key(p[1], bs)
             pl = lib["plans"].get(p[1], [])
@@ -658,14 +794,14 @@ def cmd_search(a):
             print(f"human play records: {len(recs)} files, {sum(len(v) for v in refs_by_key.values())} perfect formations"
                   " (those where the star coin was taken or the formation was incomplete are not used)")
     opt = {"min_gain": a.min_gain, "dmg_tol": a.dmg_tol, "refine": a.refine, "methods": methods, "holds": SIM_HOLDS_WIDE if a.wide else SIM_HOLDS, "windows": a.windows,
-           "max_refs": a.max_refs}
+           "max_refs": a.max_refs, "side_slack": a.side_slack}
     tasks = []
-    for ch, key in pairs:
+    for ch, key, sd in pairs:
         sc, d, sp = parse_key(key, bs)
         refs = refs_by_key.get(key, [])
         mirror = refs_by_key.get(key_of(sc, 1 - d, sp, bs), [])
         tasks.append((os.path.abspath(a.rom), os.path.abspath(a.bios) if a.bios else None, os.path.abspath(a.lib), ch, key,
-                      refs, mirror, opt))
+                      refs, mirror, dict(opt, side=sd) if sd else opt))
     print(f"pairs to check (character, formation): {len(tasks)} (methods: {', '.join(methods)}, jobs {a.jobs}) -> {out_path}", flush=True)
     t0 = time.time()
     deadline = t0 + a.hours * 3600 if a.hours else None
@@ -681,12 +817,13 @@ def cmd_search(a):
     def done(r):
         ch, key, res, lines = r
         n_done[0] += 1
-        print(f"[{n_done[0]}/{len(tasks)}] character {ch} {key}", flush=True)
+        print(f"[{n_done[0]}/{len(tasks)}] character {ch} {key}" + (f" [{res['side']}]" if res.get("side") else ""), flush=True)
         for ln in lines:
             print(ln, flush=True)
-        doc["checked"][f"{ch} {key}"] = {x: res.get(x) for x in ("status", "gain")} | {"cur_t": (res.get("cur") or {}).get("t")}
-        if res.get("status") == "faster":
-            doc["found"] = [x for x in doc["found"] if not (x["char"] == ch and x["key"] == key)] + [res]
+        sd = res.get("side")
+        doc["checked"][ck(ch, key, sd)] = {x: res.get(x) for x in ("status", "gain")} | {"cur_t": (res.get("cur") or {}).get("t")}
+        if res.get("status") in ("faster", "side_better"):
+            doc["found"] = [x for x in doc["found"] if not (x["char"] == ch and x["key"] == key and x.get("side") == sd)] + [res]
         save()
 
     save()
@@ -715,7 +852,8 @@ def cmd_search(a):
             done(search_task(t))
     left = len(tasks) - n_done[0]
     print(f"\n{'stopped at the time limit (' + str(left) + ' pairs left; the same command continues)' if left else 'done'}: "
-          f"{len(doc['found'])} faster plans ({time.time() - t0:.0f} s) -> {out_path}")
+          f"{sum(not x.get('side') for x in doc['found'])} faster plans, {sum(bool(x.get('side')) for x in doc['found'])} side plans"
+          f" ({time.time() - t0:.0f} s) -> {out_path}")
     print("Upload this file to the Claude Code conversation and ask it to merge the plans.")
 
 
@@ -731,8 +869,16 @@ def cmd_show(a):
         st[v.get("status")] = st.get(v.get("status"), 0) + 1
     print(f"{a.file}: created {doc.get('created')}, updated {doc.get('updated')}, tool {doc.get('tool')}")
     print(f"pairs checked {len(doc['checked'])} (faster plan {st.get('faster', 0)}, none {st.get('none', 0)}, "
-          f"current plan fails {st.get('cur_fails', 0)}, no plan {st.get('no_plan', 0)})")
-    rows = sorted(doc["found"], key=lambda r: -r["gain"])
+          f"current plan fails {st.get('cur_fails', 0)}, no plan {st.get('no_plan', 0)}, "
+          f"side plan {st.get('side_better', 0)}, current plan enough on that side {st.get('side_ok', 0)})")
+    side_rows = [r for r in doc["found"] if r.get("side")]
+    for r in sorted(side_rows, key=lambda r: (r["char"], r["key"], r["side"])):
+        c, n = r["cur"], r["new"]
+        print(f"  character {r['char']:2d} {r['key']:10s} [{r['side']:4s}] from that side {c['side_n']}/3 -> {n['side_n']}/3"
+              f"  {c.get('t')} F -> {n['t']} F  robustness {n['ok']}/3, {n.get('n6')}/6"
+              + (f", after contact {c['dmg']}/6 -> {n['dmg']}/6" if "dmg" in c and "dmg" in n else "")
+              + f"  {n['entry'].get('note', '')[:40]}")
+    rows = sorted([r for r in doc["found"] if not r.get("side")], key=lambda r: -r["gain"])
     for r in rows:
         c, n = r["cur"], r["new"]
         print(f"  character {r['char']:2d} {r['key']:10s} {c['t']:4d} F -> {n['t']:4d} F ({r['gain']:3d} F earlier)"
@@ -745,6 +891,114 @@ def cmd_show(a):
 
 # ---------------------------------------------------------------------------------------------
 # merge (run where the agent under development is)
+
+def merge_side_check(rows, checkers, a, lib, report, main_changed):
+    """Check again the plans found with --side (side plans). A plan is taken only if, started with the player on that side, it
+    succeeds more often than the plan the agent now uses on that side (the main plan and side_pick), succeeds at least MIN_OK
+    times from the normal starts (3), and right after contact does not succeed more than --dmg-tol times less than the current
+    plan. Returns [(key, character, side, plan, new measurements, current measurements)]"""
+    bs = lib["speed"]
+    out = []
+    for i, r in enumerate(rows):
+        ch, key, side = r["char"], r["key"], r["side"]
+        other = "opp" if side == "same" else "same"
+        if ch not in checkers:
+            checkers[ch] = Checker(a.rom, a.bios, ch, lib)
+        chk = checkers[ch]
+        sc, d, sp = parse_key(key, bs)
+        head = f"[side {i + 1}/{len(rows)}] character {ch} {key} [{side}]"
+        k_used, main = chk.current(sc, d, sp)
+        if main is None or k_used != key:
+            print(f"{head}: the current library has no plan of this formation for this character (skipped)")
+            report.append((ch, f"{key} [{side}]", None, None, "no current plan"))
+            continue
+        if (key, ch) in main_changed:
+            print(f"{head}: the main plan is being replaced by a faster plan, so the side plan is not taken (search again)")
+            report.append((ch, f"{key} [{side}]", None, None, "the main plan changes (search again)"))
+            continue
+        e = copy.deepcopy(r["new"]["entry"])
+        if e.get("star_at") or e.get("hurt_at"):
+            print(f"{head}: not taken (plans for the star coin or for being hit are not chosen by side)")
+            report.append((ch, f"{key} [{side}]", None, None, "a plan for the star coin or for being hit"))
+            continue
+        c = CHAR_ALIAS.get(ch, ch)
+        if chk.pp.side_count(main, side) is None:      # without side counts on the main plan, the agent does not choose by side
+            main.setdefault("chars_side", {})[str(c)] = {sd: chk.side_n(sc, d, sp, main, sd) for sd in ("same", "opp")}
+            print(f"{head}: wrote the side counts on the main plan ({main['chars_side'][str(c)]})")
+        cur_e = chk.side_plan(key, d, main, side)
+        n0 = chk.side_n(sc, d, sp, cur_e, side)
+        fever_too = any("chars_fever" in x for x in lib["plans"].get(key, []))
+        cur = chk.measure(key, sc, d, sp, cur_e, fever_too, [], early=False)
+        e["shot_targets"] = chk.shot_targets(sc, d, sp, e)
+        n = chk.side_n(sc, d, sp, e, side)
+        m = chk.measure(key, sc, d, sp, e, fever_too, [])
+        label = f"{key} [{side} {n0}/3->{n}/3]"
+        why = None
+        if m.get("t") is None:
+            why = "fails from the unshifted start"
+        elif m["ok"] < MIN_OK:
+            why = f"succeeds {m['ok']} times out of the 3 shifted starts"
+        elif n <= n0:
+            why = f"{n}/3 from that side (the plan now used on that side: {n0}/3)"
+        elif a.dmg_tol is not None and "dmg" in cur and "dmg" in m and m["dmg"] < cur["dmg"] - a.dmg_tol:
+            why = f"succeeds {m['dmg']}/6 when started right after contact (now {cur['dmg']}/6)"
+        elif cur.get("miss_safe") and m.get("miss_safe") is False:
+            why = "if the detonating shot misses, the player is hit at the detonation spot (the current plan is not)"
+        if why:
+            print(f"{head}: not taken ({why})")
+            report.append((ch, label, cur, m, why))
+            continue
+        m["side"] = {side: n, other: chk.side_n(sc, d, sp, e, other)}
+        print(f"{head}: from that side {n0}/3 -> {n}/3, {cur.get('t')} F -> {m['t']} F ({m['ok']} of 3 starts, "
+              f"right after contact {dmg_txt(cur)} -> {dmg_txt(m)})", flush=True)
+        out.append((key, ch, side, e, m, cur))
+        report.append((ch, label, cur, m, None))
+    return out
+
+
+def merge_side_add(lib, sacc, checkers, today):
+    """Append the rechecked side plans after the key's plans (the main plan does not change). They are not used in formations
+    with equal health or during a fever. Returns a list of the same form as new_entries in cmd_merge"""
+    groups = {}
+    for key, ch, side, e, m, cur in sacc:
+        groups.setdefault((key, content_sig(e)), []).append((ch, side, e, m, cur))
+    out = []
+    for (key, sig), lst in groups.items():
+        chars = sorted({CHAR_ALIAS.get(ch, ch) for ch, _, _, _, _ in lst})
+        sides = sorted({sd for _, sd, _, _, _ in lst})
+        e = copy.deepcopy(lst[0][2])
+        h8 = hashlib.sha1(sig.encode()).hexdigest()[:8]
+        for k in ("source_note", "faster", "star_by", "chars_side", "chars_even", "chars_fever"):
+            e.pop(k, None)
+        e["note"] = f"side plan ({today}, character {','.join(map(str, chars))}, {'/'.join(sides)}, {h8}): " + e.get("note", "")
+        e["source"] = e.get("source") or "side"
+        e["for_chars"] = chars
+        e["chars"] = {str(CHAR_ALIAS.get(ch, ch)): m["ok"] for ch, _, _, m, _ in lst}
+        e["chars_even"] = {str(c): 0 for c in chars}
+        e["chars_fever"] = {str(c): 0 for c in chars}
+        e["chars_side"] = {str(CHAR_ALIAS.get(ch, ch)): m["side"] for ch, _, _, m, _ in lst}
+        for ch, _, _, m, _ in lst:          # the same plan taken for both sides: combine the measured sides
+            e["chars_side"][str(CHAR_ALIAS.get(ch, ch))].update(m["side"])
+        e["robust"] = f"{min(m.get('n6', 0) for _, _, _, m, _ in lst)}/6"
+        e["perfect_at"] = min(m["t"] for _, _, _, m, _ in lst)
+        e["found"] = today
+        sb = [m.get("star_by") for _, _, _, m, _ in lst if m.get("star_by") is not None]
+        if sb:
+            e["star_by"] = max(sb)
+        lib["plans"][key].append(e)
+        out.append((key, e, [(ch, e, m, cur) for ch, _, _, m, cur in lst]))
+        print(f"{key}: appended the side plan ({'/'.join(sides)}) for characters {chars}")
+    bs = lib["speed"]
+    for key, ch, side, e, m, cur in sacc:       # does the agent choose this plan on that side?
+        chk = checkers[ch]
+        sc, d, sp = parse_key(key, bs)
+        _, main = chk.current(sc, d, sp)
+        pick = chk.side_plan(key, d, main, side)
+        if content_sig(pick) != content_sig(e):
+            print(f"warning: character {ch} {key} [{side}]: the agent does not choose the appended plan on that side "
+                  f"({pick.get('note', '')[:40]})")
+    return out
+
 
 def cmd_merge(a):
     doc = json.load(open(a.file, encoding="utf-8"))
@@ -759,7 +1013,9 @@ def cmd_merge(a):
     if a.chars:
         cs = {int(c) for c in a.chars.split(",")}
         found = [r for r in found if r["char"] in cs]
-    print(f"{a.file}: checking {len(found)} faster plans again (created {doc.get('created')})", flush=True)
+    side_found = [r for r in found if r.get("side")]
+    found = [r for r in found if not r.get("side")]
+    print(f"{a.file}: checking {len(found)} faster plans and {len(side_found)} side plans again (created {doc.get('created')})", flush=True)
     checkers = {}
     acc = []                         # (key, char, plan, new measurements, current measurements)
     keep = {}                        # (key, char) -> (current plan, K values that use it with an orb, current measurements) (--orb-keep)
@@ -802,11 +1058,12 @@ def cmd_merge(a):
             keep[(key, ch)] = (cur_e, ks, cur)
         acc.append((key, ch, e, m, cur))
         report.append((ch, key, cur, m, None))
-    if not acc:
+    sacc = merge_side_check(side_found, checkers, a, lib, report, {(k, c) for k, c, _, _, _ in acc})
+    if not acc and not sacc:
         print("No plans to merge")
         return
     if a.dry_run:
-        print(f"--dry-run: {len(acc)} plans can be merged (the library was not changed)")
+        print(f"--dry-run: {len(acc)} faster plans and {len(sacc)} side plans can be merged (the library was not changed)")
         return
     os.makedirs(BACKUP_DIR, exist_ok=True)
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -859,6 +1116,7 @@ def cmd_merge(a):
                     fl.append(c)
                     fl.sort()
         print(f"{key}: put the plan for characters {chars} at the head")
+    new_entries += merge_side_add(lib, sacc, checkers, today)
     with open(a.lib, "w", encoding="utf-8") as f:
         json.dump(lib, f, ensure_ascii=False)
     keys = sorted({k for k, _, _ in new_entries})
@@ -966,6 +1224,126 @@ def cmd_nominal(a):
     print(f"-> {a.lib} (backup: {bak})")
 
 
+def sides_task(args):
+    """One character and a set of keys. For the plans usable by that character (as normal formations), measures the successes
+    when the player starts on each side (the 3 PerfectPlayer.SIDE_STARTS). Returns (ch, [(key, plan index, first 60 chars of
+    the note, {"same": n, "opp": n}), ...], number of runs)"""
+    rom, bios, lib_path, ch, keys = args
+    chk = _checker(rom, bios, ch, lib_path)
+    lib = chk.lib
+    PPc = chk.PP.PerfectPlayer
+    out, runs = [], 0
+    for key in keys:
+        sc, d, sp = parse_key(key, lib["speed"])
+        for i, e in enumerate(lib["plans"].get(key) or []):
+            if e.get("star_at") or e.get("hurt_at") or not chk.pp.char_ok(e):
+                continue
+            px, py = e.get("px", 0xB400), e.get("py", 0x5800)
+            res = {}
+            for side in ("same", "opp"):
+                n = 0
+                for dots, y in PPc.SIDE_STARTS:
+                    n += chk.run(sc, d, sp, e, dx=PPc.side_start_x(side, d, dots) - px, dy=y - py)[0]
+                    runs += 1
+                res[side] = n
+            out.append((key, i, e.get("note", "")[:60], res))
+    return ch, out, runs
+
+
+def _has_dodge(prof, key, e):
+    import tss_dodge as DG
+    p = prof.get(DG.alt_key(key, e))
+    if p is None:
+        p = prof.get(key)
+        if p and p.get("entry_note") is not None and p["entry_note"] != e.get("note", "")[:60]:
+            return False
+    return bool(p and p.get("ok"))
+
+
+def cmd_sides(a):
+    """Measure the successes by the player's side ("chars_side"), write them to the library, and build the dodge table and
+    the player path for plans the agent may choose by side, if missing"""
+    from concurrent.futures import ProcessPoolExecutor
+    import tss_perfect_play as PP
+    lib = load_lib(a.lib)
+    chars = [int(x) for x in a.chars.split(",")] if a.chars else [c for c in range(1, 13)]
+    keys = a.keys.split(",") if a.keys else sorted(lib["plans"])
+    bios = a.bios or os.path.join(os.path.dirname(a.rom), "neogeo.zip")
+    n_split = max(1, a.jobs) * 2
+    tasks = [(a.rom, bios, a.lib, ch, keys[i::n_split]) for ch in chars for i in range(n_split)]
+    t0 = time.time()
+    res, runs = [], 0
+    with ProcessPoolExecutor(a.jobs, initializer=_init_worker, initargs=(HERE,)) as ex:
+        for j, (ch, out, n) in enumerate(ex.map(sides_task, tasks)):
+            res += [(CHAR_ALIAS.get(ch, ch),) + r for r in out]
+            runs += n
+            if (j + 1) % n_split == 0:
+                print(f"character {ch}: measured {sum(1 for r in res if r[0] == CHAR_ALIAS.get(ch, ch))} plans ({time.time() - t0:.0f} s)", flush=True)
+    print(f"{len(res)} pairs, {runs} runs ({time.time() - t0:.0f} s)")
+    for c, key, i, note, r in res:
+        e = lib["plans"][key][i]
+        assert e.get("note", "")[:60] == note
+        e.setdefault("chars_side", {})[str(c)] = r
+    lib["side_starts"] = [list(x) for x in PP.PerfectPlayer.SIDE_STARTS]
+    # plans the agent chooses by side (per character and side)
+    pp = PP.PerfectPlayer(lib, log=lambda *x: None)
+    picks = {}
+    gain = {"same": [0, 0, 0], "opp": [0, 0, 0]}      # [formations chosen again, successes of main plans, of chosen plans]
+    for c in sorted({r[0] for r in res}):
+        pp.agent_char = c
+        for key in keys:
+            sc, d, sp = parse_key(key, lib["speed"])
+            k_, e0 = pp.lookup(sc, d, sp)
+            if e0 is None or k_ != key:
+                continue
+            for side in ("same", "opp"):
+                e1, why = pp.side_pick(key, e0, PP.PerfectPlayer.side_start_x(side, d, 20), d, y=0x7200)
+                if why:
+                    g = gain[side]
+                    g[0] += 1
+                    g[1] += pp.side_count(e0, side)
+                    g[2] += pp.side_count(e1, side)
+                    picks.setdefault((key, id(e1)), (key, e1, c))
+    for side, (n, s0, s1) in gain.items():
+        print(f"{side}: {n} (character, formation) pairs chosen again; successes from that side {s0} -> {s1} (of {3 * n})")
+    if a.dry_run:
+        return
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    bak = os.path.join(BACKUP_DIR, f"tss_perfect_lib_{stamp}.json")
+    shutil.copyfile(a.lib, bak)
+    with open(a.lib, "w", encoding="utf-8") as f:
+        json.dump(lib, f, ensure_ascii=False)
+    print(f"-> {a.lib}（backup: {bak}）")
+    # dodge tables (built if missing) and player paths (built if missing) of the plans chosen by side
+    import tss_dodge as DG
+    from tss_plan_paths import PlanPaths, OUT_PATH as PATHS_PATH
+    prof = json.load(open(a.dodge, encoding="utf-8")) if os.path.exists(a.dodge) else {}
+    paths = PlanPaths(PATHS_PATH)
+    need_path = sorted({key for key, e, c in picks.values() if paths.get(key, e, lib["plans"][key]) is None})
+    todo = [(key, e, c) for key, e, c in picks.values() if not _has_dodge(prof, key, e)]
+    print(f"building {len(todo)} dodge tables (of the {len(picks)} plans chosen by side, those without one)", flush=True)
+    chks = {}
+    for j, (key, e, c) in enumerate(todo):
+        if c not in chks:
+            chks[c] = Checker(a.rom, bios, c, lib)
+        r = DG.build_one(chks[c].h, key, e, lib["speed"], log=lambda *x: None)
+        if r is None:
+            r = {"step": DG.STEP, "t_end": None, "ok": {}, "base_fail": True}
+        r["entry_note"] = e.get("note", "")[:60]
+        prof[DG.alt_key(key, e)] = r
+        if (j + 1) % 20 == 0 or j + 1 == len(todo):
+            print(f"  [{j + 1}/{len(todo)}]", flush=True)
+            tmp = a.dodge + ".tmp"
+            json.dump(prof, open(tmp, "w"))
+            os.replace(tmp, a.dodge)
+    if need_path:
+        print(f"rebuilding player paths for {len(need_path)} keys...", flush=True)
+        cmd = [sys.executable, os.path.join(HERE, "tss_plan_paths.py"), "build", "--rom", a.rom, "--keys", ",".join(need_path),
+               "--redo", "--lib", a.lib, "--bios", bios]
+        subprocess.run(cmd, check=False)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--lib", default=LIB_PATH, help="plan library (default perfect/tss_perfect_lib.json)")
@@ -993,6 +1371,10 @@ def main():
     s.add_argument("--limit", type=int, default=0, help="maximum number of pairs to check")
     s.add_argument("--hours", type=float, default=0, help="stop starting new pairs after this many hours")
     s.add_argument("--jobs", type=int, default=1, help="parallel jobs (about the number of CPU cores - 1)")
+    s.add_argument("--side", choices=("same", "opp", "both"), default=None,
+                   help="instead of faster plans, search for plans that succeed more often than the current one when the player starts on that side (same: the same side as the formation's direction, opp: the opposite side, both). Merged plans are added as plans chosen by side (the main plans do not change)")
+    s.add_argument("--side-slack", type=int, default=30,
+                   help="--side: accept plans up to this many frames slower than the main plan (default 30)")
     s.add_argument("-o", "--out", default=None, help="result file (default faster_<date>_<time>.json; continued if it exists)")
     w = sub.add_parser("show", help="list the results")
     w.add_argument("file")
@@ -1017,8 +1399,16 @@ def main():
     n.add_argument("--keys", default=None, help="formation keys to check (comma separated; all if omitted)")
     n.add_argument("--jobs", type=int, default=1)
     n.add_argument("--dry-run", action="store_true", help="only check; do not change the library")
+    sd = sub.add_parser("sides", help="measure the successes by the player's side (chars_side) and write them to the library")
+    sd.add_argument("--rom", required=True)
+    sd.add_argument("--bios", default=None)
+    sd.add_argument("--chars", default=None, help="character numbers (comma-separated; default 1-12; 0 uses the results of 10)")
+    sd.add_argument("--keys", default=None, help="keys of the formations (comma-separated; all if omitted)")
+    sd.add_argument("--jobs", type=int, default=1)
+    sd.add_argument("--dodge", default=DODGE_PATH)
+    sd.add_argument("--dry-run", action="store_true", help="measure only; do not change the library")
     a = ap.parse_args()
-    {"search": cmd_search, "show": cmd_show, "merge": cmd_merge, "nominal": cmd_nominal}[a.cmd](a)
+    {"search": cmd_search, "show": cmd_show, "merge": cmd_merge, "nominal": cmd_nominal, "sides": cmd_sides}[a.cmd](a)
 
 
 if __name__ == "__main__":

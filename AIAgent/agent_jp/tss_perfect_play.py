@@ -448,6 +448,7 @@ class PerfectPlayer:
         self.move_check_next = -1
         self.death_arrival = None  # tss_p2_agent.death_arrival（死神の到達の予測）
         self.death_skips = self.death_checks = self.death_aborts = 0
+        self.side_picks = 0      # 自機の側に合わせて、主な手順の代わりに選んだ手順の数（side_pick）
         self.boss_skips = self.boss_checks = 0
         try:
             from tss_plan_paths import PlanPaths
@@ -490,7 +491,7 @@ class PerfectPlayer:
         return sc, d, (int(sp) if sp else base_speed)
 
     # --- デモ: 編隊を出す（tss_perfect.Env.start_script と同じ書き込み） --------------------------------
-    def _inject(self, key, entry, even=None, orb=None):
+    def _inject(self, key, entry, even=None, orb=None, ship=None):
         sc, d, speed = self.parse_key(key, self.lib["speed"])
         w = self.shim.u.mem_write
         for i in range(32):
@@ -526,7 +527,7 @@ class PerfectPlayer:
         w(0x10D50A, b"\0")
         w(0x10D50C, bytes([d]))
         w(0x10D50B, bytes([speed]))
-        px, py = entry.get("px", 0xB400), entry.get("py", 0x5800)
+        px, py = ship if ship is not None else (entry.get("px", 0xB400), entry.get("py", 0x5800))
         w(0x105902, struct.pack(">H", px))
         w(0x105900, struct.pack(">H", py))
         w(0x10D088, b"\0\0")                    # 溜めゲージと溜め撃ちの最中を消す（押しっぱなしの名残りで溜め撃ちが出ないように）
@@ -1091,7 +1092,18 @@ class PerfectPlayer:
             plans = [e for e in plans if not e.get("star_at") and not e.get("hurt_at")
                      and self.char_ok(e, self.DEMO_EVEN, fev)] or plans
             entry = plans[self.fails.get(key, 0) % len(plans)]
-            self._inject(key, entry)
+            pos = None
+            if self.DEMO_SIDE is not None:
+                # --perfect-demo-side: 自機をその側に置いて編隊を出す。手順は実際の対戦と同じ選び方（主な手順と side_pick）
+                side_, dots_, y_ = self.DEMO_SIDE
+                pos = (self.side_start_x(side_, d_, dots_), y_)
+                entry = plans[0]
+                entry2, picked = self.side_pick(key, entry, pos[0], d_, self.DEMO_EVEN, fev, y=pos[1])
+                if picked:
+                    self.log(f"[perfect] formation {key}: {picked}")
+                    self.side_picks += 1
+                    entry = entry2
+            self._inject(key, entry, ship=pos)
             self.pending_start, self.pending_orb = (key, entry, s.frame), None
             # 書き込んだこの局面が手順の 0 フレーム目（通常の対戦の「1 組目がまだ出ていない」局面と同じ）。ここで返す入力は、
             # 編隊が出る 1 フレーム目に効く。0 を返すと 1 フレーム目の入力が抜け、自機が 1 フレーム分遅れる（2026-12-04）
@@ -1139,6 +1151,13 @@ class PerfectPlayer:
                 self.log(f"[perfect] formation {key}: no plan usable in a real match (star coin / hit / too slow character) (skip)")
             self.survey.end("skip", "no plan" if key is None else "no usable plan")
             return None
+        picked = None
+        if orb is None:
+            entry2, picked = self.side_pick(key, entry, s.x, d, even, fever, y=s.y)
+            if picked:
+                self.log(f"[perfect] formation {key}: {picked}")
+                self.side_picks += 1
+                entry = entry2
         if not self.demo and self.DEATH_CHECK:
             why = self._death_check(s, key, entry)
             if why:
@@ -1172,7 +1191,7 @@ class PerfectPlayer:
         dist = max(abs(s.x - gx), abs(s.y - gy)) // DOT
         self.prep_stats.append(dist)
         prepared = self.prep_last[3] if self.prep_last is not None else "-"
-        self.survey.plan(key, gx, gy, dist, prepared)
+        self.survey.plan(key, gx, gy, dist, prepared, picked=bool(picked))
         since = s.frame - getattr(self, "prep_since", s.frame) if self.prep_last is not None else -1
         self.log(f"[perfect] f={s.frame} formation {key}: start {dist} dots from the waiting position (prepared for {prepared}, "
                  f"last mode {self.prep_last[2] if self.prep_last else '-'} for {since} frames)")
@@ -1208,6 +1227,7 @@ class PerfectPlayer:
     EVEN_PLANS = True
     DEMO_EVEN = False          # デモ: 編隊を体力がそろう編隊として出す（tss_p2_agent.py --perfect-even）
     DEMO_FEVER = False         # デモ: 編隊をフィーバー中に出す（tss_p2_agent.py --perfect-fever）
+    DEMO_SIDE = None           # デモ: 自機を置く側 ("same" / "opp", 正中線からのドット, Y)（tss_p2_agent.py --perfect-demo-side）
 
     # 同じ性能のキャラクター: キャラクター 0 は、キャラクター 10 で確かめた手順を使う
     #   （速さの表が同じ。シミュレーターで、キャラクター番号だけを 0 にして 40 キーを実行し、毎フレーム完全に同じだった）
@@ -1538,6 +1558,61 @@ class PerfectPlayer:
     def _star_coin(s):
         c = getattr(s, "coin", None)
         return c is not None and c.type == 0 and c.state in (1, 2)
+
+    # 編隊が出たときの自機の側（2P の正中線 CENTER_X から見て、編隊の向きと同じ側 "same" / 反対側 "opp"）に合わせて手順を選ぶ。
+    # ライブラリの "chars_side"（{キャラクター: {"same": 成功数, "opp": 成功数}}。tss_plan_faster.py sides で、その側の
+    # SIDE_STARTS の 3 か所から始めて測る）を使う。主な手順（lookup が選ぶもの）がその側で SIDE_KEEP 回以上成功すれば、
+    # そのまま使う。足りなければ、その側での成功数がいちばん多い手順（同じならライブラリの前のもの）を、主な手順より多いときだけ使う。
+    # 自機が主な手順の待つ位置の近く（SIDE_NEAR 以内）にいれば、選び直さない。
+    # 死神・ボスの確認は、こうして 1 つに決めた手順だけで行う（先読みの回数は変わらない）。2026-12-15
+    SIDE_SELECT = True
+    SIDE_KEEP = 3
+    SIDE_CENTER_DOTS = 4
+    SIDE_NEAR = 8 * DOT        # 主な手順の待つ位置にこれだけ近ければ、選び直さない（主な手順は待つ位置から ±8 ドットで確かめてある）
+    SIDE_STARTS = ((12, 0x6400), (20, 0x7200), (36, 0x8000))   # (正中線からのドット, Y)。MAME の対戦で編隊が出たときの自機の位置の中ほど
+
+    def side_of(self, x, d):
+        """編隊の向き d から見た自機の側 ("same" / "opp"、正中線から SIDE_CENTER_DOTS 以内は None) と、正中線からのドット（反対側が正）"""
+        off = (x - self.CENTER_X) // DOT if d == 0 else (self.CENTER_X - x) // DOT
+        if abs(off) <= self.SIDE_CENTER_DOTS:
+            return None, off
+        return ("opp" if off > 0 else "same"), off
+
+    @classmethod
+    def side_start_x(cls, side, d, dots):
+        """その側の、正中線から dots ドットの X"""
+        sign = 1 if side == "opp" else -1
+        return cls.CENTER_X + (sign if d == 0 else -sign) * dots * DOT
+
+    def side_count(self, entry, side):
+        c = self.CHAR_ALIAS.get(self.agent_char, self.agent_char)
+        v = entry.get("chars_side", {}).get(str(c))
+        return None if v is None else v.get(side)
+
+    def side_pick(self, key, entry, x, d, even=False, fever=False, y=None):
+        """自機の X に合わせた手順。戻り値 (手順, 説明の文字列)。主な手順のままなら説明は None。
+        体力がそろう編隊・フィーバー中は、その状態で測っていないので選ばない"""
+        if not self.SIDE_SELECT or entry is None or x is None or even or fever:
+            return entry, None
+        if y is not None and max(abs(x - entry.get("px", 0xB400)), abs(y - max(0x5000, entry.get("py", 0x5800)))) <= self.SIDE_NEAR:
+            return entry, None
+        side, off = self.side_of(x, d)
+        if side is None:
+            return entry, None
+        cur = self.side_count(entry, side)
+        if cur is None or cur >= self.SIDE_KEEP:
+            return entry, None
+        best, bn = None, cur
+        for e in self.lib["plans"].get(key, []):
+            if e is entry or e.get("star_at") or e.get("hurt_at") or not self.char_ok(e):
+                continue
+            n = self.side_count(e, side)
+            if n is not None and n > bn:
+                best, bn = e, n
+        if best is None:
+            return entry, None
+        return best, (f"the player is on the {side} side ({off:+d} dots from the center): use the plan that succeeds {bn}/3 "
+                      f"from that side ({best.get('note', '')[:40]}) instead of the main plan ({cur}/3)")
 
     SIDE_RULE = {16}
     CENTER_X = 0xB400
