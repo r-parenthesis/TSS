@@ -35,6 +35,7 @@ LIFE1 = 0xC014              # 1P の体力（ラウンドの終わりの判定�
 SPEED = S2 + 0x50B
 DOT = 128
 import tss_speeds as SPD
+from tss_start_survey import StartSurvey
 
 
 class RamShim:
@@ -414,6 +415,8 @@ class PerfectPlayer:
         self.prep_last = None    # 前のフレームの待機の目標（表示の切り替え用）
         self.opp_chain = (None, -999)   # 相手（1P）の連鎖の数と、最後に増えたフレーム
         self.prep_stats = []     # 手順を始めたときの、待機位置からの距離（ドット）
+        self.prep_why = None     # prep_goal が待つ位置を返さなかった理由（tss_start_survey の分類 noprep:…）
+        self.survey = StartSurvey(log=log)   # 編隊が出たときの自機の位置の調べ（tss_start_survey.py）
         self.started_n = 0       # 始まった編隊の数（self.seq.spawns[1] の数で数える）
         self.prev_st = None      # 前のフレームの 2P の編隊の状態 $10D50A
         self.prev_orb = (0, 0)   # 前のフレームの 2P のオーブの準備 $10D240 と残り $10D241
@@ -750,6 +753,7 @@ class PerfectPlayer:
         if self.n_dodges and "dodges" not in why:
             why += f", after {self.n_dodges} dodges"
         res = "round over" if round_over else ("PERFECT" if ok else "no perfect")
+        self.survey.end("round_over" if round_over else ("perfect" if ok else "fail"), why)
         self.log(f"[perfect] formation {key}: {res} ({why})  "
                  f"[{r[0]}/{r[1]}]")
         self.dodging = None
@@ -1105,10 +1109,12 @@ class PerfectPlayer:
         self.prev_ptr = ptr
         if not started:
             return None
+        self.survey.start(s.frame, sc, d, ram[SPEED], s.x, s.y)
         if getattr(self, "charge_hold", False):
             # 溜め撃ち（tss_charge.ChargeEX）で A を押し続けている間（と、溜め始める少し前）は、手順を始めない
             # （手順は A を押して離すので、溜めが消える）
             self.log(f"[perfect] formation {sc}/{d}: charging (or about to charge) a level-2 shot for an extra attack (skip)")
+            self.survey.end("skip", "charge")
             self.prep_last = None
             return None
         first_now = self.lib["script_waits"][sc] != 0 if P.NATURAL_START else ram[S2 + 0x50D] == 0
@@ -1117,6 +1123,7 @@ class PerfectPlayer:
         if not self.side_ok(sc, d, s.x):
             self.log(f"[perfect] formation {sc}/{d}: the player was on the same side as the formation's direction "
                      f"(X {s.x:#06x}) — the yellow zako follow the player, so give up the perfect")
+            self.survey.end("skip", "side rule")
             self.prep_last = None
             return None
         even = self.next_even(ram, sc, True)
@@ -1130,6 +1137,7 @@ class PerfectPlayer:
                     self.log(f"[perfect] formation {sc}/{d}: no plan for speed {ram[SPEED]} (skip)")
             else:
                 self.log(f"[perfect] formation {key}: no plan usable in a real match (star coin / hit / too slow character) (skip)")
+            self.survey.end("skip", "no plan" if key is None else "no usable plan")
             return None
         if not self.demo and self.DEATH_CHECK:
             why = self._death_check(s, key, entry)
@@ -1137,6 +1145,7 @@ class PerfectPlayer:
                 # 死神が手順の途中で届く: 手順を始めず、ふだんの動き（死神をかわす・残った編隊ザコを追いかけて撃つ）に任せる
                 self.log(f"[perfect] formation {key}: {why} — do not start the plan, stay safe instead")
                 self.death_skips += 1
+                self.survey.end("skip", f"reaper: {why}")
                 self.prep_last = None
                 return None
         if not self.demo and self.BOSS_CHECK:
@@ -1145,6 +1154,7 @@ class PerfectPlayer:
                 # ボスが手順の通り道に来る: 手順を始めず、ふだんの動き（ボスを避ける）に任せる
                 self.log(f"[perfect] formation {key}: {why} — do not start the plan, stay safe instead")
                 self.boss_skips += 1
+                self.survey.end("skip", f"boss: {why}")
                 self.prep_last = None
                 return None
         if even:
@@ -1162,6 +1172,7 @@ class PerfectPlayer:
         dist = max(abs(s.x - gx), abs(s.y - gy)) // DOT
         self.prep_stats.append(dist)
         prepared = self.prep_last[3] if self.prep_last is not None else "-"
+        self.survey.plan(key, gx, gy, dist, prepared)
         since = s.frame - getattr(self, "prep_since", s.frame) if self.prep_last is not None else -1
         self.log(f"[perfect] f={s.frame} formation {key}: start {dist} dots from the waiting position (prepared for {prepared}, "
                  f"last mode {self.prep_last[2] if self.prep_last else '-'} for {since} frames)")
@@ -1316,9 +1327,12 @@ class PerfectPlayer:
             else:
                 self.lure_wait = (x, y, k, left - 1)
                 return (x, y, "wait", k)
+        self.prep_why = None
         if (not self.PREP and not self.SIDE_RULE) or self.demo or self.seq is None or self.active or ram is None:
+            self.prep_why = "active" if self.active else "off"
             return None
         if not (ram[0x5928] != 0 and ram[0x597A] == 1):
+            self.prep_why = "state"
             return None
         # 相手の連鎖の様子
         c1 = ram[0xC50F]
@@ -1341,6 +1355,7 @@ class PerfectPlayer:
             pred = self.prep_cache[1]
             speed = self.next_speed(ram)
         if not pred.get("cands"):
+            self.prep_why = "no_pred"
             return None
         if not self.PREP:
             # --prep なし: 位置の条件のある編隊（16 など）だけ、自機を正しい側に置く
@@ -1350,6 +1365,7 @@ class PerfectPlayer:
                 if sc in self.SIDE_RULE:
                     return self._side_goal(s, sc, pred["dir"], pr, None)
             self.prep_last = None
+            self.prep_why = "off"
             return None
         best = None
         for sc, pr in pred["cands"]:
@@ -1368,6 +1384,7 @@ class PerfectPlayer:
         if best is None:
             if self.prep_last is not None:
                 self.prep_last = None
+            self.prep_why = "low_p" if pred["cands"][0][1] < self.PREP_MIN_P else "no_plan"
             return None
         key, entry, pr = best
         gx, gy = entry.get("px", 0xB400), entry.get("py", 0x5800)

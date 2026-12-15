@@ -79,6 +79,7 @@ death_speed は初期 0x60・上限 0x100。120 フレームごとに +6 / +4、
 import argparse
 from tss_side import swap_ram, swap_regs, swap_addr
 import math
+import os
 import tss_speeds as SPD
 import socket
 import sys
@@ -462,6 +463,32 @@ def _next_hint(obj, bits):
         return obj.next_hint(bits)
     except Exception:
         return None
+def _survey_note(perfect, st, cat, agent):
+    """編隊が出たときの自機の位置の調べ（tss_start_survey）に、このフレームの分類を渡す。例外は出さない"""
+    sv = getattr(perfect, "survey", None)
+    if sv is None:
+        return
+    try:
+        sv.note(st.frame, cat, getattr(agent, "charge_fire", None) is not None)
+    except Exception:
+        pass
+
+
+def _survey_cat(agent, perfect, st, g0, bits):
+    """ふだんの動きのフレームの分類（tss_start_survey の「分類」）。g0: prep_goal が返した待つ位置（decide の前の agent.goal）"""
+    if g0 is None:
+        return f"noprep:{getattr(perfect, 'prep_why', None) or '-'}"
+    g = agent.goal
+    if g is None or g[2] != g0[2] or (g[0], g[1]) != (g0[0], g0[1]):
+        return f"over:{g[2] if g is not None else 'none'}"
+    want = agent.preferred(st)
+    if want == STAY:
+        return "at"
+    move = bits & (UP | DOWN | LEFT | RIGHT)
+    opp = (RIGHT if want & LEFT else 0) | (LEFT if want & RIGHT else 0) | (DOWN if want & UP else 0) | (UP if want & DOWN else 0)
+    return "toward" if (move & want) and not (move & opp) else "dodge"
+
+
 STUN_PATTERN = (0x15, 0x0A)     # 上・左・A / 下・右
 STUN_STATE = 6
 # はじかれた硬直（$105940 = 5）と気絶（6）: この間は動けず、ボムも出せない。体力が少ないとき（2026-12-07 の試験では 4）は、
@@ -2172,6 +2199,10 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
             from tss_record import RecordWriter, new_path
             path = new_path(record_dir)
             print(f"[agent] recording to {path}", file=sys.stderr)
+            # 編隊が出たときの自機の位置の調べ（tss_start_survey）も、同じフォルダに書く
+            sv = getattr(perfect, "survey", None)
+            if sv is not None and sv.f is None:
+                sv.open(os.path.join(record_dir, f"start_survey_{time.strftime('%Y%m%d_%H%M%S')}.jsonl"))
             # side = 1 のときも、記録するのは入れ替えた見え方（2P 側の形）。入れ替えは 2 回で元に戻る（tss_side.swap_ram）
             return RecordWriter(path, {"mode": mode, "p1_cpu": p1_cpu, "start": time.strftime("%Y-%m-%d %H:%M:%S"),
                                        "agent": type(agent).__name__, "side": side})
@@ -2274,6 +2305,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                         try:
                             if perfect is not None:
                                 perfect.step(st)
+                            _survey_note(perfect, st, "stun", agent)
                         except Exception:
                             pass
                     elif (MID_LOGIC_SKIP and st.regs is not None and ram is not None and ram[0x5928]
@@ -2321,13 +2353,17 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                             last_lc = lc
                             if pb is not None:
                                 bits = pb
+                                _survey_note(perfect, st, "plan" if getattr(perfect, "active", None) else "perfect", agent)
                                 if NEXT_HINT and hasattr(perfect, "next_hint"):
                                     hint = _next_hint(perfect, bits)
                             elif still >= 3:              # 処理落ち（1〜2 フレーム）ではなく、止まっている（メニューを開いているなど）
                                 bits = 0                  # 何も押さない（練習メニューは 2P のボタンでも動くので、押したままにしない）
                             else:
                                 agent.goal = perfect.prep_goal(st) if hasattr(perfect, "prep_goal") else None
+                                g0 = agent.goal
                                 bits = agent.decide(st)
+                                if getattr(perfect, "survey", None) is not None:
+                                    _survey_note(perfect, st, _survey_cat(agent, perfect, st, g0, bits), agent)
                                 if NEXT_HINT and hasattr(agent, "next_hint"):
                                     hint = _next_hint(agent, bits)
                                 if agent.charge_fire is not None:

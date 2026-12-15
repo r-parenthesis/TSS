@@ -35,6 +35,7 @@ LIFE1 = 0xC014              # 1P's life (used to judge the end of a round)
 SPEED = S2 + 0x50B
 DOT = 128
 import tss_speeds as SPD
+from tss_start_survey import StartSurvey
 
 
 class RamShim:
@@ -416,6 +417,8 @@ class PerfectPlayer:
         self.prep_last = None    # waiting goal of the previous frame (for display changes)
         self.opp_chain = (None, -999)   # opponent's (1P) chain count and the frame it last increased
         self.prep_stats = []     # distance from the waiting position when plans started (dots)
+        self.prep_why = None     # why prep_goal returned no waiting position (tss_start_survey category noprep:...)
+        self.survey = StartSurvey(log=log)   # survey of the player position when formations appear (tss_start_survey.py)
         self.started_n = 0       # number of formations started (counted by the number of self.seq.spawns[1])
         self.prev_st = None      # 2P's formation state $10D50A in the previous frame
         self.prev_orb = (0, 0)   # 2P's orb preparation $10D240 and count $10D241 in the previous frame
@@ -753,6 +756,7 @@ class PerfectPlayer:
         if self.n_dodges and "dodges" not in why:
             why += f", after {self.n_dodges} dodges"
         res = "round over" if round_over else ("PERFECT" if ok else "no perfect")
+        self.survey.end("round_over" if round_over else ("perfect" if ok else "fail"), why)
         self.log(f"[perfect] formation {key}: {res} ({why})  "
                  f"[{r[0]}/{r[1]}]")
         self.dodging = None
@@ -1112,10 +1116,12 @@ class PerfectPlayer:
         self.prev_ptr = ptr
         if not started:
             return None
+        self.survey.start(s.frame, sc, d, ram[SPEED], s.x, s.y)
         if getattr(self, "charge_hold", False):
             # while A is held for a charged shot (tss_charge.ChargeEX), and shortly before it, do not start a plan
             # (plans press and release A, which would lose the charge)
             self.log(f"[perfect] formation {sc}/{d}: charging (or about to charge) a level-2 shot for an extra attack (skip)")
+            self.survey.end("skip", "charge")
             self.prep_last = None
             return None
         first_now = self.lib["script_waits"][sc] != 0 if P.NATURAL_START else ram[S2 + 0x50D] == 0
@@ -1124,6 +1130,7 @@ class PerfectPlayer:
         if not self.side_ok(sc, d, s.x):
             self.log(f"[perfect] formation {sc}/{d}: the player was on the same side as the formation's direction "
                      f"(X {s.x:#06x}) — the yellow zako follow the player, so give up the perfect")
+            self.survey.end("skip", "side rule")
             self.prep_last = None
             return None
         even = self.next_even(ram, sc, True)
@@ -1137,6 +1144,7 @@ class PerfectPlayer:
                     self.log(f"[perfect] formation {sc}/{d}: no plan for speed {ram[SPEED]} (skip)")
             else:
                 self.log(f"[perfect] formation {key}: no plan usable in a real match (star coin / hit / too slow character) (skip)")
+            self.survey.end("skip", "no plan" if key is None else "no usable plan")
             return None
         if not self.demo and self.DEATH_CHECK:
             why = self._death_check(s, key, entry)
@@ -1144,6 +1152,7 @@ class PerfectPlayer:
                 # a reaper reaches the player midway through the plan: do not start the plan; leave it to normal movement (dodge reapers, chase and shoot remaining formation zako)
                 self.log(f"[perfect] formation {key}: {why} — do not start the plan, stay safe instead")
                 self.death_skips += 1
+                self.survey.end("skip", f"reaper: {why}")
                 self.prep_last = None
                 return None
         if not self.demo and self.BOSS_CHECK:
@@ -1152,6 +1161,7 @@ class PerfectPlayer:
                 # the boss comes into the plan's path: do not start the plan; leave it to normal movement (avoid the boss)
                 self.log(f"[perfect] formation {key}: {why} — do not start the plan, stay safe instead")
                 self.boss_skips += 1
+                self.survey.end("skip", f"boss: {why}")
                 self.prep_last = None
                 return None
         if even:
@@ -1169,6 +1179,7 @@ class PerfectPlayer:
         dist = max(abs(s.x - gx), abs(s.y - gy)) // DOT
         self.prep_stats.append(dist)
         prepared = self.prep_last[3] if self.prep_last is not None else "-"
+        self.survey.plan(key, gx, gy, dist, prepared)
         since = s.frame - getattr(self, "prep_since", s.frame) if self.prep_last is not None else -1
         self.log(f"[perfect] f={s.frame} formation {key}: start {dist} dots from the waiting position (prepared for {prepared}, "
                  f"last mode {self.prep_last[2] if self.prep_last else '-'} for {since} frames)")
@@ -1327,9 +1338,12 @@ class PerfectPlayer:
             else:
                 self.lure_wait = (x, y, k, left - 1)
                 return (x, y, "wait", k)
+        self.prep_why = None
         if (not self.PREP and not self.SIDE_RULE) or self.demo or self.seq is None or self.active or ram is None:
+            self.prep_why = "active" if self.active else "off"
             return None
         if not (ram[0x5928] != 0 and ram[0x597A] == 1):
+            self.prep_why = "state"
             return None
         # state of the opponent's chain
         c1 = ram[0xC50F]
@@ -1352,6 +1366,7 @@ class PerfectPlayer:
             pred = self.prep_cache[1]
             speed = self.next_speed(ram)
         if not pred.get("cands"):
+            self.prep_why = "no_pred"
             return None
         if not self.PREP:
             # without --prep: only for formations with a position condition (16 etc.), put the player on the correct side
@@ -1361,6 +1376,7 @@ class PerfectPlayer:
                 if sc in self.SIDE_RULE:
                     return self._side_goal(s, sc, pred["dir"], pr, None)
             self.prep_last = None
+            self.prep_why = "off"
             return None
         best = None
         for sc, pr in pred["cands"]:
@@ -1379,6 +1395,7 @@ class PerfectPlayer:
         if best is None:
             if self.prep_last is not None:
                 self.prep_last = None
+            self.prep_why = "low_p" if pred["cands"][0][1] < self.PREP_MIN_P else "no_plan"
             return None
         key, entry, pr = best
         gx, gy = entry.get("px", 0xB400), entry.get("py", 0x5800)
