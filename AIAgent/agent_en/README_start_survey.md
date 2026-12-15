@@ -125,3 +125,43 @@ predicted contact on the way to the star coin, charge attacks. Trying the first 
 position in the match, 5 starts each, the chosen plans succeeded 64/90 and the main plans 31/90, so the switch itself works.
 In 34/1@15, however, the player was 47 dots from the center line (outside the measured range of 36 dots), and the main
 plan succeeded 5/5 against 1/5 for the chosen plan. Each is a single match, so more cases are needed before judging.
+
+## Right after contact, choose by the counts right after contact (2026-12-15)
+
+When a formation appears while movement and shots are slowed after touching formation zako (the player's +$78 is not 0;
+this includes the knock-back and stun), the side switch uses the success counts right after contact (`chars_side_slow`)
+instead of the normal counts (`chars_side`) (`PerfectPlayer.is_slow`, `side_pick(..., slow=True)`).
+
+- The counts right after contact are measured by `tss_plan_faster.py sides --what slow`, starting with the timer +$76 at
+  299 (when control comes back) and the player at the 3 spots on that side (`SIDE_STARTS`). 34,376 pairs were measured for
+  characters 1-12.
+- If the timer is below `SLOW_PICK_MIN` (150), the slowdown ends during the plan, so the normal counts are used.
+- The other conditions of the switch (normal formation without an orb, more than 8 dots from the waiting position, more
+  than 4 dots from the center line, main plan's count on that side below 3) are the same as for the normal switch.
+- Total successes right after contact (out of 3) in the simulator, with the player at 20 dots from the center line and
+  Y $7200 (characters 1-12, 11,256 pairs per side):
+
+| Player's side | Main plan | Chosen by normal counts | Chosen by counts right after contact | Pairs whose plan changes |
+|---|---|---|---|---|
+| Same side | 13,730 (41%) | 14,156 (42%) | 20,478 (61%) | 3,563 |
+| Opposite side | 14,248 (42%) | 14,853 (44%) | 21,053 (62%) | 3,493 |
+
+- The switch line in the log gets ` right after contact`, and `(right after contact: N)` is printed at disconnect. Survey
+  records (`plan`) get `"slow"`.
+- `--no-slow-pick` makes the agent choose by the normal counts right after contact too. `--perfect-demo-slow [TIMER]`
+  (default 299) starts each demo formation right after contact (+$78 set to 1, +$76 to TIMER).
+
+### Check with the MAME demo (character 3, player at 20 dots from the center line, Y $7200, right after contact)
+
+32 pairs per side were picked from formations (below 32) whose plan changes when chosen by the counts right after
+contact, and 4 runs of 600 s each were made without the reaper (NODEATH). Every formation started with the player right
+after contact (timer 299, `--perfect-demo-slow`). Perfects when choosing by the counts right after contact and with
+`--no-slow-pick` (side switch by the normal counts):
+
+| Player's side | By counts right after contact | By normal counts | Pairs better | Pairs worse |
+|---|---|---|---|---|
+| Same side | 312/366 (85%) | 66/258 (26%) | 24 | 1 |
+| Opposite side | 252/320 (79%) | 55/236 (23%) | 22 | 1 |
+
+The worse pairs are 11/1@14 (8/12 vs 11/11) and 31/0@13 (2/9 vs 8/8). Some pairs fail either way (1/0@15, 27/0@13,
+30/1@15).

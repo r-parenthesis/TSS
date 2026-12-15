@@ -2431,7 +2431,8 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                   f"did not start {getattr(perfect, 'boss_skips', 0)}", file=sys.stderr)
             print(f"[agent] reaper check before plans: checked {perfect.death_checks}, did not start {perfect.death_skips}; "
                   f"gave up during plans {getattr(perfect, 'death_aborts', 0)}", file=sys.stderr)
-            print(f"[agent] plans chosen by the player's side: {getattr(perfect, 'side_picks', 0)}", file=sys.stderr)
+            print(f"[agent] plans chosen by the player's side: {getattr(perfect, 'side_picks', 0)} "
+                  f"(right after contact: {getattr(perfect, 'slow_picks', 0)})", file=sys.stderr)
         print(f"[agent] MAME disconnected (decided {decided}, skipped {skipped}, mid-logic {mid_skips}, errors {errors}, broken {bad}, boss-rush frames {agent.boss_frames}, bosses destroyed {agent.boss_kills} / left {agent.boss_escapes}, reaper-center moves {agent.death_center_n}, center holds {agent.center_holds}, emergencies {agent.emergencies}, budget cuts {agent.budget_cuts} / emergency skips {agent.budget_skips})", file=sys.stderr)
         conn.close()
 
@@ -2482,6 +2483,10 @@ def main():
     ap.add_argument("--perfect-demo-side", default=None, metavar="SIDE[:DOTS[:Y]]",
                     help="デモ: 自機を正中線のその側（same: 編隊の向きと同じ側、opp: 反対側）の DOTS ドット（既定 20）、"
                          "Y（既定 0x7200）に置いて編隊を出す。手順は実際の対戦と同じく、主な手順と自機の側による選び直しで決める")
+    ap.add_argument("--perfect-demo-slow", nargs="?", const=299, type=lambda v: int(v, 0), default=None, metavar="TIMER",
+                    help='デモ: 自機を接触直後（移動とショットが遅い間。+$78 = 1）にして編隊を出す。TIMER はタイマー +$76 の残り（既定 299）')
+    ap.add_argument("--no-slow-pick", action="store_true",
+                    help='接触直後に編隊が出ても、接触直後の成功数（chars_side_slow）で手順を選び直さない（PerfectPlayer.SLOW_SELECT。ふつうの成功数で選ぶ）')
     ap.add_argument("--no-side-pick", action="store_true",
                     help="編隊が出たときの自機の側に合わせて手順を選び直さない（PerfectPlayer.SIDE_SELECT。主な手順だけを使う）")
     ap.add_argument("--perfect-fever", action="store_true",
@@ -2679,6 +2684,8 @@ def main():
         PERFECT.DEMO_EVEN = a.perfect_even
         PERFECT.DEMO_FEVER = a.perfect_fever
         PERFECT.SIDE_SELECT = not a.no_side_pick
+        PERFECT.SLOW_SELECT = not a.no_slow_pick
+        PERFECT.DEMO_SLOW = a.perfect_demo_slow
         if a.perfect_demo_side:
             ps = a.perfect_demo_side.split(":")
             if ps[0] not in ("same", "opp"):

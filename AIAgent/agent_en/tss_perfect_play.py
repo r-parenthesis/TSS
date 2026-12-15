@@ -452,6 +452,7 @@ class PerfectPlayer:
         self.death_arrival = None  # tss_p2_agent.death_arrival (reaper arrival prediction)
         self.death_skips = self.death_checks = self.death_aborts = 0
         self.side_picks = 0      # plans chosen instead of the main plan to suit the player's side (side_pick)
+        self.slow_picks = 0      # of those, chosen by the successes right after contact (chars_side_slow)
         self.boss_skips = self.boss_checks = 0
         try:
             from tss_plan_paths import PlanPaths
@@ -536,6 +537,9 @@ class PerfectPlayer:
         w(0x10D088, b"\0\0")                    # clear the charge gauge and charging flag (so leftover holding does not fire a charged shot)
         w(0x10D084, b"\0")
         w(0x105978, b"\0")                       # clear the player's "slowed" flag (leftover from a previous hit)
+        if self.DEMO_SLOW is not None:          # demo: put the player right after contact (movement and shots slow)
+            w(0x105978, b"\1")
+            w(0x105976, struct.pack(">H", self.DEMO_SLOW))
         w(0x100000 + MARK, bytes([MARK_VAL]))   # marker: confirm in the received RAM that the writes were made
 
     # Plan time is counted in game logic runs ($10BB0A; does not increase on slowed-down frames), not screen frames.
@@ -1104,10 +1108,12 @@ class PerfectPlayer:
                 side_, dots_, y_ = self.DEMO_SIDE
                 pos = (self.side_start_x(side_, d_, dots_), y_)
                 entry = plans[0]
-                entry2, picked = self.side_pick(key, entry, pos[0], d_, self.DEMO_EVEN, fev, y=pos[1])
+                slow_ = self.DEMO_SLOW is not None and self.DEMO_SLOW >= self.SLOW_PICK_MIN
+                entry2, picked = self.side_pick(key, entry, pos[0], d_, self.DEMO_EVEN, fev, y=pos[1], slow=slow_)
                 if picked:
                     self.log(f"[perfect] formation {key}: {picked}")
                     self.side_picks += 1
+                    self.slow_picks += slow_ and self.SLOW_SELECT
                     entry = entry2
             self._inject(key, entry, ship=pos)
             self.pending_start, self.pending_orb = (key, entry, s.frame), None
@@ -1159,11 +1165,13 @@ class PerfectPlayer:
             self.survey.end("skip", "no plan" if key is None else "no usable plan")
             return None
         picked = None
+        slow = self.is_slow(ram)
         if orb is None:
-            entry2, picked = self.side_pick(key, entry, s.x, d, even, fever, y=s.y)
+            entry2, picked = self.side_pick(key, entry, s.x, d, even, fever, y=s.y, slow=slow)
             if picked:
                 self.log(f"[perfect] formation {key}: {picked}")
                 self.side_picks += 1
+                self.slow_picks += slow and self.SLOW_SELECT
                 entry = entry2
         if not self.demo and self.DEATH_CHECK:
             why = self._death_check(s, key, entry)
@@ -1198,7 +1206,7 @@ class PerfectPlayer:
         dist = max(abs(s.x - gx), abs(s.y - gy)) // DOT
         self.prep_stats.append(dist)
         prepared = self.prep_last[3] if self.prep_last is not None else "-"
-        self.survey.plan(key, gx, gy, dist, prepared, picked=bool(picked))
+        self.survey.plan(key, gx, gy, dist, prepared, picked=bool(picked), slow=slow)
         since = s.frame - getattr(self, "prep_since", s.frame) if self.prep_last is not None else -1
         self.log(f"[perfect] f={s.frame} formation {key}: start {dist} dots from the waiting position (prepared for {prepared}, "
                  f"last mode {self.prep_last[2] if self.prep_last else '-'} for {since} frames)")
@@ -1582,6 +1590,14 @@ class PerfectPlayer:
     SIDE_CENTER_DOTS = 4
     SIDE_NEAR = 8 * DOT        # within this of the main plan's waiting position, keep it (main plans are checked from ±8 dots of it)
     SIDE_STARTS = ((12, 0x6400), (20, 0x7200), (36, 0x8000))   # (dots from the center line, Y). Middle of the player positions at formation starts in MAME matches
+    # When a formation appears right after contact (after touching a formation zako, while movement and shots are slow:
+    # player +$78 is not 0, including the knock-back and the stun), the choice by side uses the successes right after contact
+    # ("chars_side_slow", measured by tss_plan_faster.py sides --what slow with the player at the 3 SIDE_STARTS and 299 left
+    # on the timer). If less than SLOW_PICK_MIN is left on timer +$76, the player recovers during the plan, so the normal
+    # successes are used. 2026-12-15
+    SLOW_SELECT = True
+    SLOW_PICK_MIN = 150
+    DEMO_SLOW = None           # demo: timer left when the formation appears with the player right after contact (tss_p2_agent.py --perfect-demo-slow)
 
     def side_of(self, x, d):
         """The player's side seen from formation direction d ("same" / "opp"; None within SIDE_CENTER_DOTS of the center line) and the dots from the center line (positive on the opposite side)"""
@@ -1596,14 +1612,22 @@ class PerfectPlayer:
         sign = 1 if side == "opp" else -1
         return cls.CENTER_X + (sign if d == 0 else -sign) * dots * DOT
 
-    def side_count(self, entry, side):
+    def is_slow(self, ram):
+        """Right after contact (movement and shots are slow; including the knock-back and the stun) with at least SLOW_PICK_MIN
+        left on timer +$76"""
+        if ram is None or not ram[0x5978]:
+            return False
+        return (ram[0x5976] << 8 | ram[0x5977]) >= self.SLOW_PICK_MIN
+
+    def side_count(self, entry, side, slow=False):
         c = self.CHAR_ALIAS.get(self.agent_char, self.agent_char)
-        v = entry.get("chars_side", {}).get(str(c))
+        v = entry.get("chars_side_slow" if slow else "chars_side", {}).get(str(c))
         return None if v is None else v.get(side)
 
-    def side_pick(self, key, entry, x, d, even=False, fever=False, y=None):
+    def side_pick(self, key, entry, x, d, even=False, fever=False, y=None, slow=False):
         """The plan for the player's X. Returns (plan, description). The description is None if the main plan is kept.
-        Not used for same-HP formations and during fever (not measured in those states)"""
+        Not used for same-HP formations and during fever (not measured in those states). slow: right after contact
+        (is_slow), choose by the successes right after contact"""
         if not self.SIDE_SELECT or entry is None or x is None or even or fever:
             return entry, None
         if y is not None and max(abs(x - entry.get("px", 0xB400)), abs(y - max(0x5000, entry.get("py", 0x5800)))) <= self.SIDE_NEAR:
@@ -1611,20 +1635,22 @@ class PerfectPlayer:
         side, off = self.side_of(x, d)
         if side is None:
             return entry, None
-        cur = self.side_count(entry, side)
+        slow = slow and self.SLOW_SELECT
+        cur = self.side_count(entry, side, slow)
         if cur is None or cur >= self.SIDE_KEEP:
             return entry, None
         best, bn = None, cur
         for e in self.lib["plans"].get(key, []):
             if e is entry or e.get("star_at") or e.get("hurt_at") or not self.char_ok(e):
                 continue
-            n = self.side_count(e, side)
+            n = self.side_count(e, side, slow)
             if n is not None and n > bn:
                 best, bn = e, n
         if best is None:
             return entry, None
-        return best, (f"the player is on the {side} side ({off:+d} dots from the center): use the plan that succeeds {bn}/3 "
-                      f"from that side ({best.get('note', '')[:40]}) instead of the main plan ({cur}/3)")
+        rc = " right after contact" if slow else ""
+        return best, (f"the player is on the {side} side ({off:+d} dots from the center){rc}: use the plan that succeeds {bn}/3 "
+                      f"from that side{rc} ({best.get('note', '')[:40]}) instead of the main plan ({cur}/3)")
 
     SIDE_RULE = {16}
     CENTER_X = 0xB400

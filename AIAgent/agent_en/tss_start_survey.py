@@ -101,13 +101,13 @@ class StartSurvey:
                  f"({off:+d} dots from the center; + = opposite to the formation), last {NEAR} frames {self.cur['near']}")
         return self.cur
 
-    def plan(self, key, gx, gy, dist, prepared, picked=False):
+    def plan(self, key, gx, gy, dist, prepared, picked=False, slow=False):
         """A plan started: its waiting position and the distance from it. picked: chosen instead of the main plan to suit the player's side (PerfectPlayer.side_pick)"""
         if self.cur is None:
             return
         gside, goff = side_of(gx, self.cur["dir"])
         self.cur.update({"key": key, "gx": gx, "gy": gy, "gside": gside, "goff": goff, "dist": dist,
-                         "prepared": prepared, "picked": picked})
+                         "prepared": prepared, "picked": picked, "slow": slow})
 
     def end(self, outcome, why=""):
         """Result: "perfect" / "fail" / "round_over" / "skip" (reason in why) / "unknown". Writes and closes the record"""

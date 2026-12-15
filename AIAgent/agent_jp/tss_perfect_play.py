@@ -449,6 +449,7 @@ class PerfectPlayer:
         self.death_arrival = None  # tss_p2_agent.death_arrival（死神の到達の予測）
         self.death_skips = self.death_checks = self.death_aborts = 0
         self.side_picks = 0      # 自機の側に合わせて、主な手順の代わりに選んだ手順の数（side_pick）
+        self.slow_picks = 0      # そのうち、接触直後の成功数（chars_side_slow）で選んだ数
         self.boss_skips = self.boss_checks = 0
         try:
             from tss_plan_paths import PlanPaths
@@ -533,6 +534,9 @@ class PerfectPlayer:
         w(0x10D088, b"\0\0")                    # 溜めゲージと溜め撃ちの最中を消す（押しっぱなしの名残りで溜め撃ちが出ないように）
         w(0x10D084, b"\0")
         w(0x105978, b"\0")                       # 自機の「遅くなっている」（前の被弾の名残り）を消す
+        if self.DEMO_SLOW is not None:          # デモ: 自機を接触直後（移動とショットが遅い間）にする
+            w(0x105978, b"\1")
+            w(0x105976, struct.pack(">H", self.DEMO_SLOW))
         w(0x100000 + MARK, bytes([MARK_VAL]))   # 目印: 書き込みが行われたことを、届いた RAM で確かめる
 
     # 手順の時刻を、画面のフレームではなく、ゲームの処理の回数（$10BB0A。処理落ちしたフレームでは増えない）で数える。
@@ -1098,10 +1102,12 @@ class PerfectPlayer:
                 side_, dots_, y_ = self.DEMO_SIDE
                 pos = (self.side_start_x(side_, d_, dots_), y_)
                 entry = plans[0]
-                entry2, picked = self.side_pick(key, entry, pos[0], d_, self.DEMO_EVEN, fev, y=pos[1])
+                slow_ = self.DEMO_SLOW is not None and self.DEMO_SLOW >= self.SLOW_PICK_MIN
+                entry2, picked = self.side_pick(key, entry, pos[0], d_, self.DEMO_EVEN, fev, y=pos[1], slow=slow_)
                 if picked:
                     self.log(f"[perfect] formation {key}: {picked}")
                     self.side_picks += 1
+                    self.slow_picks += slow_ and self.SLOW_SELECT
                     entry = entry2
             self._inject(key, entry, ship=pos)
             self.pending_start, self.pending_orb = (key, entry, s.frame), None
@@ -1152,11 +1158,13 @@ class PerfectPlayer:
             self.survey.end("skip", "no plan" if key is None else "no usable plan")
             return None
         picked = None
+        slow = self.is_slow(ram)
         if orb is None:
-            entry2, picked = self.side_pick(key, entry, s.x, d, even, fever, y=s.y)
+            entry2, picked = self.side_pick(key, entry, s.x, d, even, fever, y=s.y, slow=slow)
             if picked:
                 self.log(f"[perfect] formation {key}: {picked}")
                 self.side_picks += 1
+                self.slow_picks += slow and self.SLOW_SELECT
                 entry = entry2
         if not self.demo and self.DEATH_CHECK:
             why = self._death_check(s, key, entry)
@@ -1191,7 +1199,7 @@ class PerfectPlayer:
         dist = max(abs(s.x - gx), abs(s.y - gy)) // DOT
         self.prep_stats.append(dist)
         prepared = self.prep_last[3] if self.prep_last is not None else "-"
-        self.survey.plan(key, gx, gy, dist, prepared, picked=bool(picked))
+        self.survey.plan(key, gx, gy, dist, prepared, picked=bool(picked), slow=slow)
         since = s.frame - getattr(self, "prep_since", s.frame) if self.prep_last is not None else -1
         self.log(f"[perfect] f={s.frame} formation {key}: start {dist} dots from the waiting position (prepared for {prepared}, "
                  f"last mode {self.prep_last[2] if self.prep_last else '-'} for {since} frames)")
@@ -1570,6 +1578,13 @@ class PerfectPlayer:
     SIDE_CENTER_DOTS = 4
     SIDE_NEAR = 8 * DOT        # 主な手順の待つ位置にこれだけ近ければ、選び直さない（主な手順は待つ位置から ±8 ドットで確かめてある）
     SIDE_STARTS = ((12, 0x6400), (20, 0x7200), (36, 0x8000))   # (正中線からのドット, Y)。MAME の対戦で編隊が出たときの自機の位置の中ほど
+    # 接触直後（編隊ザコに触れて、移動とショットが遅い間。自機の +$78 が 0 以外。はじかれた硬直・気絶の間も含む）に編隊が出たら、
+    # 側で選び直すときに、接触直後の成功数（"chars_side_slow"。tss_plan_faster.py sides --what slow で、タイマーの残り 299 の
+    # 自機を SIDE_STARTS の 3 か所に置いて測る）を使う。タイマー +$76 の残りが SLOW_PICK_MIN 未満なら、手順の途中で戻るので
+    # ふつうの成功数を使う。2026-12-15
+    SLOW_SELECT = True
+    SLOW_PICK_MIN = 150
+    DEMO_SLOW = None           # デモ: 自機を接触直後にして編隊を出すときの、タイマーの残り（tss_p2_agent.py --perfect-demo-slow）
 
     def side_of(self, x, d):
         """編隊の向き d から見た自機の側 ("same" / "opp"、正中線から SIDE_CENTER_DOTS 以内は None) と、正中線からのドット（反対側が正）"""
@@ -1584,14 +1599,20 @@ class PerfectPlayer:
         sign = 1 if side == "opp" else -1
         return cls.CENTER_X + (sign if d == 0 else -sign) * dots * DOT
 
-    def side_count(self, entry, side):
+    def is_slow(self, ram):
+        """接触直後（移動とショットが遅い。はじかれた硬直・気絶の間も含む）で、タイマー +$76 の残りが SLOW_PICK_MIN 以上か"""
+        if ram is None or not ram[0x5978]:
+            return False
+        return (ram[0x5976] << 8 | ram[0x5977]) >= self.SLOW_PICK_MIN
+
+    def side_count(self, entry, side, slow=False):
         c = self.CHAR_ALIAS.get(self.agent_char, self.agent_char)
-        v = entry.get("chars_side", {}).get(str(c))
+        v = entry.get("chars_side_slow" if slow else "chars_side", {}).get(str(c))
         return None if v is None else v.get(side)
 
-    def side_pick(self, key, entry, x, d, even=False, fever=False, y=None):
+    def side_pick(self, key, entry, x, d, even=False, fever=False, y=None, slow=False):
         """自機の X に合わせた手順。戻り値 (手順, 説明の文字列)。主な手順のままなら説明は None。
-        体力がそろう編隊・フィーバー中は、その状態で測っていないので選ばない"""
+        体力がそろう編隊・フィーバー中は、その状態で測っていないので選ばない。slow: 接触直後（is_slow）なら、接触直後の成功数で選ぶ"""
         if not self.SIDE_SELECT or entry is None or x is None or even or fever:
             return entry, None
         if y is not None and max(abs(x - entry.get("px", 0xB400)), abs(y - max(0x5000, entry.get("py", 0x5800)))) <= self.SIDE_NEAR:
@@ -1599,20 +1620,22 @@ class PerfectPlayer:
         side, off = self.side_of(x, d)
         if side is None:
             return entry, None
-        cur = self.side_count(entry, side)
+        slow = slow and self.SLOW_SELECT
+        cur = self.side_count(entry, side, slow)
         if cur is None or cur >= self.SIDE_KEEP:
             return entry, None
         best, bn = None, cur
         for e in self.lib["plans"].get(key, []):
             if e is entry or e.get("star_at") or e.get("hurt_at") or not self.char_ok(e):
                 continue
-            n = self.side_count(e, side)
+            n = self.side_count(e, side, slow)
             if n is not None and n > bn:
                 best, bn = e, n
         if best is None:
             return entry, None
-        return best, (f"the player is on the {side} side ({off:+d} dots from the center): use the plan that succeeds {bn}/3 "
-                      f"from that side ({best.get('note', '')[:40]}) instead of the main plan ({cur}/3)")
+        rc = " right after contact" if slow else ""
+        return best, (f"the player is on the {side} side ({off:+d} dots from the center){rc}: use the plan that succeeds {bn}/3 "
+                      f"from that side{rc} ({best.get('note', '')[:40]}) instead of the main plan ({cur}/3)")
 
     SIDE_RULE = {16}
     CENTER_X = 0xB400

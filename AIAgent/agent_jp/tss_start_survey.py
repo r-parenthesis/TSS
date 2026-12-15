@@ -96,13 +96,13 @@ class StartSurvey:
                  f"({off:+d} dots from the center; + = opposite to the formation), last {NEAR} frames {self.cur['near']}")
         return self.cur
 
-    def plan(self, key, gx, gy, dist, prepared, picked=False):
+    def plan(self, key, gx, gy, dist, prepared, picked=False, slow=False):
         """手順を始めた: 待つ位置と、そこからの距離。picked: 自機の側に合わせて、主な手順の代わりに選んだ手順（PerfectPlayer.side_pick）"""
         if self.cur is None:
             return
         gside, goff = side_of(gx, self.cur["dir"])
         self.cur.update({"key": key, "gx": gx, "gy": gy, "gside": gside, "goff": goff, "dist": dist,
-                         "prepared": prepared, "picked": picked})
+                         "prepared": prepared, "picked": picked, "slow": slow})
 
     def end(self, outcome, why=""):
         """結果: "perfect" / "fail" / "round_over" / "skip"（why に理由）/ "unknown"。記録を書いて閉じる"""
