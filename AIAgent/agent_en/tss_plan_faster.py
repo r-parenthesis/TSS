@@ -337,6 +337,12 @@ def dmg_txt(m):
     return f"{m['dmg']}/6" if m and m.get("dmg") is not None else "not measured"
 
 
+def side_txt(m):
+    """successes when started with the player on the same side / opposite side of the center line"""
+    s = m.get("side") if m else None
+    return f"same side {s['same']}/3, opposite side {s['opp']}/3" if s else "not measured"
+
+
 def better(new, cur, min_gain, dmg_tol=DMG_TOL, orb_keep=False):
     """Whether to take the new plan. A reason string (when not taken) or None"""
     if new.get("t") is None:
@@ -892,6 +898,26 @@ def cmd_show(a):
 # ---------------------------------------------------------------------------------------------
 # merge (run where the agent under development is)
 
+def merge_side_dodge(lib, acc, checkers, prof):
+    """After the faster plans became the main plans: the plans the agent chooses by side that have no dodge table
+    [(key, plan, character)] (the former main plan may be chosen on a side)"""
+    out, seen = [], set()
+    bs = lib["speed"]
+    for key, ch, e, m, cur in acc:
+        chk = checkers[ch]
+        sc, d, sp = parse_key(key, bs)
+        k_used, main = chk.current(sc, d, sp)
+        if main is None or k_used != key:
+            continue
+        for side in ("same", "opp"):
+            pick = chk.side_plan(key, d, main, side)
+            if pick is main or id(pick) in seen or _has_dodge(prof, key, pick):
+                continue
+            seen.add(id(pick))
+            out.append((key, pick, ch))
+    return out
+
+
 def merge_side_check(rows, checkers, a, lib, report, main_changed):
     """Check again the plans found with --side (side plans). A plan is taken only if, started with the player on that side, it
     succeeds more often than the plan the agent now uses on that side (the main plan and side_pick), succeeds at least MIN_OK
@@ -1056,6 +1082,10 @@ def cmd_merge(a):
         if ks:
             print(f"{head}: with an orb (K = {', '.join(ks)}) the current plan is used (put in orb_plans)")
             keep[(key, ch)] = (cur_e, ks, cur)
+        m["side"] = {sd: chk.side_n(sc, d, sp, e, sd) for sd in ("same", "opp")}
+        cur["side"] = {sd: chk.side_n(sc, d, sp, cur_e, sd) for sd in ("same", "opp")}
+        print(f"{head}: successes when started from each side: {side_txt(cur)} -> {side_txt(m)}", flush=True)
+        cur_e.setdefault("chars_side", {}).setdefault(str(CHAR_ALIAS.get(ch, ch)), cur["side"])
         acc.append((key, ch, e, m, cur))
         report.append((ch, key, cur, m, None))
     sacc = merge_side_check(side_found, checkers, a, lib, report, {(k, c) for k, c, _, _, _ in acc})
@@ -1085,6 +1115,7 @@ def cmd_merge(a):
         e["source"] = e.get("source") or "faster"
         e["for_chars"] = chars
         e["chars"] = {str(CHAR_ALIAS.get(ch, ch)): m["ok"] for ch, _, m, _ in lst}
+        e["chars_side"] = {str(CHAR_ALIAS.get(ch, ch)): m["side"] for ch, _, m, _ in lst}
         if any("even" in m for _, _, m, _ in lst):
             e["chars_even"] = {str(CHAR_ALIAS.get(ch, ch)): m["even"] for ch, _, m, _ in lst if "even" in m}
         if any("fever" in m for _, _, m, _ in lst):
@@ -1129,17 +1160,19 @@ def cmd_merge(a):
     if not a.no_dodge:
         import tss_dodge as DG
         prof = json.load(open(a.dodge, encoding="utf-8")) if os.path.exists(a.dodge) else {}
-        print(f"Building the tables of times when dodging during a plan is allowed, for the {len(new_entries)} new plans...", flush=True)
-        for j, (key, e, lst) in enumerate(new_entries):
-            chk = checkers[lst[0][0]]
+        todo = [(key, e, lst[0][0]) for key, e, lst in new_entries] + merge_side_dodge(lib, acc, checkers, prof)
+        print(f"Building the tables of times when dodging during a plan is allowed, for the {len(new_entries)} new plans and "
+              f"{len(todo) - len(new_entries)} former plans chosen by side...", flush=True)
+        for j, (key, e, ch) in enumerate(todo):
+            chk = checkers[ch]
             t1 = time.time()
             res = DG.build_one(chk.h, key, e, bs, log=lambda *x: None)
             if res is None:
                 res = {"step": DG.STEP, "t_end": None, "ok": {}, "base_fail": True}
-            res["entry_note"] = e["note"][:60]
+            res["entry_note"] = e.get("note", "")[:60]
             prof[DG.alt_key(key, e)] = res
             free = sum(1 for v in res["ok"].values() if v)
-            print(f"  [{j + 1}/{len(new_entries)}] {key}: dodging allowed at {free} of {len(res['ok'])} times"
+            print(f"  [{j + 1}/{len(todo)}] {key}: dodging allowed at {free} of {len(res['ok'])} times"
                   f" ({time.time() - t1:.0f} s)", flush=True)
             tmp = a.dodge + ".tmp"
             json.dump(prof, open(tmp, "w"))
@@ -1151,7 +1184,9 @@ def cmd_merge(a):
         for ch, key, cur, m, why in report:
             ct = f"{cur['t']} F ({cur['ok']}/3, {cur['n6']}/6, right after contact {dmg_txt(cur)})" \
                 if cur and cur.get("t") is not None else "-"
+            ct += f" {side_txt(cur)}" if cur and cur.get("side") else ""
             nt = f"{m['t']} F ({m['ok']}/3, {m.get('n6')}/6, right after contact {dmg_txt(m)})" if m and m.get("t") is not None else "-"
+            nt += f" {side_txt(m)}" if m and m.get("side") else ""
             f.write(f"| {ch} | {key} | {ct} | {nt} | {why or 'merged'} |\n")
     print(f"report: {rep}")
     print(f"To undo, copy {bak} over {a.lib} (the paths and dodge tables do no harm if left as they are)")

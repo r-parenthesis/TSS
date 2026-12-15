@@ -121,6 +121,10 @@ in README_start_survey.md). With `--side`, search looks for plans for this switc
    agent chooses them only when the player is on that side (not in formations with equal health or during a fever). If the
    same `merge` replaces the main plan of the same character and formation with a faster plan, the side plan is not taken
    (search again).
+4. Faster plans found without `--side` also get their side counts (`chars_side`) measured and written when `merge`
+   merges them (2026-12-15). The former main plan stays, so if a faster plan is weak on a side, the agent switches to the
+   former plan or another one on that side. The report shows the side counts of the current and new plans. Dodge
+   tables are built for former plans chosen by side if missing.
 
 ### How search works
 

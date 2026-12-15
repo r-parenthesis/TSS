@@ -105,3 +105,23 @@ were made without the reaper (NODEATH). Perfects with the switch and with `--no-
 | Opposite side | 307/354 (87%) | 133/280 (48%) | 19 | 0 |
 
 The 2 worse pairs (10/0@14: 8/11 vs 9/9, 3/1@12: 9/12 vs 11/11) differ only slightly.
+
+### Check in a match (MAME, 1P = character 12 of version 1.3.0, 2P = character 3)
+
+A match with the switch (vs2) was run to about the same number of frames (596 formations) as the match in "First results"
+above (vs1, without the switch).
+
+| | vs1 (no switch) | vs2 (switch) |
+|---|---|---|
+| Round 1 | 1P DEATH K.O., 684.70 s, bombs 1P 2, 2P 0 | 1P DEATH K.O., 912.35 s, bombs 1P 2, 2P 0 |
+| Round 2 | stopped around frame 175000 | 1P DEATH K.O., 708.02 s, bombs 1P 2, 2P 0 |
+| Perfects of formations whose plan was started | 54/155 (34%) | 70/174 (40%) |
+| Formations started 33+ dots from the waiting position | 13/58 (22%) | 30/81 (37%) |
+| Waiting position on the same side, player on the opposite side | 2/21 (9%) | 12/18 (66%) |
+| Plans chosen by side | - | 7/25 (28%) |
+
+Most failures of plans chosen by side had reasons the demo does not have: zako lost outside the chain, the reaper check,
+predicted contact on the way to the star coin, charge attacks. Trying the first 18 cases in the simulator from the player's
+position in the match, 5 starts each, the chosen plans succeeded 64/90 and the main plans 31/90, so the switch itself works.
+In 34/1@15, however, the player was 47 dots from the center line (outside the measured range of 36 dots), and the main
+plan succeeded 5/5 against 1/5 for the chosen plan. Each is a single match, so more cases are needed before judging.

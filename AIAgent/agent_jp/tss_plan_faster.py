@@ -330,6 +330,12 @@ def dmg_txt(m):
     return f"{m['dmg']}/6" if m and m.get("dmg") is not None else "未測定"
 
 
+def side_txt(m):
+    """自機を正中線の同じ側・反対側に置いて始めたときの成功数の表示"""
+    s = m.get("side") if m else None
+    return f"同じ側 {s['same']}/3・反対側 {s['opp']}/3" if s else "未測定"
+
+
 def better(new, cur, min_gain, dmg_tol=DMG_TOL, orb_keep=False):
     """新しい手順を採るか。理由の文字列（採らないとき）か None"""
     if new.get("t") is None:
@@ -883,6 +889,26 @@ def cmd_show(a):
 # ---------------------------------------------------------------------------------------------
 # merge（開発中のエージェントのところで実行する）
 
+def merge_side_dodge(lib, acc, checkers, prof):
+    """速い手順を主な手順にしたあと、エージェントが側で選び直す手順のうち、かわしてよい時刻の表のないもの
+    [(キー, 手順, キャラクター)]（元の主な手順が、その側で選ばれることがある）"""
+    out, seen = [], set()
+    bs = lib["speed"]
+    for key, ch, e, m, cur in acc:
+        chk = checkers[ch]
+        sc, d, sp = parse_key(key, bs)
+        k_used, main = chk.current(sc, d, sp)
+        if main is None or k_used != key:
+            continue
+        for side in ("same", "opp"):
+            pick = chk.side_plan(key, d, main, side)
+            if pick is main or id(pick) in seen or _has_dodge(prof, key, pick):
+                continue
+            seen.add(id(pick))
+            out.append((key, pick, ch))
+    return out
+
+
 def merge_side_check(rows, checkers, a, lib, report, main_changed):
     """--side で探した手順（側の手順）を確かめ直す。採るのは、自機をその側に置いて始めたときの成功が、今エージェントが
     その側で使う手順（主な手順と side_pick）より多く、ふつうの開始（3 通り）で MIN_OK 回以上成功し、接触直後の成功が
@@ -1045,6 +1071,10 @@ def cmd_merge(a):
         if ks:
             print(f"{head}: オーブ入り（K = {', '.join(ks)}）では今の手順を使う（orb_plans に入れる）")
             keep[(key, ch)] = (cur_e, ks, cur)
+        m["side"] = {sd: chk.side_n(sc, d, sp, e, sd) for sd in ("same", "opp")}
+        cur["side"] = {sd: chk.side_n(sc, d, sp, cur_e, sd) for sd in ("same", "opp")}
+        print(f"{head}: その側から始めたときの成功 {side_txt(cur)} → {side_txt(m)}", flush=True)
+        cur_e.setdefault("chars_side", {}).setdefault(str(CHAR_ALIAS.get(ch, ch)), cur["side"])
         acc.append((key, ch, e, m, cur))
         report.append((ch, key, cur, m, None))
     sacc = merge_side_check(side_found, checkers, a, lib, report, {(k, c) for k, c, _, _, _ in acc})
@@ -1074,6 +1104,7 @@ def cmd_merge(a):
         e["source"] = e.get("source") or "faster"
         e["for_chars"] = chars
         e["chars"] = {str(CHAR_ALIAS.get(ch, ch)): m["ok"] for ch, _, m, _ in lst}
+        e["chars_side"] = {str(CHAR_ALIAS.get(ch, ch)): m["side"] for ch, _, m, _ in lst}
         if any("even" in m for _, _, m, _ in lst):
             e["chars_even"] = {str(CHAR_ALIAS.get(ch, ch)): m["even"] for ch, _, m, _ in lst if "even" in m}
         if any("fever" in m for _, _, m, _ in lst):
@@ -1118,17 +1149,18 @@ def cmd_merge(a):
     if not a.no_dodge:
         import tss_dodge as DG
         prof = json.load(open(a.dodge, encoding="utf-8")) if os.path.exists(a.dodge) else {}
-        print(f"手順の途中でかわしてよい時刻の表を、新しい手順 {len(new_entries)} 個の分だけ作っています…", flush=True)
-        for j, (key, e, lst) in enumerate(new_entries):
-            chk = checkers[lst[0][0]]
+        todo = [(key, e, lst[0][0]) for key, e, lst in new_entries] + merge_side_dodge(lib, acc, checkers, prof)
+        print(f"手順の途中でかわしてよい時刻の表を、新しい手順 {len(new_entries)} 個と、側で選び直す元の手順 {len(todo) - len(new_entries)} 個の分だけ作っています…", flush=True)
+        for j, (key, e, ch) in enumerate(todo):
+            chk = checkers[ch]
             t1 = time.time()
             res = DG.build_one(chk.h, key, e, bs, log=lambda *x: None)
             if res is None:
                 res = {"step": DG.STEP, "t_end": None, "ok": {}, "base_fail": True}
-            res["entry_note"] = e["note"][:60]
+            res["entry_note"] = e.get("note", "")[:60]
             prof[DG.alt_key(key, e)] = res
             free = sum(1 for v in res["ok"].values() if v)
-            print(f"  [{j + 1}/{len(new_entries)}] {key}: 時刻 {len(res['ok'])} 個のうち、かわせる時刻 {free} 個"
+            print(f"  [{j + 1}/{len(todo)}] {key}: 時刻 {len(res['ok'])} 個のうち、かわせる時刻 {free} 個"
                   f"（{time.time() - t1:.0f} 秒）", flush=True)
             tmp = a.dodge + ".tmp"
             json.dump(prof, open(tmp, "w"))
@@ -1140,7 +1172,9 @@ def cmd_merge(a):
         for ch, key, cur, m, why in report:
             ct = f"{cur['t']} F（{cur['ok']}/3・{cur['n6']}/6・接触直後 {dmg_txt(cur)}）" \
                 if cur and cur.get("t") is not None else "-"
+            ct += f" {side_txt(cur)}" if cur and cur.get("side") else ""
             nt = f"{m['t']} F（{m['ok']}/3・{m.get('n6')}/6・接触直後 {dmg_txt(m)}）" if m and m.get("t") is not None else "-"
+            nt += f" {side_txt(m)}" if m and m.get("side") else ""
             f.write(f"| {ch} | {key} | {ct} | {nt} | {why or '反映'} |\n")
     print(f"報告: {rep}")
     print(f"元に戻すには、{bak} を {a.lib} に上書きしてください（通り道・かわしの表は、そのままでも害はない）")
