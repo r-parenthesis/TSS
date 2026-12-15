@@ -29,7 +29,12 @@ Twinkle Star Sprites  今の手順より早くパーフェクトが決まる手�
        python tss_plan_faster.py sides --rom twinspri.zip --bios neogeo.zip --jobs 4
            手順を、自機を正中線の同じ側・反対側（PerfectPlayer.SIDE_STARTS の 3 か所ずつ）に置いて始めたときの成功数を測り、
            ライブラリの "chars_side" に書く。エージェントは、編隊が出たときの自機の側でこれを見て手順を選び直す
-           （PerfectPlayer.side_pick）。選び直す手順に、かわしてよい時刻の表と自機の通り道がなければ作る（2026-12-15）
+           （PerfectPlayer.side_pick）。選び直す手順に、かわしてよい時刻の表と自機の通り道がなければ作る（2026-12-15）。
+           接触直後の自機で始めたときの成功数も測り、"chars_side_slow" に書く（--what。2026-12-15）
+
+接触直後: 編隊ザコに触れ、はじかれた硬直・気絶から戻って操作できるようになった後の、移動とショットが遅い間（自機の +$78 = 1。
+タイマー +$76 = 299 フレームが 0 になると戻る。docs/controls.md の「移動」）。2026-12-15 までは、硬直・気絶の間の自機（MAME の
+記録 perfect/hit_states.json）で測っていた。
 
 キー: 「台本/向き」（速さ 9）または「台本/向き@速さ」。キャラクター番号は 0〜12（0 は 10 の手順を使う）。
 """
@@ -54,9 +59,10 @@ BASE_STATE = os.path.join(HERE, "perfect", "base_state.tssrec")     # キャラ�
 BASE_DIR = os.path.join(HERE, "perfect", "char_bases")
 BACKUP_DIR = os.path.join(HERE, "perfect", "backup")
 DODGE_PATH = os.path.join(HERE, "perfect", "tss_dodge_profiles.json")
-HIT_STATES = os.path.join(HERE, "perfect", "hit_states.json")   # 編隊ザコ接触直後の自機（$105904〜$1059FF）。被弾の 0〜48 フレーム後
+SLOW_TIMER = 299                   # 接触直後になったときのタイマー +$76（$105976）。docs/controls.md の「移動」。実測（キャラクター 1・3）。
+                                   # 接触直後の確かめ（dmg6・side_slow_n）は、いつもこの残りで始める
 FORMAT = "tss-faster-1"
-TOOL_VERSION = "2026-12-11"
+TOOL_VERSION = "2026-12-15"
 CHAR_ALIAS = {0: 10}               # tss_perfect_play.PerfectPlayer.CHAR_ALIAS と同じ
 SHIFTS = (0, 0x400, -0x400)        # キャラクターの確認（"chars"）: 開始を横にずらした 3 通り
 MIN_OK = 2                         # 3 通りのうち、これ以上成功した手順だけを使う（PerfectPlayer.CHAR_MIN_OK）
@@ -75,7 +81,8 @@ REFINE_VARIANTS = 24               # 1 つの候補につき試す、ずらし�
 # 候補にするとき、手順の中身以外（確かめた結果など）は落とす
 META = ("chars", "chars_even", "chars_fever", "for_chars", "robust", "mame", "perfect_at", "shot_targets", "found",
         "shot_targets_by_char",
-        "even_from", "faster", "orb_k", "star_at", "hurt_at", "char_speed", "chars_side")
+        "even_from", "faster", "orb_k", "star_at", "hurt_at", "char_speed", "chars_side",
+        "chars_side_slow")
 
 
 def jp_now():
@@ -164,32 +171,20 @@ class Checker:
         self.pp = PP.PerfectPlayer(lib, log=lambda *a: None)
         self.pp.agent_char = self.ch
         self._full = {}
-        self._hit = None
         self.rom, self.bios = rom, bios
 
-    def hit_states(self):
-        """接触直後の自機の状態 ({被弾から何フレーム後: $105904〜$1059FF のバイト列}, [])。そのキャラクターが MAME で被弾した
-        記録から作ったもの（キャラクター 3 は "states"、ほかは "states_by_char"）。なければ空（接触直後の確認をしない）。
-        （2026-12-11 まではキャラクター 3 の記録に、キャラクターで違うバイトを書き戻して使っていたが、キャラクター 1・2・4・6・8・11
-        では自機が動かなくなり、正しく測れなかった）"""
-        if self._hit is None:
-            doc = json.load(open(HIT_STATES, encoding="utf-8"))
-            st = doc["states"] if self.ch == 3 else doc.get("states_by_char", {}).get(str(self.ch))
-            self._hit = ({int(k): bytes.fromhex(v) for k, v in (st or {}).items()}, [])
-        return self._hit
-
-    def run(self, sc, d, sp, e, dx=0, dy=0, late=False, even=False, fever=False, orb=None, hit=None):
-        """戻り値 (パーフェクトで被弾なしか, 終わったフレーム)。hit: 被弾から何フレーム後の自機で始めるか（hit_states）"""
+    def run(self, sc, d, sp, e, dx=0, dy=0, late=False, even=False, fever=False, orb=None, slow=None):
+        """戻り値 (パーフェクトで被弾なしか, 終わったフレーム)。slow: 接触直後（移動とショットが遅い間）の自機で始めるときの、
+        タイマー +$76 の残り（SLOW_TIMER）"""
         PP, P, env, h = self.PP, self.P, self.env, self.h
         ram = env.start_script(h.base.ram, sc, d, px=e.get("px", 0xB400) + dx, py=max(0x5000, e.get("py", 0x5800) + dy),
                                speed=sp, even=even, fever=fever, orb=orb)
-        if hit is not None:
-            states, keep = self.hit_states()
+        if slow is not None:
+            # 接触直後: 編隊ザコに触れて、はじかれた硬直・気絶から戻った後の、移動とショットが遅い間（自機の +$78 = 1）。
+            # 移動量・ショットの速さは +$78 で決まり、タイマー +$76 が 0 になると +$78 が 1 減る（docs/controls.md の「移動」）
             r = bytearray(ram)
-            kept = {i: r[i] for i in keep}
-            r[0x5904:0x5A00] = states[hit]          # 位置（$105900〜$105903）はこの手順の開始のまま
-            for i, v in kept.items():
-                r[i] = v
+            r[0x5978] = 1
+            r[0x5976:0x5978] = slow.to_bytes(2, "big")
             ram = bytes(r)
         regs = h.base.regs
         life0 = ram[0xD014]
@@ -235,11 +230,10 @@ class Checker:
         return n, t0
 
     def dmg6(self, sc, d, sp, e):
-        """接触直後（被弾の 0〜48 フレーム後の 6 通り）から始めたうちの成功数。接触直後の状態がなければ None"""
-        states = self.hit_states()[0]
-        if not states:
-            return None
-        return sum(self.run(sc, d, sp, e, hit=k)[0] for k in sorted(states))
+        """接触直後（編隊ザコに触れ、操作できるようになった後の、移動とショットが遅い間）の自機を手順の待つ位置に置き、
+        タイマーの残りを SLOW_TIMER にして、開始を 6 通りにずらした（tss_human_ref.PERTURB）うちの成功数"""
+        from tss_human_ref import PERTURB
+        return sum(self.run(sc, d, sp, e, dx=dx, dy=dy, slow=SLOW_TIMER)[0] for dx, dy in PERTURB)
 
     def star_by(self, sc, d, sp, e):
         """編隊 32〜39（星コインを取る前提の編隊）: 開始を 6 通りにずらしたうち、星コインを取ったいちばん遅いフレーム
@@ -278,6 +272,13 @@ class Checker:
         px, py = e.get("px", 0xB400), e.get("py", 0x5800)
         return sum(self.run(sc, d, sp, e, dx=PPc.side_start_x(side, d, dots) - px, dy=y - py)[0] for dots, y in PPc.SIDE_STARTS)
 
+    def side_slow_n(self, sc, d, sp, e, side):
+        """接触直後の自機（タイマーの残り SLOW_TIMER）をその側（PerfectPlayer.SIDE_STARTS の 3 か所）に置いて始めたときの成功数"""
+        PPc = self.PP.PerfectPlayer
+        px, py = e.get("px", 0xB400), e.get("py", 0x5800)
+        return sum(self.run(sc, d, sp, e, dx=PPc.side_start_x(side, d, dots) - px, dy=y - py, slow=SLOW_TIMER)[0]
+                   for dots, y in PPc.SIDE_STARTS)
+
     def side_plan(self, key, d, main, side):
         """その側でエージェントが使う手順（主な手順と PerfectPlayer.side_pick）"""
         e, _ = self.pp.side_pick(key, main, self.PP.PerfectPlayer.side_start_x(side, d, 20), d, y=0x7200)
@@ -314,9 +315,7 @@ class Checker:
         if fever_too:
             m["fever"] = self.count(sc, d, sp, e, early=False, fever=True)[0]
         m["orb"] = {str(K): self.count(sc, d, sp, e, early=False, orb=K)[0] for K in orb_ks}
-        dm = self.dmg6(sc, d, sp, e)
-        if dm is not None:
-            m["dmg"] = dm
+        m["dmg"] = self.dmg6(sc, d, sp, e)
         if sc in STAR_FORMS:
             m["star_by"] = self.star_by(sc, d, sp, e)
         ms = self.h.miss_safety(sc, d, sp, e) if e.get("type") == "act" else None
@@ -333,7 +332,12 @@ def dmg_txt(m):
 def side_txt(m):
     """自機を正中線の同じ側・反対側に置いて始めたときの成功数の表示"""
     s = m.get("side") if m else None
-    return f"同じ側 {s['same']}/3・反対側 {s['opp']}/3" if s else "未測定"
+    t = f"同じ側 {s['same']}/3・反対側 {s['opp']}/3" if s else "未測定"
+    w = m.get("side_slow") if m else None
+    if w:
+        n = 3
+        t += f"（接触直後 同じ側 {w['same']}/{n}・反対側 {w['opp']}/{n}）"
+    return t
 
 
 def better(new, cur, min_gain, dmg_tol=DMG_TOL, orb_keep=False):
@@ -941,6 +945,8 @@ def merge_side_check(rows, checkers, a, lib, report, main_changed):
         if chk.pp.side_count(main, side) is None:      # 主な手順に側の成功数がないと、エージェントは側で選び直さない
             main.setdefault("chars_side", {})[str(c)] = {sd: chk.side_n(sc, d, sp, main, sd) for sd in ("same", "opp")}
             print(f"{head}: 主な手順に側ごとの成功数を書いた（{main['chars_side'][str(c)]}）")
+        if _slow_count(main, c, side) is None:
+            main.setdefault("chars_side_slow", {})[str(c)] = {sd: chk.side_slow_n(sc, d, sp, main, sd) for sd in ("same", "opp")}
         cur_e = chk.side_plan(key, d, main, side)
         n0 = chk.side_n(sc, d, sp, cur_e, side)
         fever_too = any("chars_fever" in x for x in lib["plans"].get(key, []))
@@ -965,6 +971,7 @@ def merge_side_check(rows, checkers, a, lib, report, main_changed):
             report.append((ch, label, cur, m, why))
             continue
         m["side"] = {side: n, other: chk.side_n(sc, d, sp, e, other)}
+        m["side_slow"] = {sd: chk.side_slow_n(sc, d, sp, e, sd) for sd in ("same", "opp")}
         print(f"{head}: その側から {n0}/3 → {n}/3、{cur.get('t')} F → {m['t']} F（3 通りのうち {m['ok']}、"
               f"接触直後 {dmg_txt(cur)} → {dmg_txt(m)}）", flush=True)
         out.append((key, ch, side, e, m, cur))
@@ -984,7 +991,7 @@ def merge_side_add(lib, sacc, checkers, today):
         sides = sorted({sd for _, sd, _, _, _ in lst})
         e = copy.deepcopy(lst[0][2])
         h8 = hashlib.sha1(sig.encode()).hexdigest()[:8]
-        for k in ("source_note", "faster", "star_by", "chars_side", "chars_even", "chars_fever"):
+        for k in ("source_note", "faster", "star_by", "chars_side", "chars_side_slow", "chars_even", "chars_fever"):
             e.pop(k, None)
         e["note"] = f"側の手順（{today}・キャラクター {','.join(map(str, chars))}・{'/'.join(sides)}・{h8}）: " + e.get("note", "")
         e["source"] = e.get("source") or "side"
@@ -995,6 +1002,7 @@ def merge_side_add(lib, sacc, checkers, today):
         e["chars_side"] = {str(CHAR_ALIAS.get(ch, ch)): m["side"] for ch, _, _, m, _ in lst}
         for ch, _, _, m, _ in lst:          # 同じ手順を両方の側で採ったときは、測った側の数をまとめる
             e["chars_side"][str(CHAR_ALIAS.get(ch, ch))].update(m["side"])
+        e["chars_side_slow"] = {str(CHAR_ALIAS.get(ch, ch)): m["side_slow"] for ch, _, _, m, _ in lst}
         e["robust"] = f"{min(m.get('n6', 0) for _, _, _, m, _ in lst)}/6"
         e["perfect_at"] = min(m["t"] for _, _, _, m, _ in lst)
         e["found"] = today
@@ -1073,8 +1081,11 @@ def cmd_merge(a):
             keep[(key, ch)] = (cur_e, ks, cur)
         m["side"] = {sd: chk.side_n(sc, d, sp, e, sd) for sd in ("same", "opp")}
         cur["side"] = {sd: chk.side_n(sc, d, sp, cur_e, sd) for sd in ("same", "opp")}
+        m["side_slow"] = {sd: chk.side_slow_n(sc, d, sp, e, sd) for sd in ("same", "opp")}
+        cur["side_slow"] = {sd: chk.side_slow_n(sc, d, sp, cur_e, sd) for sd in ("same", "opp")}
         print(f"{head}: その側から始めたときの成功 {side_txt(cur)} → {side_txt(m)}", flush=True)
         cur_e.setdefault("chars_side", {}).setdefault(str(CHAR_ALIAS.get(ch, ch)), cur["side"])
+        cur_e.setdefault("chars_side_slow", {}).setdefault(str(CHAR_ALIAS.get(ch, ch)), cur["side_slow"])
         acc.append((key, ch, e, m, cur))
         report.append((ch, key, cur, m, None))
     sacc = merge_side_check(side_found, checkers, a, lib, report, {(k, c) for k, c, _, _, _ in acc})
@@ -1105,6 +1116,7 @@ def cmd_merge(a):
         e["for_chars"] = chars
         e["chars"] = {str(CHAR_ALIAS.get(ch, ch)): m["ok"] for ch, _, m, _ in lst}
         e["chars_side"] = {str(CHAR_ALIAS.get(ch, ch)): m["side"] for ch, _, m, _ in lst}
+        e["chars_side_slow"] = {str(CHAR_ALIAS.get(ch, ch)): m["side_slow"] for ch, _, m, _ in lst}
         if any("even" in m for _, _, m, _ in lst):
             e["chars_even"] = {str(CHAR_ALIAS.get(ch, ch)): m["even"] for ch, _, m, _ in lst if "even" in m}
         if any("fever" in m for _, _, m, _ in lst):
@@ -1249,8 +1261,10 @@ def cmd_nominal(a):
 
 def sides_task(args):
     """1 つのキャラクターとキーの組。そのキャラクターで使える手順（通常の編隊として）を、自機をその側（PerfectPlayer.SIDE_STARTS の
-    3 か所）に置いて始めたときの成功数を測る。戻り値 (ch, [(キー, 手順の番号, note の先頭 60 文字, {"same": n, "opp": n}), ...], 試した回数)"""
-    rom, bios, lib_path, ch, keys = args
+    3 か所）に置いて始めたときの成功数を測る。what: "normal"（ふつうの自機）・"slow"（接触直後の自機。SLOW_TIMER）・"both"。
+    戻り値 (ch, [(キー, 手順の番号, note の先頭 60 文字, {"same": n, "opp": n} か None, 接触直後の {"same": n, "opp": n} か None), ...],
+    試した回数)"""
+    rom, bios, lib_path, ch, keys, what = args
     chk = _checker(rom, bios, ch, lib_path)
     lib = chk.lib
     PPc = chk.PP.PerfectPlayer
@@ -1260,16 +1274,66 @@ def sides_task(args):
         for i, e in enumerate(lib["plans"].get(key) or []):
             if e.get("star_at") or e.get("hurt_at") or not chk.pp.char_ok(e):
                 continue
-            px, py = e.get("px", 0xB400), e.get("py", 0x5800)
-            res = {}
-            for side in ("same", "opp"):
-                n = 0
-                for dots, y in PPc.SIDE_STARTS:
-                    n += chk.run(sc, d, sp, e, dx=PPc.side_start_x(side, d, dots) - px, dy=y - py)[0]
-                    runs += 1
-                res[side] = n
-            out.append((key, i, e.get("note", "")[:60], res))
+            res = slow = None
+            if what in ("both", "normal"):
+                res = {sd: chk.side_n(sc, d, sp, e, sd) for sd in ("same", "opp")}
+                runs += 2 * len(PPc.SIDE_STARTS)
+            if what in ("both", "slow"):
+                slow = {sd: chk.side_slow_n(sc, d, sp, e, sd) for sd in ("same", "opp")}
+                runs += 2 * len(PPc.SIDE_STARTS)
+            out.append((key, i, e.get("note", "")[:60], res, slow))
     return ch, out, runs
+
+
+def _slow_count(e, c, side):
+    return e.get("chars_side_slow", {}).get(str(c), {}).get(side)
+
+
+def slow_report(lib, chars, keys):
+    """接触直後（chars_side_slow）に、自機を側に置いて始めたときの成功の集計。キャラクター・側ごとに、主な手順、エージェントが
+    側で選ぶ手順（chars_side で選ぶ）、接触直後にいちばんよく成功する手順の、成功の合計（3 回 × 組の数のうち）"""
+    import tss_perfect_play as PP
+    pp = PP.PerfectPlayer(lib, log=lambda *x: None)
+    nmax = len(PP.PerfectPlayer.SIDE_STARTS)
+    tot = {}
+    for c in chars:
+        pp.agent_char = c
+        for key in keys:
+            sc, d, sp = parse_key(key, lib["speed"])
+            k_, e0 = pp.lookup(sc, d, sp)
+            if e0 is None or k_ != key:
+                continue
+            for side in ("same", "opp"):
+                m0 = _slow_count(e0, c, side)
+                if m0 is None:
+                    continue
+                e1, _ = pp.side_pick(key, e0, PP.PerfectPlayer.side_start_x(side, d, 20), d, y=0x7200)
+                m1 = _slow_count(e1, c, side)
+                m1 = m0 if m1 is None else m1
+                best = max([_slow_count(e, c, side) or 0 for e in lib["plans"][key]
+                            if not e.get("star_at") and not e.get("hurt_at") and pp.char_ok(e)] + [m0])
+                t = tot.setdefault((c, side), [0, 0, 0, 0, 0])     # [組, 主な手順, 側で選ぶ手順, いちばんよい手順, よい手順がある組]
+                t[0] += 1
+                t[1] += m0
+                t[2] += m1
+                t[3] += best
+                t[4] += best > m1
+    pct = lambda a, n: f"{a}/{n}（{100 * a / max(1, n):.0f}%）"
+    print(f"接触直後に、自機を側に置いて始めたときの成功（タイマーの残り {SLOW_TIMER}、その側の {nmax} か所）")
+    for side in ("same", "opp"):
+        all_ = [0, 0, 0, 0, 0]
+        for c in chars:
+            t = tot.get((c, side))
+            if not t:
+                continue
+            n = t[0] * nmax
+            print(f"  キャラクター {c:2d} {side:4s}: {t[0]} 組  主な手順 {pct(t[1], n)}  側で選ぶ手順 {pct(t[2], n)}  "
+                  f"いちばんよい手順 {pct(t[3], n)}  よりよい手順がある組 {t[4]}")
+            all_ = [x + y for x, y in zip(all_, t)]
+        n = all_[0] * nmax
+        print(f"  合計 {side:4s}: {all_[0]} 組  主な手順 {pct(all_[1], n)}  側で選ぶ手順 {pct(all_[2], n)}  "
+              f"いちばんよい手順 {pct(all_[3], n)}  よりよい手順がある組 {all_[4]}")
+    return tot
 
 
 def _has_dodge(prof, key, e):
@@ -1292,7 +1356,7 @@ def cmd_sides(a):
     keys = a.keys.split(",") if a.keys else sorted(lib["plans"])
     bios = a.bios or os.path.join(os.path.dirname(a.rom), "neogeo.zip")
     n_split = max(1, a.jobs) * 2
-    tasks = [(a.rom, bios, a.lib, ch, keys[i::n_split]) for ch in chars for i in range(n_split)]
+    tasks = [(a.rom, bios, a.lib, ch, keys[i::n_split], a.what) for ch in chars for i in range(n_split)]
     t0 = time.time()
     res, runs = [], 0
     with ProcessPoolExecutor(a.jobs, initializer=_init_worker, initargs=(HERE,)) as ex:
@@ -1302,11 +1366,15 @@ def cmd_sides(a):
             if (j + 1) % n_split == 0:
                 print(f"キャラクター {ch}: 手順 {sum(1 for r in res if r[0] == CHAR_ALIAS.get(ch, ch))} 個を測った（{time.time() - t0:.0f} 秒）", flush=True)
     print(f"{len(res)} 組・{runs} 回（{time.time() - t0:.0f} 秒）")
-    for c, key, i, note, r in res:
+    for c, key, i, note, r, rs in res:
         e = lib["plans"][key][i]
         assert e.get("note", "")[:60] == note
-        e.setdefault("chars_side", {})[str(c)] = r
+        if r is not None:
+            e.setdefault("chars_side", {})[str(c)] = r
+        if rs is not None:
+            e.setdefault("chars_side_slow", {})[str(c)] = rs
     lib["side_starts"] = [list(x) for x in PP.PerfectPlayer.SIDE_STARTS]
+    lib["side_slow_timer"] = SLOW_TIMER
     # エージェントが側で選び直す手順（キャラクター・側ごと）
     pp = PP.PerfectPlayer(lib, log=lambda *x: None)
     picks = {}
@@ -1328,6 +1396,8 @@ def cmd_sides(a):
                     picks.setdefault((key, id(e1)), (key, e1, c))
     for side, (n, s0, s1) in gain.items():
         print(f"{side}: 選び直す（キャラクター・編隊の）組 {n}、その側から始めた成功 {s0} → {s1}（{3 * n} 回のうち）")
+    if a.what != "normal":
+        slow_report(lib, sorted({r[0] for r in res}), keys)
     if a.dry_run:
         return
     os.makedirs(BACKUP_DIR, exist_ok=True)
@@ -1427,6 +1497,7 @@ def main():
     sd.add_argument("--chars", default=None, help="キャラクター番号（カンマ区切り。既定 1〜12。0 は 10 の結果を使う）")
     sd.add_argument("--keys", default=None, help="調べる編隊のキー（カンマ区切り。省略するとすべて）")
     sd.add_argument("--jobs", type=int, default=1)
+    sd.add_argument("--what", choices=("both", "normal", "slow"), default="both", help='"normal" はふつうの自機（chars_side）、"slow" は接触直後の自機（chars_side_slow）、"both" は両方')
     sd.add_argument("--dodge", default=DODGE_PATH)
     sd.add_argument("--dry-run", action="store_true", help="測るだけで、ライブラリは変えない")
     a = ap.parse_args()

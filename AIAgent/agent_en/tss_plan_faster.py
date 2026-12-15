@@ -34,7 +34,13 @@ into the agent under development
            Measures the successes of plans when the player starts on the same side or the opposite side of the center line
            (3 PerfectPlayer.SIDE_STARTS each) and writes them to "chars_side" of the library. The agent uses them to choose
            the plan by the player's side when a formation appears (PerfectPlayer.side_pick). Builds dodge tables and player
-           paths for the plans chosen by side if missing (2026-12-15)
+           paths for the plans chosen by side if missing (2026-12-15). Also measures the successes when started with the
+           player right after contact and writes them to "chars_side_slow" (--what, 2026-12-15)
+
+Right after contact: after touching a formation zako and getting control back from the knock-back and the stun, while
+movement and shots are slow (player +$78 = 1; it ends when timer +$76 = 299 frames reaches 0; "Movement" in
+docs/controls.md). Until 2026-12-15 this was measured with the player during the knock-back and the stun (MAME records in
+perfect/hit_states.json).
 
 Key: "script/direction" (speed 9) or "script/direction@speed". Character numbers are 0-12 (0 uses the plans of 10).
 """
@@ -59,9 +65,10 @@ BASE_STATE = os.path.join(HERE, "perfect", "base_state.tssrec")     # character 
 BASE_DIR = os.path.join(HERE, "perfect", "char_bases")
 BACKUP_DIR = os.path.join(HERE, "perfect", "backup")
 DODGE_PATH = os.path.join(HERE, "perfect", "tss_dodge_profiles.json")
-HIT_STATES = os.path.join(HERE, "perfect", "hit_states.json")   # the player right after formation-zako contact ($105904-$1059FF), 0-48 frames after the hit
+SLOW_TIMER = 299                   # timer +$76 ($105976) when the player gets into the state right after contact. "Movement" in docs/controls.md. Measured (characters 1, 3).
+                                   # The checks right after contact (dmg6, side_slow_n) always start with this much left
 FORMAT = "tss-faster-1"
-TOOL_VERSION = "2026-12-11"
+TOOL_VERSION = "2026-12-15"
 CHAR_ALIAS = {0: 10}               # same as tss_perfect_play.PerfectPlayer.CHAR_ALIAS
 SHIFTS = (0, 0x400, -0x400)        # character check ("chars"): 3 starts shifted sideways
 MIN_OK = 2                         # only plans with at least this many successes out of 3 are used (PerfectPlayer.CHAR_MIN_OK)
@@ -81,7 +88,8 @@ REFINE_VARIANTS = 24               # shifted plans tried per candidate
 # when making candidates, everything but the plan itself (check results etc.) is dropped
 META = ("chars", "chars_even", "chars_fever", "for_chars", "robust", "mame", "perfect_at", "shot_targets", "found",
         "shot_targets_by_char",
-        "even_from", "faster", "orb_k", "star_at", "hurt_at", "char_speed", "chars_side")
+        "even_from", "faster", "orb_k", "star_at", "hurt_at", "char_speed", "chars_side",
+        "chars_side_slow")
 
 
 def jp_now():
@@ -170,33 +178,21 @@ class Checker:
         self.pp = PP.PerfectPlayer(lib, log=lambda *a: None)
         self.pp.agent_char = self.ch
         self._full = {}
-        self._hit = None
         self.rom, self.bios = rom, bios
 
-    def hit_states(self):
-        """The player right after contact ({frames after the hit: bytes of $105904-$1059FF}, []). Made from a hit of that
-        character recorded in MAME (character 3: "states", others: "states_by_char"). Empty if there is none (no check right
-        after contact). (Until 2026-12-11, character 3's record was used with the character-specific bytes written back, but with
-        characters 1, 2, 4, 6, 8 and 11 the player could not move, so it was not measured correctly)"""
-        if self._hit is None:
-            doc = json.load(open(HIT_STATES, encoding="utf-8"))
-            st = doc["states"] if self.ch == 3 else doc.get("states_by_char", {}).get(str(self.ch))
-            self._hit = ({int(k): bytes.fromhex(v) for k, v in (st or {}).items()}, [])
-        return self._hit
-
-    def run(self, sc, d, sp, e, dx=0, dy=0, late=False, even=False, fever=False, orb=None, hit=None):
-        """Returns (perfect without being hit, frame where it ended). hit: start with the player this many frames after a hit
-        (hit_states)"""
+    def run(self, sc, d, sp, e, dx=0, dy=0, late=False, even=False, fever=False, orb=None, slow=None):
+        """Returns (perfect without being hit, frame where it ended). slow: start with the player right after contact (while
+        movement and shots are slow), with this much left on timer +$76 (SLOW_TIMER)"""
         PP, P, env, h = self.PP, self.P, self.env, self.h
         ram = env.start_script(h.base.ram, sc, d, px=e.get("px", 0xB400) + dx, py=max(0x5000, e.get("py", 0x5800) + dy),
                                speed=sp, even=even, fever=fever, orb=orb)
-        if hit is not None:
-            states, keep = self.hit_states()
+        if slow is not None:
+            # right after contact: after touching a formation zako and coming back from the knock-back and the stun, while
+            # movement and shots are slow (player +$78 = 1). The movement and shot speeds depend on +$78, which is decreased
+            # by 1 when timer +$76 reaches 0 ("Movement" in docs/controls.md)
             r = bytearray(ram)
-            kept = {i: r[i] for i in keep}
-            r[0x5904:0x5A00] = states[hit]          # the position ($105900-$105903) stays at this plan's start
-            for i, v in kept.items():
-                r[i] = v
+            r[0x5978] = 1
+            r[0x5976:0x5978] = slow.to_bytes(2, "big")
             ram = bytes(r)
         regs = h.base.regs
         life0 = ram[0xD014]
@@ -242,11 +238,10 @@ class Checker:
         return n, t0
 
     def dmg6(self, sc, d, sp, e):
-        """Successes out of 6 starts right after contact (0-48 frames after the hit). None if there are no hit states"""
-        states = self.hit_states()[0]
-        if not states:
-            return None
-        return sum(self.run(sc, d, sp, e, hit=k)[0] for k in sorted(states))
+        """Successes when the player right after contact (after touching a formation zako and getting control back, while
+        movement and shots are slow; SLOW_TIMER left on the timer) starts from the 6 shifted starts (tss_human_ref.PERTURB)"""
+        from tss_human_ref import PERTURB
+        return sum(self.run(sc, d, sp, e, dx=dx, dy=dy, slow=SLOW_TIMER)[0] for dx, dy in PERTURB)
 
     def star_by(self, sc, d, sp, e):
         """Formations 32-39 (formations that assume taking the star coin): the latest frame the star coin was taken among the 6 shifted
@@ -285,6 +280,14 @@ class Checker:
         px, py = e.get("px", 0xB400), e.get("py", 0x5800)
         return sum(self.run(sc, d, sp, e, dx=PPc.side_start_x(side, d, dots) - px, dy=y - py)[0] for dots, y in PPc.SIDE_STARTS)
 
+    def side_slow_n(self, sc, d, sp, e, side):
+        """Successes when the player right after contact (SLOW_TIMER left on the timer) starts on that side (the 3
+        PerfectPlayer.SIDE_STARTS)"""
+        PPc = self.PP.PerfectPlayer
+        px, py = e.get("px", 0xB400), e.get("py", 0x5800)
+        return sum(self.run(sc, d, sp, e, dx=PPc.side_start_x(side, d, dots) - px, dy=y - py, slow=SLOW_TIMER)[0]
+                   for dots, y in PPc.SIDE_STARTS)
+
     def side_plan(self, key, d, main, side):
         """The plan the agent uses on that side (the main plan and PerfectPlayer.side_pick)"""
         e, _ = self.pp.side_pick(key, main, self.PP.PerfectPlayer.side_start_x(side, d, 20), d, y=0x7200)
@@ -321,9 +324,7 @@ class Checker:
         if fever_too:
             m["fever"] = self.count(sc, d, sp, e, early=False, fever=True)[0]
         m["orb"] = {str(K): self.count(sc, d, sp, e, early=False, orb=K)[0] for K in orb_ks}
-        dm = self.dmg6(sc, d, sp, e)
-        if dm is not None:
-            m["dmg"] = dm
+        m["dmg"] = self.dmg6(sc, d, sp, e)
         if sc in STAR_FORMS:
             m["star_by"] = self.star_by(sc, d, sp, e)
         ms = self.h.miss_safety(sc, d, sp, e) if e.get("type") == "act" else None
@@ -340,7 +341,12 @@ def dmg_txt(m):
 def side_txt(m):
     """successes when started with the player on the same side / opposite side of the center line"""
     s = m.get("side") if m else None
-    return f"same side {s['same']}/3, opposite side {s['opp']}/3" if s else "not measured"
+    t = f"same side {s['same']}/3, opposite side {s['opp']}/3" if s else "not measured"
+    w = m.get("side_slow") if m else None
+    if w:
+        n = 3
+        t += f" (right after contact: same side {w['same']}/{n}, opposite side {w['opp']}/{n})"
+    return t
 
 
 def better(new, cur, min_gain, dmg_tol=DMG_TOL, orb_keep=False):
@@ -951,6 +957,8 @@ def merge_side_check(rows, checkers, a, lib, report, main_changed):
         if chk.pp.side_count(main, side) is None:      # without side counts on the main plan, the agent does not choose by side
             main.setdefault("chars_side", {})[str(c)] = {sd: chk.side_n(sc, d, sp, main, sd) for sd in ("same", "opp")}
             print(f"{head}: wrote the side counts on the main plan ({main['chars_side'][str(c)]})")
+        if _slow_count(main, c, side) is None:
+            main.setdefault("chars_side_slow", {})[str(c)] = {sd: chk.side_slow_n(sc, d, sp, main, sd) for sd in ("same", "opp")}
         cur_e = chk.side_plan(key, d, main, side)
         n0 = chk.side_n(sc, d, sp, cur_e, side)
         fever_too = any("chars_fever" in x for x in lib["plans"].get(key, []))
@@ -975,6 +983,7 @@ def merge_side_check(rows, checkers, a, lib, report, main_changed):
             report.append((ch, label, cur, m, why))
             continue
         m["side"] = {side: n, other: chk.side_n(sc, d, sp, e, other)}
+        m["side_slow"] = {sd: chk.side_slow_n(sc, d, sp, e, sd) for sd in ("same", "opp")}
         print(f"{head}: from that side {n0}/3 -> {n}/3, {cur.get('t')} F -> {m['t']} F ({m['ok']} of 3 starts, "
               f"right after contact {dmg_txt(cur)} -> {dmg_txt(m)})", flush=True)
         out.append((key, ch, side, e, m, cur))
@@ -994,7 +1003,7 @@ def merge_side_add(lib, sacc, checkers, today):
         sides = sorted({sd for _, sd, _, _, _ in lst})
         e = copy.deepcopy(lst[0][2])
         h8 = hashlib.sha1(sig.encode()).hexdigest()[:8]
-        for k in ("source_note", "faster", "star_by", "chars_side", "chars_even", "chars_fever"):
+        for k in ("source_note", "faster", "star_by", "chars_side", "chars_side_slow", "chars_even", "chars_fever"):
             e.pop(k, None)
         e["note"] = f"side plan ({today}, character {','.join(map(str, chars))}, {'/'.join(sides)}, {h8}): " + e.get("note", "")
         e["source"] = e.get("source") or "side"
@@ -1005,6 +1014,7 @@ def merge_side_add(lib, sacc, checkers, today):
         e["chars_side"] = {str(CHAR_ALIAS.get(ch, ch)): m["side"] for ch, _, _, m, _ in lst}
         for ch, _, _, m, _ in lst:          # the same plan taken for both sides: combine the measured sides
             e["chars_side"][str(CHAR_ALIAS.get(ch, ch))].update(m["side"])
+        e["chars_side_slow"] = {str(CHAR_ALIAS.get(ch, ch)): m["side_slow"] for ch, _, _, m, _ in lst}
         e["robust"] = f"{min(m.get('n6', 0) for _, _, _, m, _ in lst)}/6"
         e["perfect_at"] = min(m["t"] for _, _, _, m, _ in lst)
         e["found"] = today
@@ -1084,8 +1094,11 @@ def cmd_merge(a):
             keep[(key, ch)] = (cur_e, ks, cur)
         m["side"] = {sd: chk.side_n(sc, d, sp, e, sd) for sd in ("same", "opp")}
         cur["side"] = {sd: chk.side_n(sc, d, sp, cur_e, sd) for sd in ("same", "opp")}
+        m["side_slow"] = {sd: chk.side_slow_n(sc, d, sp, e, sd) for sd in ("same", "opp")}
+        cur["side_slow"] = {sd: chk.side_slow_n(sc, d, sp, cur_e, sd) for sd in ("same", "opp")}
         print(f"{head}: successes when started from each side: {side_txt(cur)} -> {side_txt(m)}", flush=True)
         cur_e.setdefault("chars_side", {}).setdefault(str(CHAR_ALIAS.get(ch, ch)), cur["side"])
+        cur_e.setdefault("chars_side_slow", {}).setdefault(str(CHAR_ALIAS.get(ch, ch)), cur["side_slow"])
         acc.append((key, ch, e, m, cur))
         report.append((ch, key, cur, m, None))
     sacc = merge_side_check(side_found, checkers, a, lib, report, {(k, c) for k, c, _, _, _ in acc})
@@ -1116,6 +1129,7 @@ def cmd_merge(a):
         e["for_chars"] = chars
         e["chars"] = {str(CHAR_ALIAS.get(ch, ch)): m["ok"] for ch, _, m, _ in lst}
         e["chars_side"] = {str(CHAR_ALIAS.get(ch, ch)): m["side"] for ch, _, m, _ in lst}
+        e["chars_side_slow"] = {str(CHAR_ALIAS.get(ch, ch)): m["side_slow"] for ch, _, m, _ in lst}
         if any("even" in m for _, _, m, _ in lst):
             e["chars_even"] = {str(CHAR_ALIAS.get(ch, ch)): m["even"] for ch, _, m, _ in lst if "even" in m}
         if any("fever" in m for _, _, m, _ in lst):
@@ -1261,9 +1275,10 @@ def cmd_nominal(a):
 
 def sides_task(args):
     """One character and a set of keys. For the plans usable by that character (as normal formations), measures the successes
-    when the player starts on each side (the 3 PerfectPlayer.SIDE_STARTS). Returns (ch, [(key, plan index, first 60 chars of
-    the note, {"same": n, "opp": n}), ...], number of runs)"""
-    rom, bios, lib_path, ch, keys = args
+    when the player starts on each side (the 3 PerfectPlayer.SIDE_STARTS). what: "normal" (normal player), "slow" (player right
+    after contact, SLOW_TIMER) or "both". Returns (ch, [(key, plan index, first 60 chars of the note, {"same": n, "opp": n}
+    or None, right after contact {"same": n, "opp": n} or None), ...], number of runs)"""
+    rom, bios, lib_path, ch, keys, what = args
     chk = _checker(rom, bios, ch, lib_path)
     lib = chk.lib
     PPc = chk.PP.PerfectPlayer
@@ -1273,16 +1288,68 @@ def sides_task(args):
         for i, e in enumerate(lib["plans"].get(key) or []):
             if e.get("star_at") or e.get("hurt_at") or not chk.pp.char_ok(e):
                 continue
-            px, py = e.get("px", 0xB400), e.get("py", 0x5800)
-            res = {}
-            for side in ("same", "opp"):
-                n = 0
-                for dots, y in PPc.SIDE_STARTS:
-                    n += chk.run(sc, d, sp, e, dx=PPc.side_start_x(side, d, dots) - px, dy=y - py)[0]
-                    runs += 1
-                res[side] = n
-            out.append((key, i, e.get("note", "")[:60], res))
+            res = slow = None
+            if what in ("both", "normal"):
+                res = {sd: chk.side_n(sc, d, sp, e, sd) for sd in ("same", "opp")}
+                runs += 2 * len(PPc.SIDE_STARTS)
+            if what in ("both", "slow"):
+                slow = {sd: chk.side_slow_n(sc, d, sp, e, sd) for sd in ("same", "opp")}
+                runs += 2 * len(PPc.SIDE_STARTS)
+            out.append((key, i, e.get("note", "")[:60], res, slow))
     return ch, out, runs
+
+
+def _slow_count(e, c, side):
+    return e.get("chars_side_slow", {}).get(str(c), {}).get(side)
+
+
+def slow_report(lib, chars, keys):
+    """Summary of the successes right after contact (chars_side_slow) with the player started on each side. For each character
+    and side, the total successes (out of 3 x pairs) of the main plan, the plan the agent chooses by side (chosen by
+    chars_side) and the plan that succeeds most right after contact"""
+    import tss_perfect_play as PP
+    pp = PP.PerfectPlayer(lib, log=lambda *x: None)
+    nmax = len(PP.PerfectPlayer.SIDE_STARTS)
+    tot = {}
+    for c in chars:
+        pp.agent_char = c
+        for key in keys:
+            sc, d, sp = parse_key(key, lib["speed"])
+            k_, e0 = pp.lookup(sc, d, sp)
+            if e0 is None or k_ != key:
+                continue
+            for side in ("same", "opp"):
+                m0 = _slow_count(e0, c, side)
+                if m0 is None:
+                    continue
+                e1, _ = pp.side_pick(key, e0, PP.PerfectPlayer.side_start_x(side, d, 20), d, y=0x7200)
+                m1 = _slow_count(e1, c, side)
+                m1 = m0 if m1 is None else m1
+                best = max([_slow_count(e, c, side) or 0 for e in lib["plans"][key]
+                            if not e.get("star_at") and not e.get("hurt_at") and pp.char_ok(e)] + [m0])
+                t = tot.setdefault((c, side), [0, 0, 0, 0, 0])     # [pairs, main plan, plan chosen by side, best plan, pairs with a better plan]
+                t[0] += 1
+                t[1] += m0
+                t[2] += m1
+                t[3] += best
+                t[4] += best > m1
+    pct = lambda a, n: f"{a}/{n} ({100 * a / max(1, n):.0f}%)"
+    print(f"Successes right after contact with the player started on each side ({SLOW_TIMER} left on the timer, "
+          f"{nmax} spots on that side)")
+    for side in ("same", "opp"):
+        all_ = [0, 0, 0, 0, 0]
+        for c in chars:
+            t = tot.get((c, side))
+            if not t:
+                continue
+            n = t[0] * nmax
+            print(f"  character {c:2d} {side:4s}: {t[0]} pairs  main plan {pct(t[1], n)}  chosen by side {pct(t[2], n)}  "
+                  f"best plan {pct(t[3], n)}  pairs with a better plan {t[4]}")
+            all_ = [x + y for x, y in zip(all_, t)]
+        n = all_[0] * nmax
+        print(f"  total {side:4s}: {all_[0]} pairs  main plan {pct(all_[1], n)}  chosen by side {pct(all_[2], n)}  "
+              f"best plan {pct(all_[3], n)}  pairs with a better plan {all_[4]}")
+    return tot
 
 
 def _has_dodge(prof, key, e):
@@ -1305,7 +1372,7 @@ def cmd_sides(a):
     keys = a.keys.split(",") if a.keys else sorted(lib["plans"])
     bios = a.bios or os.path.join(os.path.dirname(a.rom), "neogeo.zip")
     n_split = max(1, a.jobs) * 2
-    tasks = [(a.rom, bios, a.lib, ch, keys[i::n_split]) for ch in chars for i in range(n_split)]
+    tasks = [(a.rom, bios, a.lib, ch, keys[i::n_split], a.what) for ch in chars for i in range(n_split)]
     t0 = time.time()
     res, runs = [], 0
     with ProcessPoolExecutor(a.jobs, initializer=_init_worker, initargs=(HERE,)) as ex:
@@ -1315,11 +1382,15 @@ def cmd_sides(a):
             if (j + 1) % n_split == 0:
                 print(f"character {ch}: measured {sum(1 for r in res if r[0] == CHAR_ALIAS.get(ch, ch))} plans ({time.time() - t0:.0f} s)", flush=True)
     print(f"{len(res)} pairs, {runs} runs ({time.time() - t0:.0f} s)")
-    for c, key, i, note, r in res:
+    for c, key, i, note, r, rs in res:
         e = lib["plans"][key][i]
         assert e.get("note", "")[:60] == note
-        e.setdefault("chars_side", {})[str(c)] = r
+        if r is not None:
+            e.setdefault("chars_side", {})[str(c)] = r
+        if rs is not None:
+            e.setdefault("chars_side_slow", {})[str(c)] = rs
     lib["side_starts"] = [list(x) for x in PP.PerfectPlayer.SIDE_STARTS]
+    lib["side_slow_timer"] = SLOW_TIMER
     # plans the agent chooses by side (per character and side)
     pp = PP.PerfectPlayer(lib, log=lambda *x: None)
     picks = {}
@@ -1341,6 +1412,8 @@ def cmd_sides(a):
                     picks.setdefault((key, id(e1)), (key, e1, c))
     for side, (n, s0, s1) in gain.items():
         print(f"{side}: {n} (character, formation) pairs chosen again; successes from that side {s0} -> {s1} (of {3 * n})")
+    if a.what != "normal":
+        slow_report(lib, sorted({r[0] for r in res}), keys)
     if a.dry_run:
         return
     os.makedirs(BACKUP_DIR, exist_ok=True)
@@ -1440,6 +1513,7 @@ def main():
     sd.add_argument("--chars", default=None, help="character numbers (comma-separated; default 1-12; 0 uses the results of 10)")
     sd.add_argument("--keys", default=None, help="keys of the formations (comma-separated; all if omitted)")
     sd.add_argument("--jobs", type=int, default=1)
+    sd.add_argument("--what", choices=("both", "normal", "slow"), default="both", help='"normal": normal player (chars_side), "slow": player right after contact (chars_side_slow), "both": both')
     sd.add_argument("--dodge", default=DODGE_PATH)
     sd.add_argument("--dry-run", action="store_true", help="measure only; do not change the library")
     a = ap.parse_args()

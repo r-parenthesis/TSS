@@ -100,7 +100,7 @@ The commands can also be used directly:
 | `show file` | list the results (for each character and formation, the perfect frame and robustness of the current and new plans) |
 | `merge file --rom ... --bios ... [--dry-run] [--chars 3]` | check the results again and merge them into the library (where the agent under development is) |
 | `nominal --rom ... --bios ... [--chars 2,5] [--keys ...] [--jobs N] [--dry-run]` | check the plan the agent picks for each character with the unshifted start (exactly at the plan's waiting position) and stop using plans that fail for that character (`chars`, `chars_even`, `chars_fever` set to 0). 2026-12-11 |
-| `sides --rom ... --bios ... [--chars 1,2] [--keys ...] [--jobs N] [--dry-run]` | measure the successes of plans when the player starts on the same side or the opposite side of the center line (`chars_side`) and write them to the library. The agent uses them to choose plans by the player's side when a formation appears ("Choosing plans by the player's side" in README_start_survey.md). Builds dodge tables and player paths for the plans chosen by side if missing. 2026-12-15 |
+| `sides --rom ... --bios ... [--chars 1,2] [--keys ...] [--jobs N] [--what both\|normal\|slow] [--dry-run]` | measure the successes of plans when the player starts on the same side or the opposite side of the center line (`chars_side`) and write them to the library. The agent uses them to choose plans by the player's side when a formation appears ("Choosing plans by the player's side" in README_start_survey.md). Builds dodge tables and player paths for the plans chosen by side if missing. 2026-12-15. With `--what slow`, the successes with the player right after contact (299 left on the timer, 3 spots on that side) are written to `chars_side_slow` and summarized |
 
 ### Searching plans for each side of the player (--side, 2026-12-15)
 
@@ -153,10 +153,14 @@ For each character and formation with a current plan (by default, formations who
      kept as that character's orb plan (`orb_plans`). The agent looks there first in orb formations, so it normally uses the
      new plan and the previous plan only with an orb at that K. Since 2026-12-12)
    - It is not hit when the detonating shot misses and the player stays at the detonation position (if the current plan is not)
-   - Its successes when started with the player right after formation-zako contact (6 starts, 0-48 frames after the hit; `perfect/hit_states.json`)
-     are not more than `--dmg-tol` (default 2) below the current plan's (since 2026-12-11; in real matches a formation often
-     comes right after the player is hit by a 1P attack). The states right after contact were made per character from hits
-     recorded in MAME (character 0 uses 10's)
+   - Its successes when started with the player right after contact at the plan's waiting position (6 starts) are not more
+     than `--dmg-tol` (default 2) below the current plan's (since 2026-12-11; in real matches a formation often comes right
+     after the player is hit by a 1P attack). **Right after contact** means after touching a formation zako and getting
+     control back from the knock-back and the stun, while movement and shots are slow (player `+$78` = 1; it ends when
+     timer `+$76` = 299 frames reaches 0; "Movement" in `../docs/controls.md`). The player starts with 299 left on the
+     timer (the moment control comes back), from 6 starts shifted by 8 dots sideways and vertically, the waiting
+     position included (since 2026-12-15; before that, the player during the knock-back and the stun was
+     used, from MAME records in `perfect/hit_states.json`)
    `sim` candidates that end early but only lack successes from shifted starts (3 or 6) are also retried, up to `--refine`
    (default 4) per formation, with one firing action at a time shifted by +-2 or +-4 frames or by +-$180 sideways (up to 24 plans
    per candidate).
