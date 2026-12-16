@@ -101,6 +101,31 @@ The commands can also be used directly:
 | `merge file --rom ... --bios ... [--dry-run] [--chars 3]` | check the results again and merge them into the library (where the agent under development is) |
 | `nominal --rom ... --bios ... [--chars 2,5] [--keys ...] [--jobs N] [--dry-run]` | check the plan the agent picks for each character with the unshifted start (exactly at the plan's waiting position) and stop using plans that fail for that character (`chars`, `chars_even`, `chars_fever` set to 0). 2026-12-11 |
 | `sides --rom ... --bios ... [--chars 1,2] [--keys ...] [--jobs N] [--what both\|normal\|slow] [--dry-run]` | measure the successes of plans when the player starts on the same side or the opposite side of the center line (`chars_side`) and write them to the library. The agent uses them to choose plans by the player's side when a formation appears ("Choosing plans by the player's side" in README_start_survey.md). Builds dodge tables and player paths for the plans chosen by side if missing. 2026-12-15. With `--what slow`, the successes with the player right after contact (299 left on the timer, 3 spots on that side) are written to `chars_side_slow` and summarized |
+| `waits --rom ... --bios ... [--chars 1,2] [--keys ...] [--jobs N] [--min-gain 2] [--dry-run]` | for formations whose zako move the same wherever the player is when they appear (`wait_forms`), choose the waiting position of the main plan again for each character and write it to the library (`waits`; "Waiting positions for each character" below). 2026-12-16 |
+
+### Waiting positions for each character (waits, 2026-12-16)
+
+In formations whose zako do not depend on where the player is when they appear (1, 3, 5-11, 15, 17, 19, 20, 23-25, 27-30;
+`wait_forms` in the library), a plan is not tied to its waiting position as long as the zako are shot the same way. `waits`
+chooses the waiting position of the main plans of these formations again for each character.
+
+1. From the current waiting position (`px`, `py`), the successes from 6 starts (shifted by +-8 dots) are counted for the
+   normal player and for the player right after contact (299 left on the timer).
+2. On a grid with X at +-12, 24, 36 dots from the waiting position and Y from $5000 to $8000, the points more than 8 dots
+   away from the waiting position are tried once each, normal and right after contact. Of the points where both succeed,
+   the nearest 8 are checked from the same 6 starts.
+3. If a point has at least as many normal successes and at least `--min-gain` (default 2) more successes right after
+   contact, the point with the most successes right after contact, then the most normal successes, is written to the
+   plan's `waits` (X, Y and successes for each character). If none is found, a value written before is removed.
+4. When `waits` has a value for the character, the agent goes there and waits instead of `px`, `py`. It is not used in
+   formations with equal health, during a fever or when going for a star. `--no-wait-pos` turns it off.
+
+Over all characters, the waiting positions of 1376 of 6240 pairs were chosen again, and the successes from 6 shifted
+starts (of 37440) went from 36845 to 36931 for the normal player and from 14298 to 20490 right after contact. In the MAME
+demo (character 3, the 114 pairs with new waiting positions, without choosing by side or right after contact), perfects
+starting right after contact were 175/203 (27/140 with `--no-wait-pos`) and normal ones 107/115 (104/113).
+
+When plans are replaced by `merge` or other commands, measure `waits` again.
 
 ### Searching plans for each side of the player (--side, 2026-12-15)
 

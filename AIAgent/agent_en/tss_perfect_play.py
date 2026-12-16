@@ -576,11 +576,11 @@ class PerfectPlayer:
                 if pr < self.LURE_NEXT_MIN_P:
                     break
                 for sp in (speed, speed - 1, speed + 1, speed - 2, speed + 2):
-                    key, entry = self.lookup(sc, d, sp, self.next_even(ram, sc, len(sp2) > self.started_n),
-                                             self.orb_k(sc, (ram[S2 + 0x240], ram[S2 + 0x241])),
-                                             self.fever_formation(ram, sc, sp))
+                    ev_, orb_ = self.next_even(ram, sc, len(sp2) > self.started_n), self.orb_k(sc, (ram[S2 + 0x240], ram[S2 + 0x241]))
+                    fev_ = self.fever_formation(ram, sc, sp)
+                    key, entry = self.lookup(sc, d, sp, ev_, orb_, fev_)
                     if entry is not None:
-                        gx, gy = entry.get("px", 0xB400), entry.get("py", 0x5800)
+                        gx, gy = self.wait_pos(entry, ev_, fev_, orb_)
                         if self.parse_key(key, self.lib["speed"])[0] in self.SIDE_RULE:
                             gx = self._side_x(d, gx)
                         return gx, gy, key
@@ -1115,6 +1115,8 @@ class PerfectPlayer:
                     self.side_picks += 1
                     self.slow_picks += slow_ and self.SLOW_SELECT
                     entry = entry2
+            if pos is None and self.WAIT_SELECT:
+                pos = self.wait_pos(entry, self.DEMO_EVEN, fev)
             self._inject(key, entry, ship=pos)
             self.pending_start, self.pending_orb = (key, entry, s.frame), None
             # This state with the writes is plan frame 0 (same as the "first group not out yet" state in a normal match). The input
@@ -1202,7 +1204,7 @@ class PerfectPlayer:
         if orb is not None and not even:
             self.log(f"[perfect] formation {key}: orb formation (K = {orb}: the orb is marked zako #{orb + 1}): "
                      + ("a plan checked with the orb (orb_plans)" if entry.get("orb_k") is not None else "the normal plan, which also succeeds with the orb"))
-        gx, gy = entry.get("px", 0xB400), entry.get("py", 0x5800)
+        gx, gy = self.wait_pos(entry, even, fever, orb)
         dist = max(abs(s.x - gx), abs(s.y - gy)) // DOT
         self.prep_stats.append(dist)
         prepared = self.prep_last[3] if self.prep_last is not None else "-"
@@ -1412,11 +1414,11 @@ class PerfectPlayer:
                 break
             # the expected speed may change at the moment of choosing. If there is no plan for that speed, use the waiting position of a plan at a nearby speed
             for sp in (speed, speed - 1, speed + 1, speed - 2, speed + 2, speed - 3, speed + 3):
-                key, entry = self.lookup(sc, pred["dir"], sp, self.next_even(ram, sc, len(sp2) > self.started_n),
-                                         self.orb_k(sc, (ram[S2 + 0x240], ram[S2 + 0x241])),
-                                         self.fever_formation(ram, sc, sp))
+                ev_, orb_ = self.next_even(ram, sc, len(sp2) > self.started_n), self.orb_k(sc, (ram[S2 + 0x240], ram[S2 + 0x241]))
+                fev_ = self.fever_formation(ram, sc, sp)
+                key, entry = self.lookup(sc, pred["dir"], sp, ev_, orb_, fev_)
                 if entry is not None:
-                    best = (key, entry, pr)
+                    best = (key, entry, pr, ev_, orb_, fev_)
                     break
             if best:
                 break
@@ -1425,8 +1427,8 @@ class PerfectPlayer:
                 self.prep_last = None
             self.prep_why = "low_p" if pred["cands"][0][1] < self.PREP_MIN_P else "no_plan"
             return None
-        key, entry, pr = best
-        gx, gy = entry.get("px", 0xB400), entry.get("py", 0x5800)
+        key, entry, pr, ev_, orb_, fev_ = best
+        gx, gy = self.wait_pos(entry, ev_, fev_, orb_)
         sc_ = self.parse_key(key, self.lib["speed"])[0]
         if sc_ in self.SIDE_RULE:
             gx = self._side_x(pred["dir"], gx)          # restrict the waiting position to the side opposite the formation direction
@@ -1599,6 +1601,21 @@ class PerfectPlayer:
     SLOW_PICK_MIN = 150
     DEMO_SLOW = None           # demo: timer left when the formation appears with the player right after contact (tss_p2_agent.py --perfect-demo-slow)
 
+    # Waiting positions by plan ("waits"; tss_plan_faster.py waits): in formations whose zako do not change with the player's
+    # position, a position to wait at instead of the plan's waiting position (px, py) where normal successes stay the same and
+    # the plan succeeds more often right after contact. By character. Used only before a normal formation (not with even
+    # health, not in fever, no orb), as it was checked as a normal formation. 2026-12-16
+    WAIT_SELECT = True
+
+    def wait_pos(self, entry, even=False, fever=False, orb=None):
+        """Position (x, y) to wait at before the plan: this character's "waits" if any and the formation is normal, otherwise
+        the plan's waiting position"""
+        if self.WAIT_SELECT and not even and not fever and orb is None:
+            w = entry.get("waits", {}).get(str(self.CHAR_ALIAS.get(self.agent_char, self.agent_char)))
+            if w is not None:
+                return w["x"], w["y"]
+        return entry.get("px", 0xB400), entry.get("py", 0x5800)
+
     def side_of(self, x, d):
         """The player's side seen from formation direction d ("same" / "opp"; None within SIDE_CENTER_DOTS of the center line) and the dots from the center line (positive on the opposite side)"""
         off = (x - self.CENTER_X) // DOT if d == 0 else (self.CENTER_X - x) // DOT
@@ -1631,6 +1648,9 @@ class PerfectPlayer:
         if not self.SIDE_SELECT or entry is None or x is None or even or fever:
             return entry, None
         if y is not None and max(abs(x - entry.get("px", 0xB400)), abs(y - max(0x5000, entry.get("py", 0x5800)))) <= self.SIDE_NEAR:
+            return entry, None
+        wx, wy = self.wait_pos(entry, even, fever)
+        if y is not None and max(abs(x - wx), abs(y - max(0x5000, wy))) <= self.SIDE_NEAR:
             return entry, None
         side, off = self.side_of(x, d)
         if side is None:

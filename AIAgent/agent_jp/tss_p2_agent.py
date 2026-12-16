@@ -2485,6 +2485,8 @@ def main():
                          "Y（既定 0x7200）に置いて編隊を出す。手順は実際の対戦と同じく、主な手順と自機の側による選び直しで決める")
     ap.add_argument("--perfect-demo-slow", nargs="?", const=299, type=lambda v: int(v, 0), default=None, metavar="TIMER",
                     help='デモ: 自機を接触直後（移動とショットが遅い間。+$78 = 1）にして編隊を出す。TIMER はタイマー +$76 の残り（既定 299）')
+    ap.add_argument("--no-wait-pos", action="store_true",
+                    help='手順ごとの待つ位置（ライブラリの "waits"。tss_plan_faster.py waits）を使わず、いつも手順の待つ位置で待つ（PerfectPlayer.WAIT_SELECT）')
     ap.add_argument("--no-slow-pick", action="store_true",
                     help='接触直後に編隊が出ても、接触直後の成功数（chars_side_slow）で手順を選び直さない（PerfectPlayer.SLOW_SELECT。ふつうの成功数で選ぶ）')
     ap.add_argument("--no-side-pick", action="store_true",
@@ -2685,6 +2687,7 @@ def main():
         PERFECT.DEMO_FEVER = a.perfect_fever
         PERFECT.SIDE_SELECT = not a.no_side_pick
         PERFECT.SLOW_SELECT = not a.no_slow_pick
+        PERFECT.WAIT_SELECT = not a.no_wait_pos
         PERFECT.DEMO_SLOW = a.perfect_demo_slow
         if a.perfect_demo_side:
             ps = a.perfect_demo_side.split(":")

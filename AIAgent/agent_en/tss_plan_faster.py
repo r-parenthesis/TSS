@@ -67,8 +67,16 @@ BACKUP_DIR = os.path.join(HERE, "perfect", "backup")
 DODGE_PATH = os.path.join(HERE, "perfect", "tss_dodge_profiles.json")
 SLOW_TIMER = 299                   # timer +$76 ($105976) when the player gets into the state right after contact. "Movement" in docs/controls.md. Measured (characters 1, 3).
                                    # The checks right after contact (dmg6, side_slow_n) always start with this much left
+# Choosing other waiting positions (waits): formations whose zako do not move differently with the player's position (checked
+# in the simulator on 2026-12-16 with the player standing still at every 4 dots up to +-44 dots from the center line, comparing
+# the zako). Star-coin formations (32-39) are excluded. Formations 0, 2 and 4 are excluded because a few dots of difference showed
+# up shortly before the player touched a zako
+WAIT_FORMS = (1, 3, 5, 6, 7, 8, 9, 10, 11, 15, 17, 19, 20, 23, 24, 25, 27, 28, 29, 30)
+WAIT_XS = (-36, -24, -12, 0, 12, 24, 36)     # candidate waiting positions: dots from the center line
+WAIT_YS = (0x5000, 0x6000, 0x7000, 0x8000)   # candidate waiting positions: Y
+WAIT_VERIFY = 8                               # number of candidates checked with 6 shifted starts (nearest to the plan's waiting position first)
 FORMAT = "tss-faster-1"
-TOOL_VERSION = "2026-12-15"
+TOOL_VERSION = "2026-12-16"
 CHAR_ALIAS = {0: 10}               # same as tss_perfect_play.PerfectPlayer.CHAR_ALIAS
 SHIFTS = (0, 0x400, -0x400)        # character check ("chars"): 3 starts shifted sideways
 MIN_OK = 2                         # only plans with at least this many successes out of 3 are used (PerfectPlayer.CHAR_MIN_OK)
@@ -291,6 +299,46 @@ class Checker:
         px, py = e.get("px", 0xB400), e.get("py", 0x5800)
         return sum(self.run(sc, d, sp, e, dx=PPc.side_start_x(side, d, dots) - px, dy=y - py, slow=SLOW_TIMER, keep_side=False)[0]
                    for dots, y in PPc.SIDE_STARTS)
+
+    def n6_at(self, sc, d, sp, e, x, y, slow=None):
+        """Successes from 6 shifted starts (tss_human_ref.PERTURB) with the player put at (x, y). slow as in run"""
+        from tss_human_ref import PERTURB
+        dx0, dy0 = x - e.get("px", 0xB400), y - e.get("py", 0x5800)
+        return sum(self.run(sc, d, sp, e, dx=dx0 + dx, dy=dy0 + dy, slow=slow)[0] for dx, dy in PERTURB)
+
+    def wait_search(self, sc, d, sp, e, min_gain):
+        """Look for a position to wait at instead of the plan's waiting position that succeeds more often right after contact
+        (grid WAIT_XS x WAIT_YS). Each grid point is tried once (normal and right after contact); points where both succeed
+        are checked with 6 starts each, nearest to the waiting position first, up to WAIT_VERIFY of them.
+        A point is taken if its normal successes are at least the waiting position's and its successes right after contact are
+        at least min_gain more; the best one by successes right after contact, then normal successes, then nearness.
+        Returns (dict with "px_n6", "px_s6", plus "x", "y", "n6", "s6" if a point was taken, number of runs)"""
+        DOT = self.PP.DOT
+        px, py = e.get("px", 0xB400), max(0x5000, e.get("py", 0x5800))
+        n0, s0 = self.n6_at(sc, d, sp, e, px, py), self.n6_at(sc, d, sp, e, px, py, slow=SLOW_TIMER)
+        out, runs = {"px_n6": n0, "px_s6": s0}, 12
+        if s0 + min_gain > 6:
+            return out, runs
+        cands = []
+        for dots in WAIT_XS:
+            x = 0xB400 + dots * DOT
+            for y in WAIT_YS:
+                dist = max(abs(x - px), abs(y - py))
+                if dist <= 8 * DOT:              # right next to the waiting position (inside the 6 shifted starts)
+                    continue
+                dx, dy = x - e.get("px", 0xB400), y - e.get("py", 0x5800)
+                runs += 2
+                if self.run(sc, d, sp, e, dx=dx, dy=dy)[0] and self.run(sc, d, sp, e, dx=dx, dy=dy, slow=SLOW_TIMER)[0]:
+                    cands.append((dist, x, y))
+        best = None
+        for dist, x, y in sorted(cands)[:WAIT_VERIFY]:
+            n, s = self.n6_at(sc, d, sp, e, x, y), self.n6_at(sc, d, sp, e, x, y, slow=SLOW_TIMER)
+            runs += 12
+            if n >= n0 and s >= s0 + min_gain and (best is None or (s, n) > (best[0], best[1])):
+                best = (s, n, x, y)
+        if best is not None:
+            out.update(x=best[2], y=best[3], n6=best[1], s6=best[0])
+        return out, runs
 
     def side_plan(self, key, d, main, side):
         """The plan the agent uses on that side (the main plan and PerfectPlayer.side_pick)"""
@@ -1456,6 +1504,84 @@ def cmd_sides(a):
         subprocess.run(cmd, check=False)
 
 
+def waits_task(args):
+    """One pair of a character and keys. In WAIT_FORMS formations, look for a position to wait at instead for the plan the agent
+    uses (as a normal formation) (Checker.wait_search). Returns (ch, [(key, plan index, first 60 characters of the note,
+    result of wait_search), ...], number of runs)"""
+    rom, bios, lib_path, ch, keys, min_gain = args
+    chk = _checker(rom, bios, ch, lib_path)
+    lib = chk.lib
+    out, runs = [], 0
+    for key in keys:
+        sc, d, sp = parse_key(key, lib["speed"])
+        if sc not in WAIT_FORMS:
+            continue
+        k_used, e = chk.current(sc, d, sp)
+        if e is None or k_used != key or e.get("star_at") or e.get("hurt_at"):
+            continue
+        i = next(j for j, x in enumerate(lib["plans"][key]) if x is e)
+        r, n = chk.wait_search(sc, d, sp, e, min_gain)
+        runs += n
+        out.append((key, i, e.get("note", "")[:60], r))
+    return ch, out, runs
+
+
+def cmd_waits(a):
+    """In WAIT_FORMS formations, look for positions to wait at instead ("waits") for the plans the agent uses and write them to
+    the library. The agent (PerfectPlayer.wait_pos) waits there before a normal formation (not with even health, not in fever,
+    no orb)"""
+    from concurrent.futures import ProcessPoolExecutor
+    lib = load_lib(a.lib)
+    chars = [int(x) for x in a.chars.split(",")] if a.chars else [c for c in range(1, 13)]
+    keys = a.keys.split(",") if a.keys else sorted(lib["plans"])
+    keys = [k for k in keys if parse_key(k, lib["speed"])[0] in WAIT_FORMS]
+    bios = a.bios or os.path.join(os.path.dirname(a.rom), "neogeo.zip")
+    n_split = max(1, a.jobs) * 2
+    tasks = [(a.rom, bios, a.lib, ch, keys[i::n_split], a.min_gain) for ch in chars for i in range(n_split)]
+    t0 = time.time()
+    res, runs = [], 0
+    with ProcessPoolExecutor(a.jobs, initializer=_init_worker, initargs=(HERE,)) as ex:
+        for j, (ch, out, n) in enumerate(ex.map(waits_task, tasks)):
+            res += [(CHAR_ALIAS.get(ch, ch),) + r for r in out]
+            runs += n
+            if (j + 1) % n_split == 0:
+                c_ = CHAR_ALIAS.get(ch, ch)
+                print(f"character {ch}: checked {sum(1 for r in res if r[0] == c_)} plans ({time.time() - t0:.0f} s)", flush=True)
+    print(f"{len(res)} pairs, {runs} runs ({time.time() - t0:.0f} s)")
+    tot = [0, 0, 0, 0]       # normal and right after contact at the waiting position, then at the chosen position (or the waiting position)
+    found = 0
+    for c, key, i, note, r in res:
+        e = lib["plans"][key][i]
+        assert e.get("note", "")[:60] == note
+        w = e.setdefault("waits", {})
+        tot[0] += r["px_n6"]
+        tot[1] += r["px_s6"]
+        if "x" in r:
+            w[str(c)] = r
+            found += 1
+            tot[2] += r["n6"]
+            tot[3] += r["s6"]
+        else:
+            w.pop(str(c), None)
+            tot[2] += r["px_n6"]
+            tot[3] += r["px_s6"]
+        if not w:
+            e.pop("waits")
+    n6 = 6 * len(res)
+    print(f"pairs with another waiting position {found}/{len(res)}. Successes from 6 shifted starts (out of {n6}): "
+          f"normal {tot[0]} -> {tot[2]}, right after contact {tot[1]} -> {tot[3]}")
+    lib["wait_forms"] = list(WAIT_FORMS)
+    if a.dry_run:
+        return
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    bak = os.path.join(BACKUP_DIR, f"tss_perfect_lib_{stamp}.json")
+    shutil.copyfile(a.lib, bak)
+    with open(a.lib, "w", encoding="utf-8") as f:
+        json.dump(lib, f, ensure_ascii=False)
+    print(f"-> {a.lib} (backup: {bak})")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--lib", default=LIB_PATH, help="plan library (default perfect/tss_perfect_lib.json)")
@@ -1520,8 +1646,17 @@ def main():
     sd.add_argument("--what", choices=("both", "normal", "slow"), default="both", help='"normal": normal player (chars_side), "slow": player right after contact (chars_side_slow), "both": both')
     sd.add_argument("--dodge", default=DODGE_PATH)
     sd.add_argument("--dry-run", action="store_true", help="measure only; do not change the library")
+    wt = sub.add_parser("waits", help="in formations whose zako do not change with the player's position, look for waiting positions that succeed more often right after contact (waits) and write them")
+    wt.add_argument("--rom", required=True)
+    wt.add_argument("--bios", default=None)
+    wt.add_argument("--chars", default=None, help="character numbers (comma-separated; default 1-12; 0 uses the results of 10)")
+    wt.add_argument("--keys", default=None, help="keys of the formations (comma-separated; all WAIT_FORMS if omitted)")
+    wt.add_argument("--jobs", type=int, default=1)
+    wt.add_argument("--min-gain", type=int, default=2, help="take only positions whose successes right after contact (6 starts) are at least this much more than the waiting position's (default 2)")
+    wt.add_argument("--dry-run", action="store_true", help="check only; do not change the library")
     a = ap.parse_args()
-    {"search": cmd_search, "show": cmd_show, "merge": cmd_merge, "nominal": cmd_nominal, "sides": cmd_sides}[a.cmd](a)
+    {"search": cmd_search, "show": cmd_show, "merge": cmd_merge, "nominal": cmd_nominal, "sides": cmd_sides,
+     "waits": cmd_waits}[a.cmd](a)
 
 
 if __name__ == "__main__":

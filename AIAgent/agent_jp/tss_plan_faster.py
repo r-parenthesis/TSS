@@ -61,8 +61,15 @@ BACKUP_DIR = os.path.join(HERE, "perfect", "backup")
 DODGE_PATH = os.path.join(HERE, "perfect", "tss_dodge_profiles.json")
 SLOW_TIMER = 299                   # 接触直後になったときのタイマー +$76（$105976）。docs/controls.md の「移動」。実測（キャラクター 1・3）。
                                    # 接触直後の確かめ（dmg6・side_slow_n）は、いつもこの残りで始める
+# 待つ位置の選び直し（waits）: 自機の位置でザコの動きが変わらない編隊（2026-12-16 にシミュレーターで、自機を正中線から ±44 ドット
+# まで 4 ドットおきに止めて置き、ザコの動きを比べた）。星コインの編隊（32〜39）は除く。編隊 0・2・4 は、自機がザコに当たる少し前に
+# 数ドットの違いが出たので除いた
+WAIT_FORMS = (1, 3, 5, 6, 7, 8, 9, 10, 11, 15, 17, 19, 20, 23, 24, 25, 27, 28, 29, 30)
+WAIT_XS = (-36, -24, -12, 0, 12, 24, 36)     # 待つ位置の候補: 正中線からのドット
+WAIT_YS = (0x5000, 0x6000, 0x7000, 0x8000)   # 待つ位置の候補: Y
+WAIT_VERIFY = 8                               # 開始を 6 通りずらして確かめる候補の数（手順の待つ位置に近い順）
 FORMAT = "tss-faster-1"
-TOOL_VERSION = "2026-12-15"
+TOOL_VERSION = "2026-12-16"
 CHAR_ALIAS = {0: 10}               # tss_perfect_play.PerfectPlayer.CHAR_ALIAS と同じ
 SHIFTS = (0, 0x400, -0x400)        # キャラクターの確認（"chars"）: 開始を横にずらした 3 通り
 MIN_OK = 2                         # 3 通りのうち、これ以上成功した手順だけを使う（PerfectPlayer.CHAR_MIN_OK）
@@ -281,6 +288,44 @@ class Checker:
         px, py = e.get("px", 0xB400), e.get("py", 0x5800)
         return sum(self.run(sc, d, sp, e, dx=PPc.side_start_x(side, d, dots) - px, dy=y - py, slow=SLOW_TIMER, keep_side=False)[0]
                    for dots, y in PPc.SIDE_STARTS)
+
+    def n6_at(self, sc, d, sp, e, x, y, slow=None):
+        """自機を (x, y) に置き、開始を 6 通りにずらして（tss_human_ref.PERTURB）始めたときの成功数。slow は run と同じ"""
+        from tss_human_ref import PERTURB
+        dx0, dy0 = x - e.get("px", 0xB400), y - e.get("py", 0x5800)
+        return sum(self.run(sc, d, sp, e, dx=dx0 + dx, dy=dy0 + dy, slow=slow)[0] for dx, dy in PERTURB)
+
+    def wait_search(self, sc, d, sp, e, min_gain):
+        """手順の待つ位置の代わりに待つと、接触直後によく成功する位置を探す（WAIT_XS × WAIT_YS の格子）。
+        格子の点から 1 回ずつ（ふつう・接触直後）試し、両方成功した点を、待つ位置に近い順に WAIT_VERIFY 個まで 6 通りずつ確かめる。
+        採るのは、ふつうの成功が待つ位置以上で、接触直後の成功が待つ位置より min_gain 以上多い点のうち、接触直後・ふつう・近さの順に
+        いちばんよいもの。戻り値 ({"px_n6", "px_s6"} と、採った点があれば "x", "y", "n6", "s6" を足した dict, 試した回数)"""
+        DOT = self.PP.DOT
+        px, py = e.get("px", 0xB400), max(0x5000, e.get("py", 0x5800))
+        n0, s0 = self.n6_at(sc, d, sp, e, px, py), self.n6_at(sc, d, sp, e, px, py, slow=SLOW_TIMER)
+        out, runs = {"px_n6": n0, "px_s6": s0}, 12
+        if s0 + min_gain > 6:
+            return out, runs
+        cands = []
+        for dots in WAIT_XS:
+            x = 0xB400 + dots * DOT
+            for y in WAIT_YS:
+                dist = max(abs(x - px), abs(y - py))
+                if dist <= 8 * DOT:              # 待つ位置のすぐ近く（6 通りのずらしの中）
+                    continue
+                dx, dy = x - e.get("px", 0xB400), y - e.get("py", 0x5800)
+                runs += 2
+                if self.run(sc, d, sp, e, dx=dx, dy=dy)[0] and self.run(sc, d, sp, e, dx=dx, dy=dy, slow=SLOW_TIMER)[0]:
+                    cands.append((dist, x, y))
+        best = None
+        for dist, x, y in sorted(cands)[:WAIT_VERIFY]:
+            n, s = self.n6_at(sc, d, sp, e, x, y), self.n6_at(sc, d, sp, e, x, y, slow=SLOW_TIMER)
+            runs += 12
+            if n >= n0 and s >= s0 + min_gain and (best is None or (s, n) > (best[0], best[1])):
+                best = (s, n, x, y)
+        if best is not None:
+            out.update(x=best[2], y=best[3], n6=best[1], s6=best[0])
+        return out, runs
 
     def side_plan(self, key, d, main, side):
         """その側でエージェントが使う手順（主な手順と PerfectPlayer.side_pick）"""
@@ -1439,6 +1484,82 @@ def cmd_sides(a):
         subprocess.run(cmd, check=False)
 
 
+def waits_task(args):
+    """1 つのキャラクターとキーの組。WAIT_FORMS の編隊で、エージェントが使う手順（通常の編隊として）に、代わりに待つ位置を探す
+    （Checker.wait_search）。戻り値 (ch, [(キー, 手順の番号, note の先頭 60 文字, wait_search の結果), ...], 試した回数)"""
+    rom, bios, lib_path, ch, keys, min_gain = args
+    chk = _checker(rom, bios, ch, lib_path)
+    lib = chk.lib
+    out, runs = [], 0
+    for key in keys:
+        sc, d, sp = parse_key(key, lib["speed"])
+        if sc not in WAIT_FORMS:
+            continue
+        k_used, e = chk.current(sc, d, sp)
+        if e is None or k_used != key or e.get("star_at") or e.get("hurt_at"):
+            continue
+        i = next(j for j, x in enumerate(lib["plans"][key]) if x is e)
+        r, n = chk.wait_search(sc, d, sp, e, min_gain)
+        runs += n
+        out.append((key, i, e.get("note", "")[:60], r))
+    return ch, out, runs
+
+
+def cmd_waits(a):
+    """WAIT_FORMS の編隊で、エージェントが使う手順に、代わりに待つ位置（"waits"）を探してライブラリに書く。
+    エージェント（PerfectPlayer.wait_pos）は、通常の編隊（体力がそろう編隊・フィーバー中・オーブ入りでない）の前に、そこで待つ"""
+    from concurrent.futures import ProcessPoolExecutor
+    lib = load_lib(a.lib)
+    chars = [int(x) for x in a.chars.split(",")] if a.chars else [c for c in range(1, 13)]
+    keys = a.keys.split(",") if a.keys else sorted(lib["plans"])
+    keys = [k for k in keys if parse_key(k, lib["speed"])[0] in WAIT_FORMS]
+    bios = a.bios or os.path.join(os.path.dirname(a.rom), "neogeo.zip")
+    n_split = max(1, a.jobs) * 2
+    tasks = [(a.rom, bios, a.lib, ch, keys[i::n_split], a.min_gain) for ch in chars for i in range(n_split)]
+    t0 = time.time()
+    res, runs = [], 0
+    with ProcessPoolExecutor(a.jobs, initializer=_init_worker, initargs=(HERE,)) as ex:
+        for j, (ch, out, n) in enumerate(ex.map(waits_task, tasks)):
+            res += [(CHAR_ALIAS.get(ch, ch),) + r for r in out]
+            runs += n
+            if (j + 1) % n_split == 0:
+                c_ = CHAR_ALIAS.get(ch, ch)
+                print(f"キャラクター {ch}: 手順 {sum(1 for r in res if r[0] == c_)} 個を調べた（{time.time() - t0:.0f} 秒）", flush=True)
+    print(f"{len(res)} 組・{runs} 回（{time.time() - t0:.0f} 秒）")
+    tot = [0, 0, 0, 0]       # 待つ位置での ふつう・接触直後、選んだ位置（なければ待つ位置）での ふつう・接触直後
+    found = 0
+    for c, key, i, note, r in res:
+        e = lib["plans"][key][i]
+        assert e.get("note", "")[:60] == note
+        w = e.setdefault("waits", {})
+        tot[0] += r["px_n6"]
+        tot[1] += r["px_s6"]
+        if "x" in r:
+            w[str(c)] = r
+            found += 1
+            tot[2] += r["n6"]
+            tot[3] += r["s6"]
+        else:
+            w.pop(str(c), None)
+            tot[2] += r["px_n6"]
+            tot[3] += r["px_s6"]
+        if not w:
+            e.pop("waits")
+    n6 = 6 * len(res)
+    print(f"待つ位置を選び直した組 {found}/{len(res)}。開始を 6 通りずらした成功（{n6} 回のうち）: "
+          f"ふつう {tot[0]} → {tot[2]}、接触直後 {tot[1]} → {tot[3]}")
+    lib["wait_forms"] = list(WAIT_FORMS)
+    if a.dry_run:
+        return
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    bak = os.path.join(BACKUP_DIR, f"tss_perfect_lib_{stamp}.json")
+    shutil.copyfile(a.lib, bak)
+    with open(a.lib, "w", encoding="utf-8") as f:
+        json.dump(lib, f, ensure_ascii=False)
+    print(f"-> {a.lib}（バックアップ: {bak}）")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--lib", default=LIB_PATH, help="手順のライブラリ（既定 perfect/tss_perfect_lib.json）")
@@ -1503,8 +1624,17 @@ def main():
     sd.add_argument("--what", choices=("both", "normal", "slow"), default="both", help='"normal" はふつうの自機（chars_side）、"slow" は接触直後の自機（chars_side_slow）、"both" は両方')
     sd.add_argument("--dodge", default=DODGE_PATH)
     sd.add_argument("--dry-run", action="store_true", help="測るだけで、ライブラリは変えない")
+    wt = sub.add_parser("waits", help="自機の位置でザコの動きが変わらない編隊で、接触直後によく成功する待つ位置（waits）を探して書く")
+    wt.add_argument("--rom", required=True)
+    wt.add_argument("--bios", default=None)
+    wt.add_argument("--chars", default=None, help="キャラクター番号（カンマ区切り。既定 1〜12。0 は 10 の結果を使う）")
+    wt.add_argument("--keys", default=None, help="調べる編隊のキー（カンマ区切り。省略すると WAIT_FORMS のすべて）")
+    wt.add_argument("--jobs", type=int, default=1)
+    wt.add_argument("--min-gain", type=int, default=2, help="接触直後の成功（6 通り）が待つ位置よりこれだけ多い位置だけ採る（既定 2）")
+    wt.add_argument("--dry-run", action="store_true", help="調べるだけで、ライブラリは変えない")
     a = ap.parse_args()
-    {"search": cmd_search, "show": cmd_show, "merge": cmd_merge, "nominal": cmd_nominal, "sides": cmd_sides}[a.cmd](a)
+    {"search": cmd_search, "show": cmd_show, "merge": cmd_merge, "nominal": cmd_nominal, "sides": cmd_sides,
+     "waits": cmd_waits}[a.cmd](a)
 
 
 if __name__ == "__main__":

@@ -2501,6 +2501,8 @@ def main():
                          "chosen as in real matches: the main plan and the choice by the player's side")
     ap.add_argument("--perfect-demo-slow", nargs="?", const=299, type=lambda v: int(v, 0), default=None, metavar="TIMER",
                     help='demo: start formations with the player right after contact (movement and shots slow, +$78 = 1). TIMER is the time left on timer +$76 (default 299)')
+    ap.add_argument("--no-wait-pos", action="store_true",
+                    help='do not use the waiting positions by plan (library "waits"; tss_plan_faster.py waits); always wait at the plan\'s waiting position (PerfectPlayer.WAIT_SELECT)')
     ap.add_argument("--no-slow-pick", action="store_true",
                     help='do not choose plans by the successes right after contact (chars_side_slow) when a formation appears right after contact (PerfectPlayer.SLOW_SELECT; the normal successes are used)')
     ap.add_argument("--no-side-pick", action="store_true",
@@ -2703,6 +2705,7 @@ def main():
         PERFECT.DEMO_FEVER = a.perfect_fever
         PERFECT.SIDE_SELECT = not a.no_side_pick
         PERFECT.SLOW_SELECT = not a.no_slow_pick
+        PERFECT.WAIT_SELECT = not a.no_wait_pos
         PERFECT.DEMO_SLOW = a.perfect_demo_slow
         if a.perfect_demo_side:
             ps = a.perfect_demo_side.split(":")

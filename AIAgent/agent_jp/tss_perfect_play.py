@@ -573,11 +573,11 @@ class PerfectPlayer:
                 if pr < self.LURE_NEXT_MIN_P:
                     break
                 for sp in (speed, speed - 1, speed + 1, speed - 2, speed + 2):
-                    key, entry = self.lookup(sc, d, sp, self.next_even(ram, sc, len(sp2) > self.started_n),
-                                             self.orb_k(sc, (ram[S2 + 0x240], ram[S2 + 0x241])),
-                                             self.fever_formation(ram, sc, sp))
+                    ev_, orb_ = self.next_even(ram, sc, len(sp2) > self.started_n), self.orb_k(sc, (ram[S2 + 0x240], ram[S2 + 0x241]))
+                    fev_ = self.fever_formation(ram, sc, sp)
+                    key, entry = self.lookup(sc, d, sp, ev_, orb_, fev_)
                     if entry is not None:
-                        gx, gy = entry.get("px", 0xB400), entry.get("py", 0x5800)
+                        gx, gy = self.wait_pos(entry, ev_, fev_, orb_)
                         if self.parse_key(key, self.lib["speed"])[0] in self.SIDE_RULE:
                             gx = self._side_x(d, gx)
                         return gx, gy, key
@@ -1109,6 +1109,8 @@ class PerfectPlayer:
                     self.side_picks += 1
                     self.slow_picks += slow_ and self.SLOW_SELECT
                     entry = entry2
+            if pos is None and self.WAIT_SELECT:
+                pos = self.wait_pos(entry, self.DEMO_EVEN, fev)
             self._inject(key, entry, ship=pos)
             self.pending_start, self.pending_orb = (key, entry, s.frame), None
             # 書き込んだこの局面が手順の 0 フレーム目（通常の対戦の「1 組目がまだ出ていない」局面と同じ）。ここで返す入力は、
@@ -1195,7 +1197,7 @@ class PerfectPlayer:
         if orb is not None and not even:
             self.log(f"[perfect] formation {key}: orb formation (K = {orb}: the orb is marked zako #{orb + 1}): "
                      + ("a plan checked with the orb (orb_plans)" if entry.get("orb_k") is not None else "the normal plan, which also succeeds with the orb"))
-        gx, gy = entry.get("px", 0xB400), entry.get("py", 0x5800)
+        gx, gy = self.wait_pos(entry, even, fever, orb)
         dist = max(abs(s.x - gx), abs(s.y - gy)) // DOT
         self.prep_stats.append(dist)
         prepared = self.prep_last[3] if self.prep_last is not None else "-"
@@ -1401,11 +1403,11 @@ class PerfectPlayer:
                 break
             # 速さの見込みは、選ぶ瞬間に変わることがある。その速さの手順がなければ、近い速さの手順の待機位置を使う
             for sp in (speed, speed - 1, speed + 1, speed - 2, speed + 2, speed - 3, speed + 3):
-                key, entry = self.lookup(sc, pred["dir"], sp, self.next_even(ram, sc, len(sp2) > self.started_n),
-                                         self.orb_k(sc, (ram[S2 + 0x240], ram[S2 + 0x241])),
-                                         self.fever_formation(ram, sc, sp))
+                ev_, orb_ = self.next_even(ram, sc, len(sp2) > self.started_n), self.orb_k(sc, (ram[S2 + 0x240], ram[S2 + 0x241]))
+                fev_ = self.fever_formation(ram, sc, sp)
+                key, entry = self.lookup(sc, pred["dir"], sp, ev_, orb_, fev_)
                 if entry is not None:
-                    best = (key, entry, pr)
+                    best = (key, entry, pr, ev_, orb_, fev_)
                     break
             if best:
                 break
@@ -1414,8 +1416,8 @@ class PerfectPlayer:
                 self.prep_last = None
             self.prep_why = "low_p" if pred["cands"][0][1] < self.PREP_MIN_P else "no_plan"
             return None
-        key, entry, pr = best
-        gx, gy = entry.get("px", 0xB400), entry.get("py", 0x5800)
+        key, entry, pr, ev_, orb_, fev_ = best
+        gx, gy = self.wait_pos(entry, ev_, fev_, orb_)
         sc_ = self.parse_key(key, self.lib["speed"])[0]
         if sc_ in self.SIDE_RULE:
             gx = self._side_x(pred["dir"], gx)          # 待機位置を、編隊の向きと逆側に限る
@@ -1586,6 +1588,19 @@ class PerfectPlayer:
     SLOW_PICK_MIN = 150
     DEMO_SLOW = None           # デモ: 自機を接触直後にして編隊を出すときの、タイマーの残り（tss_p2_agent.py --perfect-demo-slow）
 
+    # 手順ごとの待つ位置（"waits"。tss_plan_faster.py waits）: 自機の位置でザコの動きが変わらない編隊で、手順の待つ位置
+    # （px, py）の代わりに待つと、ふつうの成功は変わらず、接触直後によく成功する位置。キャラクターごと。通常の編隊（体力がそろう
+    # 編隊・フィーバー中・オーブ入りでない）の前だけ使う（その位置は通常の編隊として確かめてある）。2026-12-16
+    WAIT_SELECT = True
+
+    def wait_pos(self, entry, even=False, fever=False, orb=None):
+        """手順の前に待つ位置 (x, y)。このキャラクターの "waits" があり、通常の編隊ならそこ。なければ手順の待つ位置"""
+        if self.WAIT_SELECT and not even and not fever and orb is None:
+            w = entry.get("waits", {}).get(str(self.CHAR_ALIAS.get(self.agent_char, self.agent_char)))
+            if w is not None:
+                return w["x"], w["y"]
+        return entry.get("px", 0xB400), entry.get("py", 0x5800)
+
     def side_of(self, x, d):
         """編隊の向き d から見た自機の側 ("same" / "opp"、正中線から SIDE_CENTER_DOTS 以内は None) と、正中線からのドット（反対側が正）"""
         off = (x - self.CENTER_X) // DOT if d == 0 else (self.CENTER_X - x) // DOT
@@ -1616,6 +1631,9 @@ class PerfectPlayer:
         if not self.SIDE_SELECT or entry is None or x is None or even or fever:
             return entry, None
         if y is not None and max(abs(x - entry.get("px", 0xB400)), abs(y - max(0x5000, entry.get("py", 0x5800)))) <= self.SIDE_NEAR:
+            return entry, None
+        wx, wy = self.wait_pos(entry, even, fever)
+        if y is not None and max(abs(x - wx), abs(y - max(0x5000, wy))) <= self.SIDE_NEAR:
             return entry, None
         side, off = self.side_of(x, d)
         if side is None:
