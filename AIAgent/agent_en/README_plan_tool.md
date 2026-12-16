@@ -101,7 +101,7 @@ The commands can also be used directly:
 | `merge file --rom ... --bios ... [--dry-run] [--chars 3]` | check the results again and merge them into the library (where the agent under development is) |
 | `nominal --rom ... --bios ... [--chars 2,5] [--keys ...] [--jobs N] [--dry-run]` | check the plan the agent picks for each character with the unshifted start (exactly at the plan's waiting position) and stop using plans that fail for that character (`chars`, `chars_even`, `chars_fever` set to 0). 2026-12-11 |
 | `sides --rom ... --bios ... [--chars 1,2] [--keys ...] [--jobs N] [--what both\|normal\|slow] [--dry-run]` | measure the successes of plans when the player starts on the same side or the opposite side of the center line (`chars_side`) and write them to the library. The agent uses them to choose plans by the player's side when a formation appears ("Choosing plans by the player's side" in README_start_survey.md). Builds dodge tables and player paths for the plans chosen by side if missing. 2026-12-15. With `--what slow`, the successes with the player right after contact (299 left on the timer, 3 spots on that side) are written to `chars_side_slow` and summarized |
-| `waits --rom ... --bios ... [--chars 1,2] [--keys ...] [--jobs N] [--min-gain 2] [--dry-run]` | for formations whose zako move the same wherever the player is when they appear (`wait_forms`), choose the waiting position of the main plan again for each character and write it to the library (`waits`; "Waiting positions for each character" below). 2026-12-16 |
+| `waits --rom ... --bios ... [--chars 1,2] [--keys ...] [--jobs N] [--min-gain 2] [--no-path] [--dry-run]` | for formations whose zako move the same wherever the player is when they appear (`wait_forms`), choose the waiting position and control (as the plan says / by hit frames) of the main plan again for each character and write them to the library (`waits`; "Waiting positions for each character" below). 2026-12-16 |
 
 ### Waiting positions for each character (waits, 2026-12-16)
 
@@ -117,13 +117,38 @@ chooses the waiting position of the main plans of these formations again for eac
 3. If a point has at least as many normal successes and at least `--min-gain` (default 2) more successes right after
    contact, the point with the most successes right after contact, then the most normal successes, is written to the
    plan's `waits` (X, Y and successes for each character). If none is found, a value written before is removed.
-4. When `waits` has a value for the character, the agent goes there and waits instead of `px`, `py`. It is not used in
-   formations with equal health, during a fever or when going for a star. `--no-wait-pos` turns it off.
+4. Control by hit frames (below) is also measured from the same 6 starts at the waiting position and taken if it succeeds
+   more often than the grid points under the same conditions (the grid point if equal). `path` and `shots` are written to
+   `waits`; X and Y are the waiting position. `--no-path` skips this comparison.
+5. When `waits` has a value for the character, the agent goes there and waits instead of `px`, `py`. With `path`, it moves
+   with control by hit frames instead of the plan. Neither is used in formations with equal health, during a fever or when
+   going for a star. `--no-wait-pos` turns both off; `--no-path-ctl` turns off only control by hit frames.
 
-Over all characters, the waiting positions of 1376 of 6240 pairs were chosen again, and the successes from 6 shifted
-starts (of 37440) went from 36845 to 36931 for the normal player and from 14298 to 20490 right after contact. In the MAME
-demo (character 3, the 114 pairs with new waiting positions, without choosing by side or right after contact), perfects
-starting right after contact were 175/203 (27/140 with `--no-wait-pos`) and normal ones 107/115 (104/113).
+Control by hit frames (`tss_perfect.PathController`):
+
+- The player's position at each frame when the plan is followed from its waiting position (the path, written in `path` as
+  runs of moves) and the frame and height where each shot hit (`shots` = [frame fired, frame hit, height]) are recorded. A
+  shot that touches a zako stops there and disappears a few frames later, so the stop is taken as the hit (shot objects
+  $105B00, $105C00).
+- A shot is fired at the frame when, from the current height at the current shot speed ($2C0 normally, $240 right after
+  contact), it reaches that height at the recorded hit frame. When lower than the path, it fires earlier and follows the
+  path that much ahead. From 6 frames before a shot, it goes straight to that shot's X (right after contact the player is
+  also slower: $D0 -> $A0).
+- Started from the waiting position without contact, it moves the same as the plan (same hit frames).
+- A form that does not fix the firing height (always firing from the current height) was also tried, but as there can be at
+  most 2 shots, plans that fire several shots in a row while moving up gave no shot when fired from lower, so it was not
+  usable.
+
+Over all characters, the waiting positions of 1376 of 6240 pairs were chosen again (the version without control by hit
+frames), and the successes from 6 shifted starts (of 37440) went from 36845 to 36931 for the normal player and from 14298 to
+20490 right after contact. In the MAME demo (character 3, the 114 pairs with new waiting positions, without choosing by side or
+right after contact), perfects starting right after contact were 175/203 (27/140 with `--no-wait-pos`) and normal ones
+107/115 (104/113).
+
+Comparing control by hit frames too, 1864 pairs were chosen again (564 of them with control by hit frames): normal 36845 ->
+36948, right after contact 14298 -> 23092. In the MAME demo (character 3, the 67 pairs that took control by hit frames),
+perfects starting right after contact were 100/152 (6/100 with `--no-path-ctl`) and normal ones 88/97 (95/100; most of the
+difference came from the first formation of a demo or right after being hit. A demo of only 3/0@20 gave 23/23).
 
 When plans are replaced by `merge` or other commands, measure `waits` again.
 

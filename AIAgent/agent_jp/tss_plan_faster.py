@@ -180,10 +180,13 @@ class Checker:
         self._full = {}
         self.rom, self.bios = rom, bios
 
-    def run(self, sc, d, sp, e, dx=0, dy=0, late=False, even=False, fever=False, orb=None, slow=None, keep_side=True):
+    def run(self, sc, d, sp, e, dx=0, dy=0, late=False, even=False, fever=False, orb=None, slow=None, keep_side=True,
+            path=None, record=False):
         """戻り値 (パーフェクトで被弾なしか, 終わったフレーム)。slow: 接触直後（移動とショットが遅い間）の自機で始めるときの、
         タイマー +$76 の残り（SLOW_TIMER）。keep_side: ずらした開始が、自機の X で動きが分かれる編隊で別の動きにならないように
-        寄せる（tss_perfect.start_x）。自機をその側に置いて測る側ごとの成功数では False"""
+        寄せる（tss_perfect.start_x）。自機をその側に置いて測る側ごとの成功数では False。
+        path: 手順の代わりに、その道とショット（{"path", "shots"}。path_record）の PathController で動かす。
+        record: 自機の道とショットを記録する（self.last_rec に tss_perfect.ShotRecorder）"""
         PP, P, env, h = self.PP, self.P, self.env, self.h
         px = P.start_x(sc, d, e.get("px", 0xB400), dx) if keep_side else e.get("px", 0xB400) + dx
         ram = env.start_script(h.base.ram, sc, d, px=px, py=max(0x5000, e.get("py", 0x5800) + dy),
@@ -197,7 +200,10 @@ class Checker:
             ram = bytes(r)
         regs = h.base.regs
         life0 = ram[0xD014]
-        ctl = PP.make_controller(e, self.sim, demo=False, robust=True)
+        if path is not None:
+            ctl = P.PathController(self.sim, path["path"], path["shots"], avoid=e.get("avoid", False))
+        else:
+            ctl = PP.make_controller(e, self.sim, demo=False, robust=True)
         ns = types.SimpleNamespace(zorder=[], zorder_seen=set(), st_used=set(), SHOT_CHECK=True, agent_char=self.ch,
                                    cur_even=even, cur_fever=fever and not even, cur_orb=orb is not None and not even,
                                    log=lambda m: None)
@@ -217,6 +223,8 @@ class Checker:
                 ctl.frame = 1
             ns.zorder = [z[0] for z in P.Env.zako(ram)]
             ns.zorder_seen = set(ns.zorder)
+        if record:
+            inp = self.last_rec = P.ShotRecorder(sim, inp)
         ok, n, c, t = env.run_to_end(ram, regs, max_frames=900, chunk=3, p2_input=inp)
         self.last_star = star[0]
         hurt = bytes(sim.u.mem_read(0x10D014, 1))[0] < life0
@@ -289,17 +297,29 @@ class Checker:
         return sum(self.run(sc, d, sp, e, dx=PPc.side_start_x(side, d, dots) - px, dy=y - py, slow=SLOW_TIMER, keep_side=False)[0]
                    for dots, y in PPc.SIDE_STARTS)
 
-    def n6_at(self, sc, d, sp, e, x, y, slow=None):
-        """自機を (x, y) に置き、開始を 6 通りにずらして（tss_human_ref.PERTURB）始めたときの成功数。slow は run と同じ"""
+    def n6_at(self, sc, d, sp, e, x, y, slow=None, path=None):
+        """自機を (x, y) に置き、開始を 6 通りにずらして（tss_human_ref.PERTURB）始めたときの成功数。slow・path は run と同じ"""
         from tss_human_ref import PERTURB
         dx0, dy0 = x - e.get("px", 0xB400), y - e.get("py", 0x5800)
-        return sum(self.run(sc, d, sp, e, dx=dx0 + dx, dy=dy0 + dy, slow=slow)[0] for dx, dy in PERTURB)
+        return sum(self.run(sc, d, sp, e, dx=dx0 + dx, dy=dy0 + dy, slow=slow, path=path)[0] for dx, dy in PERTURB)
 
-    def wait_search(self, sc, d, sp, e, min_gain):
+    def path_record(self, sc, d, sp, e):
+        """手順を待つ位置から（ずらさずに）動かしたときの自機の道と、各ショットが当たったフレーム・高さ（PathController 用）。
+        失敗するなら None"""
+        ok, _ = self.run(sc, d, sp, e, record=True)
+        if not ok:
+            return None
+        rec = self.last_rec
+        pts = rec.pts
+        return {"path": {"x": pts[0][0], "y": pts[0][1], "runs": self.P.path_runs(pts)}, "shots": rec.finish()}
+
+    def wait_search(self, sc, d, sp, e, min_gain, use_path=True):
         """手順の待つ位置の代わりに待つと、接触直後によく成功する位置を探す（WAIT_XS × WAIT_YS の格子）。
         格子の点から 1 回ずつ（ふつう・接触直後）試し、両方成功した点を、待つ位置に近い順に WAIT_VERIFY 個まで 6 通りずつ確かめる。
         採るのは、ふつうの成功が待つ位置以上で、接触直後の成功が待つ位置より min_gain 以上多い点のうち、接触直後・ふつう・近さの順に
-        いちばんよいもの。戻り値 ({"px_n6", "px_s6"} と、採った点があれば "x", "y", "n6", "s6" を足した dict, 試した回数)"""
+        いちばんよいもの。use_path なら、待つ位置で PathController（当たるフレーム・高さを基準に撃つ）に替えたものも同じ条件で比べ、
+        いちばんよければそれを採る（"path", "shots" を足す。x, y は待つ位置）。
+        戻り値 ({"px_n6", "px_s6"} と、採った点があれば "x", "y", "n6", "s6" を足した dict, 試した回数)"""
         DOT = self.PP.DOT
         px, py = e.get("px", 0xB400), max(0x5000, e.get("py", 0x5800))
         n0, s0 = self.n6_at(sc, d, sp, e, px, py), self.n6_at(sc, d, sp, e, px, py, slow=SLOW_TIMER)
@@ -323,6 +343,16 @@ class Checker:
             runs += 12
             if n >= n0 and s >= s0 + min_gain and (best is None or (s, n) > (best[0], best[1])):
                 best = (s, n, x, y)
+        if use_path:
+            rec = self.path_record(sc, d, sp, e)
+            runs += 1
+            if rec is not None:
+                n, s = self.n6_at(sc, d, sp, e, px, py, path=rec), self.n6_at(sc, d, sp, e, px, py, slow=SLOW_TIMER, path=rec)
+                runs += 12
+                # 待つ位置の格子の点と同じ成功数なら、格子の点（元の手順のまま）を採る
+                if n >= n0 and s >= s0 + min_gain and (best is None or (s, n) > (best[0], best[1])):
+                    out.update(x=px, y=py, n6=n, s6=s, path=rec["path"], shots=rec["shots"])
+                    return out, runs
         if best is not None:
             out.update(x=best[2], y=best[3], n6=best[1], s6=best[0])
         return out, runs
@@ -1487,7 +1517,7 @@ def cmd_sides(a):
 def waits_task(args):
     """1 つのキャラクターとキーの組。WAIT_FORMS の編隊で、エージェントが使う手順（通常の編隊として）に、代わりに待つ位置を探す
     （Checker.wait_search）。戻り値 (ch, [(キー, 手順の番号, note の先頭 60 文字, wait_search の結果), ...], 試した回数)"""
-    rom, bios, lib_path, ch, keys, min_gain = args
+    rom, bios, lib_path, ch, keys, min_gain, use_path = args
     chk = _checker(rom, bios, ch, lib_path)
     lib = chk.lib
     out, runs = [], 0
@@ -1499,7 +1529,7 @@ def waits_task(args):
         if e is None or k_used != key or e.get("star_at") or e.get("hurt_at"):
             continue
         i = next(j for j, x in enumerate(lib["plans"][key]) if x is e)
-        r, n = chk.wait_search(sc, d, sp, e, min_gain)
+        r, n = chk.wait_search(sc, d, sp, e, min_gain, use_path)
         runs += n
         out.append((key, i, e.get("note", "")[:60], r))
     return ch, out, runs
@@ -1507,7 +1537,8 @@ def waits_task(args):
 
 def cmd_waits(a):
     """WAIT_FORMS の編隊で、エージェントが使う手順に、代わりに待つ位置（"waits"）を探してライブラリに書く。
-    エージェント（PerfectPlayer.wait_pos）は、通常の編隊（体力がそろう編隊・フィーバー中・オーブ入りでない）の前に、そこで待つ"""
+    エージェント（PerfectPlayer.wait_pos）は、通常の編隊（体力がそろう編隊・フィーバー中・オーブ入りでない）の前に、そこで待つ。
+    当たるフレーム基準の操作を採った組（"path"）では、手順の待つ位置で待ち、その操作（tss_perfect.PathController）で動く"""
     from concurrent.futures import ProcessPoolExecutor
     lib = load_lib(a.lib)
     chars = [int(x) for x in a.chars.split(",")] if a.chars else [c for c in range(1, 13)]
@@ -1515,7 +1546,7 @@ def cmd_waits(a):
     keys = [k for k in keys if parse_key(k, lib["speed"])[0] in WAIT_FORMS]
     bios = a.bios or os.path.join(os.path.dirname(a.rom), "neogeo.zip")
     n_split = max(1, a.jobs) * 2
-    tasks = [(a.rom, bios, a.lib, ch, keys[i::n_split], a.min_gain) for ch in chars for i in range(n_split)]
+    tasks = [(a.rom, bios, a.lib, ch, keys[i::n_split], a.min_gain, not a.no_path) for ch in chars for i in range(n_split)]
     t0 = time.time()
     res, runs = [], 0
     with ProcessPoolExecutor(a.jobs, initializer=_init_worker, initargs=(HERE,)) as ex:
@@ -1527,7 +1558,7 @@ def cmd_waits(a):
                 print(f"キャラクター {ch}: 手順 {sum(1 for r in res if r[0] == c_)} 個を調べた（{time.time() - t0:.0f} 秒）", flush=True)
     print(f"{len(res)} 組・{runs} 回（{time.time() - t0:.0f} 秒）")
     tot = [0, 0, 0, 0]       # 待つ位置での ふつう・接触直後、選んだ位置（なければ待つ位置）での ふつう・接触直後
-    found = 0
+    found = paths = 0
     for c, key, i, note, r in res:
         e = lib["plans"][key][i]
         assert e.get("note", "")[:60] == note
@@ -1537,6 +1568,7 @@ def cmd_waits(a):
         if "x" in r:
             w[str(c)] = r
             found += 1
+            paths += "path" in r
             tot[2] += r["n6"]
             tot[3] += r["s6"]
         else:
@@ -1546,7 +1578,8 @@ def cmd_waits(a):
         if not w:
             e.pop("waits")
     n6 = 6 * len(res)
-    print(f"待つ位置を選び直した組 {found}/{len(res)}。開始を 6 通りずらした成功（{n6} 回のうち）: "
+    print(f"待つ位置・操作を選び直した組 {found}/{len(res)}（うち当たるフレーム基準の操作 {paths}）。"
+          f"開始を 6 通りずらした成功（{n6} 回のうち）: "
           f"ふつう {tot[0]} → {tot[2]}、接触直後 {tot[1]} → {tot[3]}")
     lib["wait_forms"] = list(WAIT_FORMS)
     if a.dry_run:
@@ -1631,6 +1664,8 @@ def main():
     wt.add_argument("--keys", default=None, help="調べる編隊のキー（カンマ区切り。省略すると WAIT_FORMS のすべて）")
     wt.add_argument("--jobs", type=int, default=1)
     wt.add_argument("--min-gain", type=int, default=2, help="接触直後の成功（6 通り）が待つ位置よりこれだけ多い位置だけ採る（既定 2）")
+    wt.add_argument("--no-path", action="store_true",
+                    help="当たるフレーム基準の操作（PathController）は比べず、待つ位置だけを選ぶ（2026-12-16 の最初の版と同じ）")
     wt.add_argument("--dry-run", action="store_true", help="調べるだけで、ライブラリは変えない")
     a = ap.parse_args()
     {"search": cmd_search, "show": cmd_show, "merge": cmd_merge, "nominal": cmd_nominal, "sides": cmd_sides,

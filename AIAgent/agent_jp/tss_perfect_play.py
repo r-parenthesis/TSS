@@ -713,7 +713,7 @@ class PerfectPlayer:
         return (lc + frame - self.cap_frame) & 0xFFFF
 
     def _start(self, key, entry, frame, ram, now=None, orb=None):
-        ctl = make_controller(entry, self.shim, demo=self.demo, robust=True)
+        ctl = self.make_ctl(entry, self.shim)
         self.active = [key, entry, ctl, frame, ram[BONUS], ram[LIFE]]
         # この局面が手順の何フレーム目か（now - frame。0 か 1）から、手順の 0 フレーム目のゲームの処理の回数を求める
         lc = self._logic(ram, now if now is not None else frame)
@@ -1111,6 +1111,9 @@ class PerfectPlayer:
                     entry = entry2
             if pos is None and self.WAIT_SELECT:
                 pos = self.wait_pos(entry, self.DEMO_EVEN, fev)
+            self.set_path(entry, self.DEMO_EVEN, fev)
+            if self.path_for is not None:
+                self.log(f"[perfect] formation {key}: hit-frame control (PathController)")
             self._inject(key, entry, ship=pos)
             self.pending_start, self.pending_orb = (key, entry, s.frame), None
             # 書き込んだこの局面が手順の 0 フレーム目（通常の対戦の「1 組目がまだ出ていない」局面と同じ）。ここで返す入力は、
@@ -1198,6 +1201,9 @@ class PerfectPlayer:
             self.log(f"[perfect] formation {key}: orb formation (K = {orb}: the orb is marked zako #{orb + 1}): "
                      + ("a plan checked with the orb (orb_plans)" if entry.get("orb_k") is not None else "the normal plan, which also succeeds with the orb"))
         gx, gy = self.wait_pos(entry, even, fever, orb)
+        self.set_path(entry, even, fever, orb)
+        if self.path_for is not None:
+            self.log(f"[perfect] formation {key}: hit-frame control (PathController)")
         dist = max(abs(s.x - gx), abs(s.y - gy)) // DOT
         self.prep_stats.append(dist)
         prepared = self.prep_last[3] if self.prep_last is not None else "-"
@@ -1592,14 +1598,37 @@ class PerfectPlayer:
     # （px, py）の代わりに待つと、ふつうの成功は変わらず、接触直後によく成功する位置。キャラクターごと。通常の編隊（体力がそろう
     # 編隊・フィーバー中・オーブ入りでない）の前だけ使う（その位置は通常の編隊として確かめてある）。2026-12-16
     WAIT_SELECT = True
+    # "waits" に当たるフレーム基準の操作（"path"・"shots"。tss_perfect.PathController）があれば、手順の代わりにそれで動く。
+    # 手順の待つ位置から接触せずに始めれば元の手順と同じに動き、接触直後（移動とショットが遅い）や待つ位置からずれた開始でも、
+    # 各ショットが当たるフレームをそろえる。2026-12-16
+    PATH_SELECT = True
+
+    def _wait_rec(self, entry, even=False, fever=False, orb=None):
+        if self.WAIT_SELECT and not even and not fever and orb is None:
+            w = entry.get("waits", {}).get(str(self.CHAR_ALIAS.get(self.agent_char, self.agent_char)))
+            if w is not None and (self.PATH_SELECT or "path" not in w):
+                return w
+        return None
 
     def wait_pos(self, entry, even=False, fever=False, orb=None):
         """手順の前に待つ位置 (x, y)。このキャラクターの "waits" があり、通常の編隊ならそこ。なければ手順の待つ位置"""
-        if self.WAIT_SELECT and not even and not fever and orb is None:
-            w = entry.get("waits", {}).get(str(self.CHAR_ALIAS.get(self.agent_char, self.agent_char)))
-            if w is not None:
-                return w["x"], w["y"]
+        w = self._wait_rec(entry, even, fever, orb)
+        if w is not None:
+            return w["x"], w["y"]
         return entry.get("px", 0xB400), entry.get("py", 0x5800)
+
+    def set_path(self, entry, even=False, fever=False, orb=None):
+        """これから始める手順 entry に、当たるフレーム基準の操作を使うか決める（make_ctl が見る）"""
+        w = self._wait_rec(entry, even, fever, orb)
+        self.path_for = (entry, w) if w is not None and "path" in w else None
+
+    def make_ctl(self, entry, sim):
+        """手順のコントローラー。set_path で決めた手順なら PathController"""
+        pf = getattr(self, "path_for", None)
+        if pf is not None and pf[0] is entry:
+            return P.PathController(sim, pf[1]["path"], pf[1]["shots"], entry.get("star_at") if self.demo else None,
+                                    avoid=entry.get("avoid", False))
+        return make_controller(entry, sim, demo=self.demo, robust=True)
 
     def side_of(self, x, d):
         """編隊の向き d から見た自機の側 ("same" / "opp"、正中線から SIDE_CENTER_DOTS 以内は None) と、正中線からのドット（反対側が正）"""
@@ -1711,6 +1740,7 @@ class PerfectPlayer:
             if entry is None:
                 self.log(f"[perfect] menu: no usable plan for {key} with orb {orb} (BLOK {sc} SPEED {sp} L-R {d})")
                 return None
+            self.set_path(entry, False, False, k)
             self._inject(key, entry, even=False, orb=k)
             self.pending_start, self.pending_orb = (key, entry, s.frame), k
             b0 = self._pre_start(entry)
@@ -1736,6 +1766,7 @@ class PerfectPlayer:
                 return None
         entry = plans[self.fails.get(key, 0) % len(plans)]
         # ゲームも 2P 側に同じ編隊を入れるが（待っているとき）、手順を作ったときと同じ始まりにするため、こちらで出し直す
+        self.set_path(entry, even, fever)
         self._inject(key, entry, even=even)
         self.pending_start, self.pending_orb = (key, entry, s.frame), None
         b0 = self._pre_start(entry)
@@ -1750,7 +1781,7 @@ class PerfectPlayer:
         self.pre_ctl = None
         if self.PLAN_LEAD <= 0:
             return 0
-        self.pre_ctl = make_controller(entry, self.shim, demo=self.demo, robust=True)
+        self.pre_ctl = self.make_ctl(entry, self.shim)
         # 書き込んだ後の局面（自機の位置など）で入力を決める。届いた RAM は書き込む前のもので、自機は前の位置にいる
         ram0 = self.shim.ram
         r = bytearray(ram0)

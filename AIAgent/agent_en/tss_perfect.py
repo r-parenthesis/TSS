@@ -1023,6 +1023,147 @@ class TimedController(PlanController):
         self.prev_fire = bool(bits & 16)
         return bits
 
+SHOT_OBJS = (0x105B00, 0x105C00)  # 2P normal shot objects
+SLOW_SHOT_VY = 0x240              # shot speed right after contact (player +$78 = 1; normally SHOT_VY = $2C0. Movement $D0 -> $A0)
+
+
+def path_runs(pts):
+    """Turn the player's position at each frame [(x, y), ...] into runs of the same move [[dx, dy, frames], ...]"""
+    out = []
+    for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+        d = [x1 - x0, y1 - y0]
+        if out and out[-1][:2] == d:
+            out[-1][2] += 1
+        else:
+            out.append(d + [1])
+    return out
+
+
+def path_points(x, y, runs):
+    """The inverse of path_runs. Returns (xs, ys): the player's positions from frame 1"""
+    xs, ys = [x], [y]
+    for dx, dy, n in runs:
+        for _ in range(n):
+            x += dx
+            y += dy
+            xs.append(x)
+            ys.append(y)
+    return xs, ys
+
+
+class ShotRecorder:
+    """Wraps an input function fn and records the player's position at each frame and the frame and height where each shot hit
+    (for PathController). A shot that touches a zako stops there and disappears a few frames later. The last height before it
+    stopped and the frame after it are taken as the hit. For a shot that missed, the height and the frame after it before it
+    disappeared (also when the same slot was used for the next shot). Fire inputs that gave no shot (2 at most) are not counted.
+    shots = [[frame fired, frame hit, height], ...]"""
+
+    def __init__(self, sim, fn):
+        self.sim, self.fn, self.t = sim, fn, 0
+        self.pts, self.pend, self.live, self.shots = [], [], {}, []
+
+    def _end(self, a):
+        f, ly, lt, stop = self.live.pop(a)
+        lt, ly = stop or (lt, ly)
+        self.shots.append([f, lt + 1, ly])
+
+    def __call__(self, x):
+        self.t += 1
+        t = self.t
+        py, px = struct.unpack(">HH", bytes(self.sim.u.mem_read(0x105900, 4)))
+        self.pts.append((px, py))
+        for a in SHOT_OBJS:
+            b = bytes(self.sim.u.mem_read(a, 0x2A))
+            on, y = b[0x28] != 0, struct.unpack(">H", b[0:2])[0]
+            L = self.live.get(a)
+            if L is not None and (not on or y < L[1]):
+                self._end(a)
+                L = None
+            if on and L is None:
+                fs = [f for f in self.pend if 1 <= t - f <= 2]     # a shot appears 1 or 2 frames after the fire input
+                if fs:
+                    self.pend = [g for g in self.pend if g > fs[-1]]
+                    self.live[a] = [fs[-1], y, t, None]
+            elif on and L[3] is None:
+                if y == L[1]:
+                    L[3] = (L[2], L[1])        # stopped: it touched in the previous frame
+                else:
+                    L[1], L[2] = y, t
+        bits = self.fn(x)
+        if bits & 16:
+            self.pend.append(t)
+        return bits
+
+    def finish(self):
+        for a in list(self.live):
+            self._end(a)
+        self.shots.sort()
+        return self.shots
+
+
+class PathController(PlanController):
+    """Control by the player's path (the position at each frame when the plan is followed from its waiting position) and the
+    frame h and height yh where each shot hit (ShotRecorder). A shot is fired at the frame when, from the current height cy at
+    the current shot speed v (slower right after contact), it reaches yh at h: h - 1 - (yh - cy) / v. When the player is
+    lower (or slower) than the path, it fires earlier and follows the path that much ahead (the shift assumes the current gap from
+    the path's height stays until the shot). From APPROACH frames before the expected shot, it goes straight to that shot's X,
+    and fires within FIRE_TOL of that X, or WAIT_X frames after the expected frame. Started from the waiting position without
+    contact, it moves the same as the plan. Used only in formations whose zako move the same wherever the player is
+    (tss_plan_faster.WAIT_FORMS). 2026-12-16"""
+
+    APPROACH = 6
+    FIRE_TOL = 0x180
+    WAIT_X = 2
+    LATE = 2
+
+    def __init__(self, sim, path, shots, star_at=None, frame0=0, avoid=False):
+        super().__init__(sim, [], None, star_at, frame0, tol=0xD0, avoid=avoid, ytol=0x68)
+        self.xs, self.ys = path_points(path["x"], path["y"], path["runs"])
+        self.shots = sorted([list(s_) for s_ in shots])
+        self.done = set()
+        self.fired_log = []
+
+    def _at(self, t):
+        i = min(max(t, 1), len(self.xs)) - 1
+        return self.xs[i], self.ys[i]
+
+    def __call__(self, _t):
+        self.frame += 1
+        t = self.frame
+        if self.star_at is not None and t == self.star_at:
+            self.sim.u.mem_write(0x100000 + S2 + 0x510, b"\x01")
+        m = bytes(self.sim.u.mem_read(0x105900, 0x80))
+        py, px = struct.unpack(">HH", m[0:4])
+        v = SLOW_SHOT_VY if m[0x78] == 1 else SHOT_VY
+        cur = None
+        for i, (f, h, yh) in enumerate(self.shots):
+            if i in self.done:
+                continue
+            tf = h - 1 - (yh - py) / v
+            if t > tf + self.WAIT_X + self.LATE:
+                self.done.add(i)          # too late
+                continue
+            cur = (i, tf, f, h, yh)
+            break
+        sp, gx = 0, None
+        if cur is not None:
+            i, tf, f, h, yh = cur
+            fx, fy = self._at(f)
+            ypred = py + fy - self._at(t)[1]
+            sp = int(round(f - (h - 1 - (yh - ypred) / v)))
+            if tf - t <= self.APPROACH:
+                gx = fx
+        nx, ny = self._at(t + sp + 1)
+        bits = self._move_bits(t, px, py, nx if gx is None else gx, ny)
+        if (cur is not None and t >= cur[1] - 0.5 and not self.prev_fire
+                and (abs(px - self._at(cur[2])[0]) <= self.FIRE_TOL or t >= cur[1] + self.WAIT_X)):
+            bits |= 16
+            self.done.add(cur[0])
+            self.fired_log.append((t, cur[0]))
+        self.prev_fire = bool(bits & 16)
+        return bits
+
+
 def _zstate(sim):
     """2P's zako {slot: (x, y, hp, bubble)}"""
     blk = bytes(sim.u.mem_read(0x100000 + P2F, 30 * 0x100))

@@ -1017,6 +1017,144 @@ class TimedController(PlanController):
         self.prev_fire = bool(bits & 16)
         return bits
 
+SHOT_OBJS = (0x105B00, 0x105C00)  # 2P の通常のショットの物体
+SLOW_SHOT_VY = 0x240              # 接触直後（自機の +$78 = 1）のショットの速さ（ふつうは SHOT_VY = $2C0。移動は $D0 → $A0）
+
+
+def path_runs(pts):
+    """1 フレームごとの自機の位置 [(x, y), ...] を、同じ移動の連なり [[dx, dy, フレーム数], ...] にする"""
+    out = []
+    for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+        d = [x1 - x0, y1 - y0]
+        if out and out[-1][:2] == d:
+            out[-1][2] += 1
+        else:
+            out.append(d + [1])
+    return out
+
+
+def path_points(x, y, runs):
+    """path_runs の逆。戻り値 (xs, ys): 1 フレーム目からの自機の位置"""
+    xs, ys = [x], [y]
+    for dx, dy, n in runs:
+        for _ in range(n):
+            x += dx
+            y += dy
+            xs.append(x)
+            ys.append(y)
+    return xs, ys
+
+
+class ShotRecorder:
+    """入力の関数 fn を包み、毎フレームの自機の位置と、撃ったショットが当たったフレーム・高さを記録する（PathController 用）。
+    ショットはザコに触れるとその場で止まり、何フレームか後に消える。止まる前の最後の高さと、そのフレームの次を「当たった」とする。
+    外れたショットは、消えたとき（同じ枠が次のショットに使われたときも）の前の高さとフレームの次。
+    撃ってもショットが出なかった（2 発まで）ものは数えない。shots = [[撃ったフレーム, 当たったフレーム, 高さ], ...]"""
+
+    def __init__(self, sim, fn):
+        self.sim, self.fn, self.t = sim, fn, 0
+        self.pts, self.pend, self.live, self.shots = [], [], {}, []
+
+    def _end(self, a):
+        f, ly, lt, stop = self.live.pop(a)
+        lt, ly = stop or (lt, ly)
+        self.shots.append([f, lt + 1, ly])
+
+    def __call__(self, x):
+        self.t += 1
+        t = self.t
+        py, px = struct.unpack(">HH", bytes(self.sim.u.mem_read(0x105900, 4)))
+        self.pts.append((px, py))
+        for a in SHOT_OBJS:
+            b = bytes(self.sim.u.mem_read(a, 0x2A))
+            on, y = b[0x28] != 0, struct.unpack(">H", b[0:2])[0]
+            L = self.live.get(a)
+            if L is not None and (not on or y < L[1]):
+                self._end(a)
+                L = None
+            if on and L is None:
+                fs = [f for f in self.pend if 1 <= t - f <= 2]     # ショットは撃った次か次の次のフレームに出る
+                if fs:
+                    self.pend = [g for g in self.pend if g > fs[-1]]
+                    self.live[a] = [fs[-1], y, t, None]
+            elif on and L[3] is None:
+                if y == L[1]:
+                    L[3] = (L[2], L[1])        # 止まった: 前のフレームで触れた
+                else:
+                    L[1], L[2] = y, t
+        bits = self.fn(x)
+        if bits & 16:
+            self.pend.append(t)
+        return bits
+
+    def finish(self):
+        for a in list(self.live):
+            self._end(a)
+        self.shots.sort()
+        return self.shots
+
+
+class PathController(PlanController):
+    """自機の道（手順の待つ位置から手順どおりに動いたときの、1 フレームごとの位置）と、各ショットが当たったフレーム h・高さ yh
+    （ShotRecorder）で動く操作。撃つのは、今の高さ cy と今のショットの速さ v（接触直後は遅い）から、h に yh へ届くフレーム
+    h - 1 - (yh - cy) / v。道より低い（遅い）ときは早く撃ち、そのぶん道を先へずらして追う（ずらしは、今の道の高さとのずれが撃つ
+    ときまで変わらないと見込んで求める）。撃つ見込みの APPROACH フレーム前からは、そのショットを撃つ X へまっすぐ向かい、撃つ X
+    から FIRE_TOL 以内か、見込みを WAIT_X フレーム過ぎたら撃つ。待つ位置から始めて接触していなければ、元の手順と同じに動く。
+    自機の位置でザコの動きが変わらない編隊（tss_plan_faster.WAIT_FORMS）だけで使う。2026-12-16"""
+
+    APPROACH = 6
+    FIRE_TOL = 0x180
+    WAIT_X = 2
+    LATE = 2
+
+    def __init__(self, sim, path, shots, star_at=None, frame0=0, avoid=False):
+        super().__init__(sim, [], None, star_at, frame0, tol=0xD0, avoid=avoid, ytol=0x68)
+        self.xs, self.ys = path_points(path["x"], path["y"], path["runs"])
+        self.shots = sorted([list(s_) for s_ in shots])
+        self.done = set()
+        self.fired_log = []
+
+    def _at(self, t):
+        i = min(max(t, 1), len(self.xs)) - 1
+        return self.xs[i], self.ys[i]
+
+    def __call__(self, _t):
+        self.frame += 1
+        t = self.frame
+        if self.star_at is not None and t == self.star_at:
+            self.sim.u.mem_write(0x100000 + S2 + 0x510, b"\x01")
+        m = bytes(self.sim.u.mem_read(0x105900, 0x80))
+        py, px = struct.unpack(">HH", m[0:4])
+        v = SLOW_SHOT_VY if m[0x78] == 1 else SHOT_VY
+        cur = None
+        for i, (f, h, yh) in enumerate(self.shots):
+            if i in self.done:
+                continue
+            tf = h - 1 - (yh - py) / v
+            if t > tf + self.WAIT_X + self.LATE:
+                self.done.add(i)          # 間に合わなかった
+                continue
+            cur = (i, tf, f, h, yh)
+            break
+        sp, gx = 0, None
+        if cur is not None:
+            i, tf, f, h, yh = cur
+            fx, fy = self._at(f)
+            ypred = py + fy - self._at(t)[1]
+            sp = int(round(f - (h - 1 - (yh - ypred) / v)))
+            if tf - t <= self.APPROACH:
+                gx = fx
+        nx, ny = self._at(t + sp + 1)
+        bits = self._move_bits(t, px, py, nx if gx is None else gx, ny)
+        if (cur is not None and t >= cur[1] - 0.5 and not self.prev_fire
+                and (abs(px - self._at(cur[2])[0]) <= self.FIRE_TOL or t >= cur[1] + self.WAIT_X)):
+            bits |= 16
+            self.done.add(cur[0])
+            self.fired_log.append((t, cur[0]))
+        self.prev_fire = bool(bits & 16)
+        return bits
+
+
 def _zstate(sim):
     """2P のザコ {枠: (x, y, 体力, 泡)}"""
     blk = bytes(sim.u.mem_read(0x100000 + P2F, 30 * 0x100))

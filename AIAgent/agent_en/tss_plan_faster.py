@@ -188,11 +188,14 @@ class Checker:
         self._full = {}
         self.rom, self.bios = rom, bios
 
-    def run(self, sc, d, sp, e, dx=0, dy=0, late=False, even=False, fever=False, orb=None, slow=None, keep_side=True):
+    def run(self, sc, d, sp, e, dx=0, dy=0, late=False, even=False, fever=False, orb=None, slow=None, keep_side=True,
+            path=None, record=False):
         """Returns (perfect without being hit, frame where it ended). slow: start with the player right after contact (while
         movement and shots are slow), with this much left on timer +$76 (SLOW_TIMER). keep_side: move a shifted start so that a
         formation that changes with the player's X does not change (tss_perfect.start_x). False for the counts by side, which put
-        the player on that side on purpose"""
+        the player on that side on purpose.
+        path: instead of the plan, move with PathController on that path and those shots ({"path", "shots"}; path_record).
+        record: record the player's path and the shots (tss_perfect.ShotRecorder in self.last_rec)"""
         PP, P, env, h = self.PP, self.P, self.env, self.h
         px = P.start_x(sc, d, e.get("px", 0xB400), dx) if keep_side else e.get("px", 0xB400) + dx
         ram = env.start_script(h.base.ram, sc, d, px=px, py=max(0x5000, e.get("py", 0x5800) + dy),
@@ -207,7 +210,10 @@ class Checker:
             ram = bytes(r)
         regs = h.base.regs
         life0 = ram[0xD014]
-        ctl = PP.make_controller(e, self.sim, demo=False, robust=True)
+        if path is not None:
+            ctl = P.PathController(self.sim, path["path"], path["shots"], avoid=e.get("avoid", False))
+        else:
+            ctl = PP.make_controller(e, self.sim, demo=False, robust=True)
         ns = types.SimpleNamespace(zorder=[], zorder_seen=set(), st_used=set(), SHOT_CHECK=True, agent_char=self.ch,
                                    cur_even=even, cur_fever=fever and not even, cur_orb=orb is not None and not even,
                                    log=lambda m: None)
@@ -227,6 +233,8 @@ class Checker:
                 ctl.frame = 1
             ns.zorder = [z[0] for z in P.Env.zako(ram)]
             ns.zorder_seen = set(ns.zorder)
+        if record:
+            inp = self.last_rec = P.ShotRecorder(sim, inp)
         ok, n, c, t = env.run_to_end(ram, regs, max_frames=900, chunk=3, p2_input=inp)
         self.last_star = star[0]
         hurt = bytes(sim.u.mem_read(0x10D014, 1))[0] < life0
@@ -300,18 +308,30 @@ class Checker:
         return sum(self.run(sc, d, sp, e, dx=PPc.side_start_x(side, d, dots) - px, dy=y - py, slow=SLOW_TIMER, keep_side=False)[0]
                    for dots, y in PPc.SIDE_STARTS)
 
-    def n6_at(self, sc, d, sp, e, x, y, slow=None):
-        """Successes from 6 shifted starts (tss_human_ref.PERTURB) with the player put at (x, y). slow as in run"""
+    def n6_at(self, sc, d, sp, e, x, y, slow=None, path=None):
+        """Successes from 6 shifted starts (tss_human_ref.PERTURB) with the player put at (x, y). slow and path as in run"""
         from tss_human_ref import PERTURB
         dx0, dy0 = x - e.get("px", 0xB400), y - e.get("py", 0x5800)
-        return sum(self.run(sc, d, sp, e, dx=dx0 + dx, dy=dy0 + dy, slow=slow)[0] for dx, dy in PERTURB)
+        return sum(self.run(sc, d, sp, e, dx=dx0 + dx, dy=dy0 + dy, slow=slow, path=path)[0] for dx, dy in PERTURB)
 
-    def wait_search(self, sc, d, sp, e, min_gain):
+    def path_record(self, sc, d, sp, e):
+        """The player's path when the plan is followed from its waiting position (no shift), and the frame and height where
+        each shot hit (for PathController). None if it fails"""
+        ok, _ = self.run(sc, d, sp, e, record=True)
+        if not ok:
+            return None
+        rec = self.last_rec
+        pts = rec.pts
+        return {"path": {"x": pts[0][0], "y": pts[0][1], "runs": self.P.path_runs(pts)}, "shots": rec.finish()}
+
+    def wait_search(self, sc, d, sp, e, min_gain, use_path=True):
         """Look for a position to wait at instead of the plan's waiting position that succeeds more often right after contact
         (grid WAIT_XS x WAIT_YS). Each grid point is tried once (normal and right after contact); points where both succeed
         are checked with 6 starts each, nearest to the waiting position first, up to WAIT_VERIFY of them.
         A point is taken if its normal successes are at least the waiting position's and its successes right after contact are
         at least min_gain more; the best one by successes right after contact, then normal successes, then nearness.
+        With use_path, PathController (firing by the hit frame and height) at the waiting position is compared with the same
+        conditions, and taken if it is the best ("path" and "shots" are added; x, y are the waiting position).
         Returns (dict with "px_n6", "px_s6", plus "x", "y", "n6", "s6" if a point was taken, number of runs)"""
         DOT = self.PP.DOT
         px, py = e.get("px", 0xB400), max(0x5000, e.get("py", 0x5800))
@@ -336,6 +356,16 @@ class Checker:
             runs += 12
             if n >= n0 and s >= s0 + min_gain and (best is None or (s, n) > (best[0], best[1])):
                 best = (s, n, x, y)
+        if use_path:
+            rec = self.path_record(sc, d, sp, e)
+            runs += 1
+            if rec is not None:
+                n, s = self.n6_at(sc, d, sp, e, px, py, path=rec), self.n6_at(sc, d, sp, e, px, py, slow=SLOW_TIMER, path=rec)
+                runs += 12
+                # with the same successes as a grid point, take the grid point (the plan as it is)
+                if n >= n0 and s >= s0 + min_gain and (best is None or (s, n) > (best[0], best[1])):
+                    out.update(x=px, y=py, n6=n, s6=s, path=rec["path"], shots=rec["shots"])
+                    return out, runs
         if best is not None:
             out.update(x=best[2], y=best[3], n6=best[1], s6=best[0])
         return out, runs
@@ -1508,7 +1538,7 @@ def waits_task(args):
     """One pair of a character and keys. In WAIT_FORMS formations, look for a position to wait at instead for the plan the agent
     uses (as a normal formation) (Checker.wait_search). Returns (ch, [(key, plan index, first 60 characters of the note,
     result of wait_search), ...], number of runs)"""
-    rom, bios, lib_path, ch, keys, min_gain = args
+    rom, bios, lib_path, ch, keys, min_gain, use_path = args
     chk = _checker(rom, bios, ch, lib_path)
     lib = chk.lib
     out, runs = [], 0
@@ -1520,7 +1550,7 @@ def waits_task(args):
         if e is None or k_used != key or e.get("star_at") or e.get("hurt_at"):
             continue
         i = next(j for j, x in enumerate(lib["plans"][key]) if x is e)
-        r, n = chk.wait_search(sc, d, sp, e, min_gain)
+        r, n = chk.wait_search(sc, d, sp, e, min_gain, use_path)
         runs += n
         out.append((key, i, e.get("note", "")[:60], r))
     return ch, out, runs
@@ -1529,7 +1559,8 @@ def waits_task(args):
 def cmd_waits(a):
     """In WAIT_FORMS formations, look for positions to wait at instead ("waits") for the plans the agent uses and write them to
     the library. The agent (PerfectPlayer.wait_pos) waits there before a normal formation (not with even health, not in fever,
-    no orb)"""
+    no orb). For pairs where control by hit frames was taken ("path"), it waits at the plan's waiting position and moves with
+    that control (tss_perfect.PathController)"""
     from concurrent.futures import ProcessPoolExecutor
     lib = load_lib(a.lib)
     chars = [int(x) for x in a.chars.split(",")] if a.chars else [c for c in range(1, 13)]
@@ -1537,7 +1568,7 @@ def cmd_waits(a):
     keys = [k for k in keys if parse_key(k, lib["speed"])[0] in WAIT_FORMS]
     bios = a.bios or os.path.join(os.path.dirname(a.rom), "neogeo.zip")
     n_split = max(1, a.jobs) * 2
-    tasks = [(a.rom, bios, a.lib, ch, keys[i::n_split], a.min_gain) for ch in chars for i in range(n_split)]
+    tasks = [(a.rom, bios, a.lib, ch, keys[i::n_split], a.min_gain, not a.no_path) for ch in chars for i in range(n_split)]
     t0 = time.time()
     res, runs = [], 0
     with ProcessPoolExecutor(a.jobs, initializer=_init_worker, initargs=(HERE,)) as ex:
@@ -1549,7 +1580,7 @@ def cmd_waits(a):
                 print(f"character {ch}: checked {sum(1 for r in res if r[0] == c_)} plans ({time.time() - t0:.0f} s)", flush=True)
     print(f"{len(res)} pairs, {runs} runs ({time.time() - t0:.0f} s)")
     tot = [0, 0, 0, 0]       # normal and right after contact at the waiting position, then at the chosen position (or the waiting position)
-    found = 0
+    found = paths = 0
     for c, key, i, note, r in res:
         e = lib["plans"][key][i]
         assert e.get("note", "")[:60] == note
@@ -1559,6 +1590,7 @@ def cmd_waits(a):
         if "x" in r:
             w[str(c)] = r
             found += 1
+            paths += "path" in r
             tot[2] += r["n6"]
             tot[3] += r["s6"]
         else:
@@ -1568,7 +1600,8 @@ def cmd_waits(a):
         if not w:
             e.pop("waits")
     n6 = 6 * len(res)
-    print(f"pairs with another waiting position {found}/{len(res)}. Successes from 6 shifted starts (out of {n6}): "
+    print(f"pairs with another waiting position or control {found}/{len(res)} (control by hit frames: {paths}). "
+          f"Successes from 6 shifted starts (out of {n6}): "
           f"normal {tot[0]} -> {tot[2]}, right after contact {tot[1]} -> {tot[3]}")
     lib["wait_forms"] = list(WAIT_FORMS)
     if a.dry_run:
@@ -1653,6 +1686,8 @@ def main():
     wt.add_argument("--keys", default=None, help="keys of the formations (comma-separated; all WAIT_FORMS if omitted)")
     wt.add_argument("--jobs", type=int, default=1)
     wt.add_argument("--min-gain", type=int, default=2, help="take only positions whose successes right after contact (6 starts) are at least this much more than the waiting position's (default 2)")
+    wt.add_argument("--no-path", action="store_true",
+                    help="do not compare control by hit frames (PathController); choose waiting positions only (as in the first version of 2026-12-16)")
     wt.add_argument("--dry-run", action="store_true", help="check only; do not change the library")
     a = ap.parse_args()
     {"search": cmd_search, "show": cmd_show, "merge": cmd_merge, "nominal": cmd_nominal, "sides": cmd_sides,

@@ -716,7 +716,7 @@ class PerfectPlayer:
         return (lc + frame - self.cap_frame) & 0xFFFF
 
     def _start(self, key, entry, frame, ram, now=None, orb=None):
-        ctl = make_controller(entry, self.shim, demo=self.demo, robust=True)
+        ctl = self.make_ctl(entry, self.shim)
         self.active = [key, entry, ctl, frame, ram[BONUS], ram[LIFE]]
         # from which plan frame this state is (now - frame; 0 or 1), compute the game logic count at plan frame 0
         lc = self._logic(ram, now if now is not None else frame)
@@ -1117,6 +1117,9 @@ class PerfectPlayer:
                     entry = entry2
             if pos is None and self.WAIT_SELECT:
                 pos = self.wait_pos(entry, self.DEMO_EVEN, fev)
+            self.set_path(entry, self.DEMO_EVEN, fev)
+            if self.path_for is not None:
+                self.log(f"[perfect] formation {key}: hit-frame control (PathController)")
             self._inject(key, entry, ship=pos)
             self.pending_start, self.pending_orb = (key, entry, s.frame), None
             # This state with the writes is plan frame 0 (same as the "first group not out yet" state in a normal match). The input
@@ -1205,6 +1208,9 @@ class PerfectPlayer:
             self.log(f"[perfect] formation {key}: orb formation (K = {orb}: the orb is marked zako #{orb + 1}): "
                      + ("a plan checked with the orb (orb_plans)" if entry.get("orb_k") is not None else "the normal plan, which also succeeds with the orb"))
         gx, gy = self.wait_pos(entry, even, fever, orb)
+        self.set_path(entry, even, fever, orb)
+        if self.path_for is not None:
+            self.log(f"[perfect] formation {key}: hit-frame control (PathController)")
         dist = max(abs(s.x - gx), abs(s.y - gy)) // DOT
         self.prep_stats.append(dist)
         prepared = self.prep_last[3] if self.prep_last is not None else "-"
@@ -1606,15 +1612,38 @@ class PerfectPlayer:
     # the plan succeeds more often right after contact. By character. Used only before a normal formation (not with even
     # health, not in fever, no orb), as it was checked as a normal formation. 2026-12-16
     WAIT_SELECT = True
+    # If "waits" has control by hit frames ("path", "shots"; tss_perfect.PathController), move with it instead of the plan.
+    # Started from the plan's waiting position without contact, it moves the same as the plan; right after contact (slow
+    # movement and shots) or from a shifted start, it keeps the frame where each shot hits. 2026-12-16
+    PATH_SELECT = True
+
+    def _wait_rec(self, entry, even=False, fever=False, orb=None):
+        if self.WAIT_SELECT and not even and not fever and orb is None:
+            w = entry.get("waits", {}).get(str(self.CHAR_ALIAS.get(self.agent_char, self.agent_char)))
+            if w is not None and (self.PATH_SELECT or "path" not in w):
+                return w
+        return None
 
     def wait_pos(self, entry, even=False, fever=False, orb=None):
         """Position (x, y) to wait at before the plan: this character's "waits" if any and the formation is normal, otherwise
         the plan's waiting position"""
-        if self.WAIT_SELECT and not even and not fever and orb is None:
-            w = entry.get("waits", {}).get(str(self.CHAR_ALIAS.get(self.agent_char, self.agent_char)))
-            if w is not None:
-                return w["x"], w["y"]
+        w = self._wait_rec(entry, even, fever, orb)
+        if w is not None:
+            return w["x"], w["y"]
         return entry.get("px", 0xB400), entry.get("py", 0x5800)
+
+    def set_path(self, entry, even=False, fever=False, orb=None):
+        """Decide whether the plan entry about to start uses control by hit frames (make_ctl looks at it)"""
+        w = self._wait_rec(entry, even, fever, orb)
+        self.path_for = (entry, w) if w is not None and "path" in w else None
+
+    def make_ctl(self, entry, sim):
+        """Controller of the plan. PathController for the plan decided by set_path"""
+        pf = getattr(self, "path_for", None)
+        if pf is not None and pf[0] is entry:
+            return P.PathController(sim, pf[1]["path"], pf[1]["shots"], entry.get("star_at") if self.demo else None,
+                                    avoid=entry.get("avoid", False))
+        return make_controller(entry, sim, demo=self.demo, robust=True)
 
     def side_of(self, x, d):
         """The player's side seen from formation direction d ("same" / "opp"; None within SIDE_CENTER_DOTS of the center line) and the dots from the center line (positive on the opposite side)"""
@@ -1728,6 +1757,7 @@ class PerfectPlayer:
             if entry is None:
                 self.log(f"[perfect] menu: no usable plan for {key} with orb {orb} (BLOK {sc} SPEED {sp} L-R {d})")
                 return None
+            self.set_path(entry, False, False, k)
             self._inject(key, entry, even=False, orb=k)
             self.pending_start, self.pending_orb = (key, entry, s.frame), k
             b0 = self._pre_start(entry)
@@ -1753,6 +1783,7 @@ class PerfectPlayer:
                 return None
         entry = plans[self.fails.get(key, 0) % len(plans)]
         # the game also puts the same formation on the 2P side (when waiting), but respawn it here to get the same start as when the plan was made
+        self.set_path(entry, even, fever)
         self._inject(key, entry, even=even)
         self.pending_start, self.pending_orb = (key, entry, s.frame), None
         b0 = self._pre_start(entry)
@@ -1767,7 +1798,7 @@ class PerfectPlayer:
         self.pre_ctl = None
         if self.PLAN_LEAD <= 0:
             return 0
-        self.pre_ctl = make_controller(entry, self.shim, demo=self.demo, robust=True)
+        self.pre_ctl = self.make_ctl(entry, self.shim)
         # Decide the input on the state after the writes (ship position etc.); the received RAM is from before the writes
         ram0 = self.shim.ram
         r = bytearray(ram0)

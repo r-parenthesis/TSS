@@ -2503,6 +2503,8 @@ def main():
                     help='demo: start formations with the player right after contact (movement and shots slow, +$78 = 1). TIMER is the time left on timer +$76 (default 299)')
     ap.add_argument("--no-wait-pos", action="store_true",
                     help='do not use the waiting positions by plan (library "waits"; tss_plan_faster.py waits); always wait at the plan\'s waiting position (PerfectPlayer.WAIT_SELECT)')
+    ap.add_argument("--no-path-ctl", action="store_true",
+                    help='do not use control by hit frames ("path" in "waits"; tss_perfect.PathController); move as the plan says (PerfectPlayer.PATH_SELECT)')
     ap.add_argument("--no-slow-pick", action="store_true",
                     help='do not choose plans by the successes right after contact (chars_side_slow) when a formation appears right after contact (PerfectPlayer.SLOW_SELECT; the normal successes are used)')
     ap.add_argument("--no-side-pick", action="store_true",
@@ -2706,6 +2708,7 @@ def main():
         PERFECT.SIDE_SELECT = not a.no_side_pick
         PERFECT.SLOW_SELECT = not a.no_slow_pick
         PERFECT.WAIT_SELECT = not a.no_wait_pos
+        PERFECT.PATH_SELECT = not a.no_path_ctl
         PERFECT.DEMO_SLOW = a.perfect_demo_slow
         if a.perfect_demo_side:
             ps = a.perfect_demo_side.split(":")
