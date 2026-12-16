@@ -164,6 +164,13 @@ For each character and formation with a current plan (by default, formations who
    `sim` candidates that end early but only lack successes from shifted starts (3 or 6) are also retried, up to `--refine`
    (default 4) per formation, with one firing action at a time shifted by +-2 or +-4 frames or by +-$180 sideways (up to 24 plans
    per candidate).
+   In formation 16, a shifted start (3 or 6 starts, right after contact too) that crosses the center line to the side the
+   formation comes from starts 1 dot inside the opposite side instead (since 2026-12-16; `tss_perfect.start_x`; the checks in
+   `tss_char_check.py`, `tss_human_ref.py` and `tss_near_speed.py` do the same). The first group of zako (4 zako) in formation 16
+   chooses its direction by which side of the center line the player's X is on in the frame they appear, and moves 47-50 dots
+   away on the side the formation comes from (on the opposite side the movement is the same for any X). Plans waiting near the
+   center line were tried against that other formation before (e.g. 2 of the 6 starts right after contact). The counts by side
+   (`sides`) put the player on that side on purpose, so they are not moved.
    The results for formations with even health (`chars_even`) and during fever (`chars_fever`) are also measured and stored in
    the plan. If the new plan fails there, the agent uses the previous plan only in that case.
 
@@ -185,7 +192,7 @@ Since more candidates are searched (2026-12-11), `sim` takes about 8-9 times lon
 
 ### Plans that fail from the unshifted start (nominal)
 
-The library's `chars` is the number of successes out of 3 starts shifted sideways (unshifted, +-4 dots), and the agent uses plans
+The library's `chars` is the number of successes out of 3 starts shifted sideways (unshifted, +-8 dots), and the agent uses plans
 with 2 or more. So a plan that fails from the unshifted start but succeeds from the 2 shifted starts could be used. The agent moves
 exactly to the plan's waiting position before starting, so such plans often fail (found on 2026-12-11, e.g. formation 4 with
 characters 2 and 5). `nominal` checks the plans the agent picks (normal, even health, fever) with the unshifted start; if one

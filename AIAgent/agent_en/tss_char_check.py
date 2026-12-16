@@ -50,7 +50,7 @@ def check_char(a, ch, keys, lib):
     env = h.env
 
     def run(sc, d, sp, e, dx, dy):
-        ram = env.start_script(h.base.ram, sc, d, px=e.get("px", 0xB400) + dx, py=max(0x5000, e.get("py", 0x5800) + dy), speed=sp)
+        ram = env.start_script(h.base.ram, sc, d, px=h.P.start_x(sc, d, e.get("px", 0xB400), dx), py=max(0x5000, e.get("py", 0x5800) + dy), speed=sp)
         ctl = PP.make_controller(e, h.sim, demo=False, robust=True)
         ok, n, c, t = env.run_to_end(ram, h.base.regs, max_frames=900, chunk=3, p2_input=ctl)
         hurt = bytes(h.sim.u.mem_read(0x10D014, 1))[0] < ram[0xD014]
@@ -142,7 +142,7 @@ def fill_char(a, ch, lib):
     c = str(ch)
 
     def run(sc, d, sp, e, dx, dy):
-        ram = env.start_script(h.base.ram, sc, d, px=e.get("px", 0xB400) + dx, py=max(0x5000, e.get("py", 0x5800) + dy), speed=sp)
+        ram = env.start_script(h.base.ram, sc, d, px=h.P.start_x(sc, d, e.get("px", 0xB400), dx), py=max(0x5000, e.get("py", 0x5800) + dy), speed=sp)
         ctl = PP.make_controller(e, h.sim, demo=False, robust=True)
         ok, n, cc, t = env.run_to_end(ram, h.base.regs, max_frames=900, chunk=3, p2_input=ctl)
         hurt = bytes(h.sim.u.mem_read(0x10D014, 1))[0] < ram[0xD014]

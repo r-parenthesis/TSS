@@ -49,6 +49,27 @@ ZAKO_KINDS = (1, 2, 3)   # 1 ザコ / 2 泡ザコ / 3 オーブ（オーブも�
 NATURAL_START = True
 
 
+# 自機の X で動きが分かれる編隊（自機を止めて置いたシミュレーターで確かめた。2026-12-16）:
+#   編隊 16 の最初のザコの組（4 体。編隊の始めから 4〜10 フレーム目に出る。速さで変わる）は、出るフレームに自機が動いた後の X が
+#   正中線のどちら側かで、動く向きを変える。編隊の向きの反対側（向き 0 は X $B400 以上、向き 1 は X $B400 以下）なら X によらず
+#   同じ動きで、編隊の出てくる側では 47〜50 ドットずれる。手順の確かめで開始をずらすとき（tss_human_ref.PERTURB など）、
+#   待つ位置が反対側の手順なのに、ずらした開始が出てくる側になると、別の動きの編隊で試すことになる。そのときは、反対側に
+#   1 ドット入った位置から始める（start_x）。
+SIDE_SWITCH_FORMS = (16,)
+SIDE_SWITCH_X = 0xB400
+
+
+def start_x(sc: int, d: int, px: int, dx: int) -> int:
+    """手順の確かめで、待つ位置 px から開始を dx ずらしたときの X（SIDE_SWITCH_FORMS の説明を参照）"""
+    x = px + dx
+    if sc in SIDE_SWITCH_FORMS and dx:
+        if d == 0 and px >= SIDE_SWITCH_X > x:
+            return SIDE_SWITCH_X + 0x80
+        if d == 1 and px <= SIDE_SWITCH_X < x:
+            return SIDE_SWITCH_X - 0x80
+    return x
+
+
 def script_start(wait0: int, script_ptr: int, speed: int, natural: Optional[bool] = None, even: bool = False):
     """編隊を書き込むときの (台本の位置, 待ち $x502, カウンター $x500, $x512)。
     wait0: 台本の最初の待ち（台本の始まりの word）。script_ptr: 台本の始まり（$011666 の表の値）。

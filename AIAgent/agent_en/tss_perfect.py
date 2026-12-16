@@ -52,6 +52,28 @@ ZAKO_KINDS = (1, 2, 3)   # 1 zako / 2 bubble zako / 3 orb (an orb also counts as
 NATURAL_START = True
 
 
+# Formations that change with the player's X (checked in the simulator with the player standing still, 2026-12-16):
+#   in formation 16, the first group of zako (4 zako, appearing 4-10 frames after the formation starts, depending on the speed)
+#   chooses its direction by which side of the center line the player's X is on, after the player moves in that frame. On the
+#   side opposite to the formation's direction (X $B400 or more for direction 0, X $B400 or less for direction 1) they move the
+#   same way for any X; on the side the formation comes from they move 47-50 dots away from that. When a plan check shifts the
+#   start (tss_human_ref.PERTURB and others), a plan whose waiting position is on the opposite side would be tried against a
+#   different formation if the shifted start is on the other side. Then the start is 1 dot inside the opposite side (start_x).
+SIDE_SWITCH_FORMS = (16,)
+SIDE_SWITCH_X = 0xB400
+
+
+def start_x(sc: int, d: int, px: int, dx: int) -> int:
+    """X of the start when a plan check shifts the start by dx from the waiting position px (see SIDE_SWITCH_FORMS)"""
+    x = px + dx
+    if sc in SIDE_SWITCH_FORMS and dx:
+        if d == 0 and px >= SIDE_SWITCH_X > x:
+            return SIDE_SWITCH_X + 0x80
+        if d == 1 and px <= SIDE_SWITCH_X < x:
+            return SIDE_SWITCH_X - 0x80
+    return x
+
+
 def script_start(wait0: int, script_ptr: int, speed: int, natural: Optional[bool] = None, even: bool = False):
     """(script position, wait $x502, counter $x500, $x512) for writing a formation.
     wait0: the first wait of the script (the word at its start). script_ptr: the script start (value in the $011666 table).

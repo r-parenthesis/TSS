@@ -240,7 +240,7 @@ class Sim:
     def run(self, sc, d, sp, entry, dx=0, dy=0, max_frames=900):
         import tss_perfect_play as PP
         P, env = self.P, self.env
-        ram = env.start_script(self.base.ram, sc, d, px=entry["px"] + dx, py=max(0x5000, entry["py"] + dy), speed=sp)
+        ram = env.start_script(self.base.ram, sc, d, px=P.start_x(sc, d, entry["px"], dx), py=max(0x5000, entry["py"] + dy), speed=sp)
         ctl = PP.make_controller(entry, self.sim, demo=True, robust=True)
         perfect, n, c, t = env.run_to_end(ram, self.base.regs, max_frames=max_frames, chunk=3, p2_input=ctl)
         hurt = bytes(self.sim.u.mem_read(0x10D014, 1))[0] < ram[0xD014]

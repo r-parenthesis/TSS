@@ -180,11 +180,14 @@ class Checker:
         self._full = {}
         self.rom, self.bios = rom, bios
 
-    def run(self, sc, d, sp, e, dx=0, dy=0, late=False, even=False, fever=False, orb=None, slow=None):
+    def run(self, sc, d, sp, e, dx=0, dy=0, late=False, even=False, fever=False, orb=None, slow=None, keep_side=True):
         """Returns (perfect without being hit, frame where it ended). slow: start with the player right after contact (while
-        movement and shots are slow), with this much left on timer +$76 (SLOW_TIMER)"""
+        movement and shots are slow), with this much left on timer +$76 (SLOW_TIMER). keep_side: move a shifted start so that a
+        formation that changes with the player's X does not change (tss_perfect.start_x). False for the counts by side, which put
+        the player on that side on purpose"""
         PP, P, env, h = self.PP, self.P, self.env, self.h
-        ram = env.start_script(h.base.ram, sc, d, px=e.get("px", 0xB400) + dx, py=max(0x5000, e.get("py", 0x5800) + dy),
+        px = P.start_x(sc, d, e.get("px", 0xB400), dx) if keep_side else e.get("px", 0xB400) + dx
+        ram = env.start_script(h.base.ram, sc, d, px=px, py=max(0x5000, e.get("py", 0x5800) + dy),
                                speed=sp, even=even, fever=fever, orb=orb)
         if slow is not None:
             # right after contact: after touching a formation zako and coming back from the knock-back and the stun, while
@@ -278,14 +281,15 @@ class Checker:
         """Successes when the player starts on that side (the 3 PerfectPlayer.SIDE_STARTS)"""
         PPc = self.PP.PerfectPlayer
         px, py = e.get("px", 0xB400), e.get("py", 0x5800)
-        return sum(self.run(sc, d, sp, e, dx=PPc.side_start_x(side, d, dots) - px, dy=y - py)[0] for dots, y in PPc.SIDE_STARTS)
+        return sum(self.run(sc, d, sp, e, dx=PPc.side_start_x(side, d, dots) - px, dy=y - py, keep_side=False)[0]
+                   for dots, y in PPc.SIDE_STARTS)
 
     def side_slow_n(self, sc, d, sp, e, side):
         """Successes when the player right after contact (SLOW_TIMER left on the timer) starts on that side (the 3
         PerfectPlayer.SIDE_STARTS)"""
         PPc = self.PP.PerfectPlayer
         px, py = e.get("px", 0xB400), e.get("py", 0x5800)
-        return sum(self.run(sc, d, sp, e, dx=PPc.side_start_x(side, d, dots) - px, dy=y - py, slow=SLOW_TIMER)[0]
+        return sum(self.run(sc, d, sp, e, dx=PPc.side_start_x(side, d, dots) - px, dy=y - py, slow=SLOW_TIMER, keep_side=False)[0]
                    for dots, y in PPc.SIDE_STARTS)
 
     def side_plan(self, key, d, main, side):

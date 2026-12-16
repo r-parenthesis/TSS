@@ -173,11 +173,13 @@ class Checker:
         self._full = {}
         self.rom, self.bios = rom, bios
 
-    def run(self, sc, d, sp, e, dx=0, dy=0, late=False, even=False, fever=False, orb=None, slow=None):
+    def run(self, sc, d, sp, e, dx=0, dy=0, late=False, even=False, fever=False, orb=None, slow=None, keep_side=True):
         """戻り値 (パーフェクトで被弾なしか, 終わったフレーム)。slow: 接触直後（移動とショットが遅い間）の自機で始めるときの、
-        タイマー +$76 の残り（SLOW_TIMER）"""
+        タイマー +$76 の残り（SLOW_TIMER）。keep_side: ずらした開始が、自機の X で動きが分かれる編隊で別の動きにならないように
+        寄せる（tss_perfect.start_x）。自機をその側に置いて測る側ごとの成功数では False"""
         PP, P, env, h = self.PP, self.P, self.env, self.h
-        ram = env.start_script(h.base.ram, sc, d, px=e.get("px", 0xB400) + dx, py=max(0x5000, e.get("py", 0x5800) + dy),
+        px = P.start_x(sc, d, e.get("px", 0xB400), dx) if keep_side else e.get("px", 0xB400) + dx
+        ram = env.start_script(h.base.ram, sc, d, px=px, py=max(0x5000, e.get("py", 0x5800) + dy),
                                speed=sp, even=even, fever=fever, orb=orb)
         if slow is not None:
             # 接触直後: 編隊ザコに触れて、はじかれた硬直・気絶から戻った後の、移動とショットが遅い間（自機の +$78 = 1）。
@@ -270,13 +272,14 @@ class Checker:
         """自機をその側（PerfectPlayer.SIDE_STARTS の 3 か所）に置いて始めたときの成功数"""
         PPc = self.PP.PerfectPlayer
         px, py = e.get("px", 0xB400), e.get("py", 0x5800)
-        return sum(self.run(sc, d, sp, e, dx=PPc.side_start_x(side, d, dots) - px, dy=y - py)[0] for dots, y in PPc.SIDE_STARTS)
+        return sum(self.run(sc, d, sp, e, dx=PPc.side_start_x(side, d, dots) - px, dy=y - py, keep_side=False)[0]
+                   for dots, y in PPc.SIDE_STARTS)
 
     def side_slow_n(self, sc, d, sp, e, side):
         """接触直後の自機（タイマーの残り SLOW_TIMER）をその側（PerfectPlayer.SIDE_STARTS の 3 か所）に置いて始めたときの成功数"""
         PPc = self.PP.PerfectPlayer
         px, py = e.get("px", 0xB400), e.get("py", 0x5800)
-        return sum(self.run(sc, d, sp, e, dx=PPc.side_start_x(side, d, dots) - px, dy=y - py, slow=SLOW_TIMER)[0]
+        return sum(self.run(sc, d, sp, e, dx=PPc.side_start_x(side, d, dots) - px, dy=y - py, slow=SLOW_TIMER, keep_side=False)[0]
                    for dots, y in PPc.SIDE_STARTS)
 
     def side_plan(self, key, d, main, side):
