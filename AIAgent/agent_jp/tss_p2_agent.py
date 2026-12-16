@@ -2450,11 +2450,14 @@ def main():
     ap.add_argument("--sim", choices=("auto", "fast", "unicorn"), default="auto",
                     help="先読みのシミュレーター。fast = C の拡張モジュール（python3 setup_fastsim.py build_ext --inplace で作る）、"
                          "unicorn = tss_sim.py、auto = fast がビルドされていればそれ（既定）")
+    ap.add_argument("--lure-after-trigger", action="store_true",
+                    help="起爆の後に、送られてくる攻撃の狙いを画面の端へそらす位置（左下、だめなら右上）へ動く。"
+                         "先読みで、撃たずにその位置へ動いてもパーフェクトのままで被弾もしないと分かれば動く。"
+                         "既定では動かない")
     ap.add_argument("--no-lure-after-trigger", action="store_true",
-                    help="起爆の後に、送られてくる攻撃の狙いを画面の端へそらす位置（左下、だめなら右上）へ動くのをやめる。"
-                         "既定では、先読みで、撃たずにその位置へ動いてもパーフェクトのままで被弾もしないと分かれば動く")
+                    help="起爆の後に端へ動かない（今は既定。以前のコマンドラインのために残してある。--lure-after-trigger より優先）")
     ap.add_argument("--lure-fixed", action="store_true",
-                    help="起爆の後に端へ動く位置を、次の編隊の待つ位置との兼ね合いで選ばず、いつも左下 → 右上の順に確かめる")
+                    help="--lure-after-trigger のとき、起爆の後に端へ動く位置を、次の編隊の待つ位置との兼ね合いで選ばず、いつも左下 → 右上の順に確かめる")
     ap.add_argument("--no-continue-margin", action="store_true",
                     help="手順の途中で危ない物体が近いとき、先読みで体力が減らなければ手順を続ける（以前の動き）。"
                          "既定では、当たり判定の箱のすき間が 3 ドット以下になる（ぎりぎりかすめる）ときも続けない")
@@ -2702,7 +2705,7 @@ def main():
         PerfectPlayer.PLAN_LEAD = a.plan_lead
         PERFECT.CONTINUE_MARGIN = not a.no_continue_margin
         PERFECT.CONTINUE_GAP = int(a.continue_gap * 128)
-        PERFECT.LURE = not a.no_lure_after_trigger
+        PERFECT.LURE = a.lure_after_trigger and not a.no_lure_after_trigger
         PERFECT.LURE_NEXT = not a.lure_fixed
         PERFECT.AIM_DODGE = not a.no_aim_dodge
         if a.no_move_recheck:

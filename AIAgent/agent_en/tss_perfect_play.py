@@ -550,7 +550,8 @@ class PerfectPlayer:
     # After detonation, if no luring of zako is needed (lookahead shows that moving there without firing keeps the perfect and avoids hits),
     # move to a position that diverts the aim of incoming attacks to the screen edge. Attacks aim at the player position when they appear, so the aim can be pulled away from the waiting position.
     # Positions checked in order: lower inside of the screen (bottom left of 2P's field), upper outside (top right)
-    LURE = True
+    # Not used by default (enabled with --lure-after-trigger)
+    LURE = False
     LURE_GOALS = (("bottom-inner", 0x9C00, 0x5400), ("top-outer", 0xCC00, 0x9C00))   # when the next formation is unknown
     # when the next formation's waiting position is known: check from these in order of distance from it (inside = left of 2P's field, outside = right)
     LURE_CANDS = (("bottom-inner", 0x9C00, 0x5400), ("bottom-center", 0xB400, 0x5400), ("bottom-outer", 0xCC00, 0x5400),

@@ -2465,11 +2465,14 @@ def main():
     ap.add_argument("--sim", choices=("auto", "fast", "unicorn"), default="auto",
                     help="lookahead simulator. fast = C extension module (build with python3 setup_fastsim.py build_ext --inplace), "
                          "unicorn = tss_sim.py, auto = fast if built (default)")
+    ap.add_argument("--lure-after-trigger", action="store_true",
+                    help="after detonation, move to the position that diverts the aim of incoming attacks to the screen edge (bottom left, else top right), "
+                         "if lookahead shows that moving there without firing keeps the perfect and avoids hits. "
+                         "Off by default")
     ap.add_argument("--no-lure-after-trigger", action="store_true",
-                    help="after detonation, do not move to the position that diverts the aim of incoming attacks to the screen edge (bottom left, else top right). "
-                         "By default it moves there if lookahead shows that moving there without firing keeps the perfect and avoids hits")
+                    help="after detonation, do not move to the edge (now the default; kept for old command lines; overrides --lure-after-trigger)")
     ap.add_argument("--lure-fixed", action="store_true",
-                    help="choose the edge position to move to after detonation always in the order bottom left -> top right, without weighing the next formation's waiting position")
+                    help="with --lure-after-trigger, choose the edge position to move to after detonation always in the order bottom left -> top right, without weighing the next formation's waiting position")
     ap.add_argument("--no-continue-margin", action="store_true",
                     help="when a dangerous object is near midway through a plan, continue the plan if lookahead shows no life loss (the old behaviour). "
                          "By default it also does not continue when the hitbox gap falls to 3 dots or less (a near graze)")
@@ -2720,7 +2723,7 @@ def main():
         PerfectPlayer.PLAN_LEAD = a.plan_lead
         PERFECT.CONTINUE_MARGIN = not a.no_continue_margin
         PERFECT.CONTINUE_GAP = int(a.continue_gap * 128)
-        PERFECT.LURE = not a.no_lure_after_trigger
+        PERFECT.LURE = a.lure_after_trigger and not a.no_lure_after_trigger
         PERFECT.LURE_NEXT = not a.lure_fixed
         PERFECT.AIM_DODGE = not a.no_aim_dodge
         if a.no_move_recheck:
