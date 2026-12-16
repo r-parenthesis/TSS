@@ -503,6 +503,7 @@ HIT_STATES_REAL = True
 
 PERFECT = None           # formation perfect plans (tss_perfect_play.PerfectPlayer). Loaded with --perfect in main()
 CHARGE = None            # extra attacks with a charged shot (tss_charge.ChargeEX). Made in main() (off with --no-charge-ex)
+ZAKO_CLEAR = None        # shooting down the remaining zako (tss_zako_paths.ZakoClear). main() loads the path table (off with --no-zako-clear)
 
 
 def predict_field(s: "State", frames: int, p2_input=None, kinds=None, p1_input=None):
@@ -1143,6 +1144,88 @@ class Agent:
             return (gx, gy, "chase", None)
         return None
 
+    # --- shoot down the remaining formation zako so that the next formation comes sooner (ZAKO_CLEAR; off with --no-zako-clear) ---
+    # A formation is made of a few small groups (sets of zako that move the same way), and the group movements (paths) are
+    # reused across formations (tss_zako_paths.py). With the path table, the future positions of the remaining zako are looked up,
+    # the target whose destruction ends the formation soonest is chosen, and the player moves to a position to shoot it and shoots.
+    # The next formation starts about 20 frames after the zako of the current one are gone, so the sooner they are cleared,
+    # the sooner the next formation (and its perfect) comes. Clearing happens only when:
+    #   - no perfect plan is running (a formation without a plan, after giving up a plan, a broken formation where no plan started, ...)
+    #   - the perfect can no longer be made: 2 or more zako gone outside the chain (destroyed by a shot or left the screen),
+    #     or 1 with the chain stopped (no blasts left), or with zako expected to remain after the chain that continues from
+    #     the blasts on the field now (while the chain goes on and every zako is expected to be destroyed, or it is unknown,
+    #     the player only moves to the next shooting position without firing).
+    #     Clearing is also allowed while no zako is gone yet (before the trigger) (no plan is running, so it would not become
+    #     a perfect anyway; the target is chosen including the chain)
+    # The movement is chosen by the lookahead like the other goals (not getting hit comes first). A shot is fired only when the
+    # table shows that a shot fired now hits the target (press and release, when a shot object is free). Charged shots come first
+    CLEAR_CHAIN_GAP = 3       # once no blasts are left and the count of zako destroyed by explosions has not grown for this many frames, the chain is over
+    CLEAR_LOG = True
+
+    def clear_goal(self, s: State, perfect):
+        """Goal (x, y, "clear", slot) when clearing, None otherwise"""
+        zc = ZAKO_CLEAR
+        ram = s.ram
+        goal = None
+        self.clear_hold = False
+        if zc is not None and ram is not None and ram[0x5928] and ram[0x597A] == 1 \
+                and not (perfect is not None and getattr(perfect, "active", None)):
+            alive = sum(1 for i in range(30) if ram[0x3400 + i * 0x100 + 0x28] and ram[0x3400 + i * 0x100 + 0x7B] in (1, 2, 3))
+            n, c = ram[0xD50E], ram[0xD50F]
+            if c != self.clear_chain[0]:
+                self.clear_chain = (c, self.logic_t)
+            nonchain = n - c - alive
+            # whether the chain goes on: blasts (objects of kind 0) are left, or the count of zako destroyed by explosions just grew
+            # (a blast lasts about 30 frames and can catch other zako near its end)
+            blasts = any(ram[0x3400 + i * 0x100 + 0x28] and ram[0x3400 + i * 0x100 + 0x7B] == 0 for i in range(30))
+            chain_on = blasts or self.logic_t - self.clear_chain[1] <= self.CLEAR_CHAIN_GAP
+            if alive:
+                self.speed, self.shot_vy = SPD.p2_speeds(ram)
+                zc.update(ram)
+                if nonchain == 1 and chain_on:
+                    # the chain after the trigger goes on: if every remaining zako is expected to be destroyed by the chain that
+                    # continues from the blasts on the field now, or it is unknown, only move to the next shooting position
+                    # without firing (the chain may still make a perfect). If some zako are expected to remain,
+                    # the perfect can no longer be made, so fire
+                    self.clear_hold = zc.blast_chain(ram)[1] is not False
+                p = zc.plan(s.x, s.y, self.speed, self.shot_vy or self.SHOT_VY)
+                self.clear_plan = p
+                if p is not None:
+                    goal = (min(max(p[1], FIELD_X[0]), FIELD_X[1]), min(max(p[6], FIELD_Y[0]), FIELD_Y[1]), "clear", p[0])
+                    if self.clear_since is None and not self.clear_hold:
+                        self.clear_since = self.logic_t
+                        self.clear_stats["episodes"] += 1
+                        if self.CLEAR_LOG:
+                            print(f"[clear] f{s.frame}: formation {ram[0xD509]}: clear the {alive} zako left "
+                                  f"({n} came, {c} by explosion, {nonchain} lost outside the chain); first target slot {p[0]} at X {p[1]:#06x}"
+                                  + (f", hit in {p[3]} frames, formation over in ~{p[4]} frames ({p[5]} by the chain)" if p[2] is not None
+                                     else " (cannot reach it in time yet)"), file=sys.stderr, flush=True)
+                    self.clear_stats["frames"] += 1
+            if not alive and self.clear_since is not None:
+                if self.CLEAR_LOG:
+                    print(f"[clear] f{s.frame}: formation over {self.logic_t - self.clear_since} frames after starting to clear",
+                          file=sys.stderr, flush=True)
+                self.clear_since = None
+        if goal is None:
+            self.clear_plan = None
+        return goal
+
+    def clear_fire(self, s: State) -> int:
+        """A while clearing: pressed when a shot fired now is known to hit the target, A was not pressed on the previous frame,
+        and a shot object is free"""
+        zc = ZAKO_CLEAR
+        if zc is None or s.ram is None or self.clear_hold:
+            return 0
+        if self.prev is not None and self.prev[2] & FIRE:
+            return 0
+        from tss_zako_paths import SHOT_OBJS
+        if all(s.ram[a + 0x28] for a in SHOT_OBJS):
+            return 0
+        if zc.fire_now(s.x, s.y, self.shot_vy or self.SHOT_VY):
+            self.clear_stats["shots"] += 1
+            return FIRE
+        return 0
+
     # lure sent attacks (those flying in parabolas) to the screen edge (when not running a plan; see lure_goal)
     LURE = True
     LURE_IN = 10 * DOT        # wait this far inside the edge (touching the edge leaves no room to dodge)
@@ -1314,6 +1397,17 @@ class Agent:
         else:
             self.logic_t += 1
         now = self.logic_t
+        zc = ZAKO_CLEAR
+        if (zc is not None and s.ram is not None
+                and not (s.regs is not None and s.ram[0x5928] and not (FRAME_WAIT_PC[0] <= s.regs[17] <= FRAME_WAIT_PC[1]))):
+            # check the formation zako's paths against the table (states in the middle of the game logic are not used:
+            # only some of the objects have moved)
+            try:
+                zc.zp.observe(s.ram, now)
+            except Exception as e:
+                self.clear_errors += 1
+                if self.clear_errors == 1:
+                    print(f"[clear] path tracking failed ({e})", file=sys.stderr, flush=True)
         for o in s.objects:
             if o.kind not in self.AIM_KINDS:
                 continue
@@ -1534,6 +1628,14 @@ class Agent:
         self.prev = None          # previous frame's (x, y, direction pressed)
         self.round_t = 0          # frames since the start of the round
         self.plan_seq = []        # sequence of directions to press (for moves that change direction midway)
+        self.clear_plan = None    # clearing the remaining zako (clear_goal): result of ZakoClear.plan
+        self.clear_chain = (None, 0)   # (zako destroyed by explosions $10D50F, time it last grew)
+        self.clear_since = None   # time clearing started (game logic runs)
+        self.clear_hold = False   # waiting for the chain after the trigger (no firing)
+        self.clear_errors = 0
+        self.clear_stats = {"episodes": 0, "frames": 0, "shots": 0}
+        if ZAKO_CLEAR is not None:
+            ZAKO_CLEAR.zp.reset()
         self.stats = {"zako_frames": 0, "zako_still": 0, "zako_fire": 0, "hurt": 0,   # statistics while not running a plan
                       # hits (track_hurt; also counted while running plans): count, life lost, in a plan, nearest harmful object
                       "hurt_plan": 0, "hurt_life": 0, "hurt_by": {},
@@ -1996,6 +2098,11 @@ class Agent:
             self.plan_age += 1
         self.fire_on = self.fire_ok(s)
         fire = self.fire_at(1) if self.fire_on else 0
+        if (self.goal is not None and self.goal[2] == "clear" and self.charge_fire is None
+                and not any(o.kind in self.ATTACK_KINDS and o.y > s.y for o in s.objects)):
+            # while clearing: press and release only when the shot is known to hit the target (the usual firing when a sent attack is above the player)
+            fire = self.clear_fire(s)
+            self.fire_on = False              # do not include A in the expected input of the next frame (next_hint)
         if (self.goal is not None and self.goal[2] == "wait" and self.charge_fire is None
                 and max(abs(s.x - self.goal[0]), abs(s.y - self.goal[1])) <= self.GOAL_HOLD_FIRE
                 and not any(o.kind in (1, 2, 3) for o in s.objects)):
@@ -2375,6 +2482,10 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                                 bits = 0                  # press nothing (the practice menu also responds to 2P's buttons, so do not keep them pressed)
                             else:
                                 agent.goal = perfect.prep_goal(st) if hasattr(perfect, "prep_goal") else None
+                                if ZAKO_CLEAR is not None:
+                                    cg = agent.clear_goal(st, perfect)   # clear the remaining zako (before the next formation's waiting position)
+                                    if cg is not None:
+                                        agent.goal = cg
                                 g0 = agent.goal
                                 bits = agent.decide(st)
                                 if getattr(perfect, "survey", None) is not None:
@@ -2449,6 +2560,11 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
             print(f"[agent] plans chosen by the player's side: {getattr(perfect, 'side_picks', 0)} "
                   f"(right after contact: {getattr(perfect, 'slow_picks', 0)})", file=sys.stderr)
         print(f"[agent] MAME disconnected (decided {decided}, skipped {skipped}, mid-logic {mid_skips}, errors {errors}, broken {bad}, boss-rush frames {agent.boss_frames}, bosses destroyed {agent.boss_kills} / left {agent.boss_escapes}, reaper-center moves {agent.death_center_n}, center holds {agent.center_holds}, emergencies {agent.emergencies}, budget cuts {agent.budget_cuts} / emergency skips {agent.budget_skips})", file=sys.stderr)
+        if ZAKO_CLEAR is not None:
+            zs_ = ZAKO_CLEAR.zp.stats
+            print(f"[agent] zako clearing: {agent.clear_stats['episodes']} times, {agent.clear_stats['frames']} frames, "
+                  f"{agent.clear_stats['shots']} shots; path table: {zs_['matched']} of {zs_['seen']} zako matched, "
+                  f"{zs_['lost']} lost the match", file=sys.stderr)
         conn.close()
 
 
@@ -2531,6 +2647,10 @@ def main():
                     help="disable moving to the edge when sent attacks (those flying in parabolas) launch, which diverts where they land to the edge")
     ap.add_argument("--no-chase", action="store_true",
                     help="when not running a plan, disable chasing and shooting remaining formation zako (previous version: just move below zako above)")
+    ap.add_argument("--no-zako-clear", action="store_true",
+                    help="disable clearing the remaining zako after missing a perfect, when a formation is broken, etc.: looking up their "
+                         "future positions in the path table of the zako groups (perfect/tss_zako_paths.json.gz), moving to where they "
+                         "can be shot and shooting them (to bring the next formation sooner)")
     ap.add_argument("--prep", dest="prep", action="store_true", default=True,
                     help="move ahead to the waiting position of the next formation's plan (player position at plan start) (uses tss_formation_seq predictions). On by default. "
                          "MAME test 2026-12-02 (vs CPU, 3 runs each): median distance from the plan's starting waiting position 48 -> 21 dots, "
@@ -2760,6 +2880,12 @@ def main():
         print(f"[agent] charge attacks: level {CHARGE.level} extra attacks for the opponent's formations "
               f"{sorted(CHARGE.targets)} ({cpath})", file=sys.stderr)
     Agent.CHASE = not a.no_chase
+    global ZAKO_CLEAR
+    zp_path = os.path.join(script_dir, "perfect", "tss_zako_paths.json.gz")
+    if not a.no_zako_clear and os.path.exists(zp_path):
+        import tss_zako_paths as ZP
+        ZAKO_CLEAR = ZP.ZakoClear(ZP.ZakoPaths(ZP.load(zp_path)))
+        print(f"[agent] zako clearing: path table {os.path.basename(zp_path)} loaded", file=sys.stderr)
     Agent.BOSS_RUSH = not a.no_boss_rush
     Agent.BOSS_PREP = not a.no_boss_prep
     Agent.RISE_TRAP = not a.no_rise_trap

@@ -903,6 +903,43 @@ The 30 frames before a hit are now shown (`[hurt] ...`), and this was investigat
 In 20 MAME matches after the fixes (600 seconds each), there was 1 hit while not running a plan.
 - It was a scene right after returning from a plan, surrounded by a fast attack (about 7 dots per frame) and zako. The lookahead had judged it would not hit.
 
+## Shooting down the remaining zako to bring the next formation sooner (tss_zako_paths.py / Agent.clear_goal, 2026-12-16)
+
+A formation is made of a few small groups of zako. For example formation 5 (direction 0) is a group of 4 red zako that move in a reversed N and a group of 4 green zako that come in from the right edge and fly straight at the player. The group movements (paths) are reused across formations (there are 32 path programs in the ROM; their address is stored at +$44 of the zako object).
+These movements are tabulated in advance, and after missing a perfect, when a formation is broken, etc., the player moves to where the remaining zako can be shot and shoots them, so that the next formation comes sooner (the next formation starts about 20 frames after the zako of the current one are gone).
+
+**The path table (perfect/tss_zako_paths.json.gz)**
+- In the simulator, for scripts 0-35 x direction x speeds 8-20, the formation was spawned with the player held still at 8 places, and the position of each zako was recorded every frame.
+- The paths relative to the spawn position are grouped by (speed, path, group direction, member) (4244 candidates, 616 KB).
+- For paths whose movement depends on the player's position (16 of the 32), only the part up to where the records with different player positions split is used. Beyond it, the last movement is extended in a straight line.
+- To rebuild: `python3 tss_zako_paths.py build --rom twinspri.zip --bios neogeo.zip --jobs 4` (`info` lists the contents).
+- During a match, each zako's path since it appeared is checked against the candidates of the table, and the matching candidates give its future positions (ZakoPaths). In simulator tests with a moving player, over 99.9% of the positions looked up 10, 30 and 60 frames ahead matched exactly (90%, 88% and 85% of them could be looked up).
+
+**When clearing happens**
+- Only while no perfect plan is running (a formation without a plan, after giving up a plan, a formation whose plan was skipped for a charged shot, ...).
+- While 1 zako is gone outside the chain (after the trigger) and the chain goes on, no shots are fired. However, if zako are expected to remain after the chain that continues from the blasts on the field now (the size, timing and power of the blasts applied to the zako's future positions from the table), the perfect can no longer be made, so the player shoots.
+- It comes before the next formation's waiting position (`--prep`). Bosses, charged shots and shooting sent attacks still come first.
+- Disable it with `--no-zako-clear` (the previous behavior: head for the next formation's waiting position, or chase and shoot the remaining zako if there is none).
+
+**How the target and position are chosen (ZakoClear)**
+- For each target, the first time it can be hit (the player reaches the zako's X at that time and the shot gets there). The shooting height is the current height, or $1800 or $2800 below the zako (up to $7800).
+- It also checks that no other zako comes down onto the shooting position from a little before firing to a little after the hit.
+- Zako destroyed by the blasts of destroyed zako (the chain) are followed too, and the target with the earliest expected end of the formation is chosen. A chain that also destroys the orb is favored a little.
+- The position to head for is $1C00 below the target. The movement is chosen by the lookahead like the other goals (not getting hit comes first).
+- A shot is fired only when the table shows that a shot fired now hits the target (press and release).
+
+**Simulator tests (character 3; the whole agent running; mean frames until the formation ends)**
+
+| Situation | Clearing | Chasing (no waiting position) | Waiting position (previous) |
+|---|---|---|---|
+| Broken formation (1 zako destroyed midway; 40 cases) | **192.3** | 210.5 | 240.8 |
+| Formation without a plan (30 cases) | **156.9** | 177.5 | 281.9 |
+| Check: broken formation (another 30 cases) | **192.6** | 202.8 | 229.4 |
+| Check: formation without a plan (another 30 cases) | **169.1** | 188.9 | 269.0 |
+
+- Hits were the same for all methods.
+- The thinking time grew by about 0.5 ms per frame on average.
+
 ## Luring parabolic attacks to the screen edge (Agent.observe / lure_goal, 2026-11-30)
 
 **How sent attacks aim, as confirmed in the simulator**

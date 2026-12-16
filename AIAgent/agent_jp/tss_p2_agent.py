@@ -500,6 +500,7 @@ HIT_STATES_REAL = True
 
 PERFECT = None           # 編隊のパーフェクトの手順（tss_perfect_play.PerfectPlayer）。main() の --perfect で読み込む
 CHARGE = None            # 溜め撃ちのエキストラアタック（tss_charge.ChargeEX）。main() で作る（--no-charge-ex で止める）
+ZAKO_CLEAR = None        # 残ったザコを撃って片付ける（tss_zako_paths.ZakoClear）。main() で経路の表を読み込む（--no-zako-clear で止める）
 
 
 def predict_field(s: "State", frames: int, p2_input=None, kinds=None, p1_input=None):
@@ -1134,6 +1135,84 @@ class Agent:
             return (gx, gy, "chase", None)
         return None
 
+    # --- 残った編隊ザコを撃って片付け、次の編隊を早く出す（ZAKO_CLEAR。--no-zako-clear で止める） ----------------
+    # 編隊は、いくつかの小さな組（同じ動きをするザコの組）でできていて、組の動き（経路）は編隊をまたいで使い回されている
+    # （tss_zako_paths.py）。その経路の表で、残ったザコの先の位置を引き、倒したときに編隊が早く終わる相手を選んで、
+    # 撃てる位置へ動いて撃つ。次の編隊は、今の編隊のザコがいなくなってから約 20 フレームで始まるので、早く片付けるほど
+    # 次の編隊（と、そのパーフェクト）が早く来る。片付けるのは次のときだけ:
+    #   - パーフェクトの手順を実行していない（手順がない編隊・手順をやめた後・編隊が欠けていて手順を始めなかったなど）
+    #   - パーフェクトがもう取れない: 連鎖以外で消えたザコ（ショットで倒した・画面の外へ出た）が 2 匹以上、
+    #     または 1 匹で、連鎖が止まっている（爆風が残っていない）か、今ある爆風から続く連鎖では倒れないザコが残ると
+    #     見込める（連鎖が続く間で、全部倒れると見込める・分からないときは、撃たずに次に撃つ位置へ動いておく）。
+    #     まだ 1 匹も消えていない（起爆の前）なら片付けてよい（手順を実行していないので、そのままではパーフェクトにならない。
+    #     片付ける相手は連爆も含めて選ぶ）
+    # 動きは、ほかの目標と同じく先読みで選ぶ（被弾しない動きが先）。撃つのは、今撃ったショットが撃つ相手に当たると
+    # 表から分かるときだけ（押して放す。ショットの物体に空きがあるとき）。溜め撃ちの間は溜め撃ちの方を先にする
+    CLEAR_CHAIN_GAP = 3       # 爆風がなくなり、爆発で倒れた数がこのフレーム数増えなければ、連鎖は終わったとみなす
+    CLEAR_LOG = True
+
+    def clear_goal(self, s: State, perfect):
+        """片付けるなら目標 (x, y, "clear", 枠)、片付けないなら None"""
+        zc = ZAKO_CLEAR
+        ram = s.ram
+        goal = None
+        self.clear_hold = False
+        if zc is not None and ram is not None and ram[0x5928] and ram[0x597A] == 1 \
+                and not (perfect is not None and getattr(perfect, "active", None)):
+            alive = sum(1 for i in range(30) if ram[0x3400 + i * 0x100 + 0x28] and ram[0x3400 + i * 0x100 + 0x7B] in (1, 2, 3))
+            n, c = ram[0xD50E], ram[0xD50F]
+            if c != self.clear_chain[0]:
+                self.clear_chain = (c, self.logic_t)
+            nonchain = n - c - alive
+            # 連鎖が続いているか: 爆風（種類 0 の物体）が残っているか、爆発で倒れた数が増えたばかり
+            # （爆風は 30 フレームほど残り、その終わり近くでほかのザコを巻き込むこともある）
+            blasts = any(ram[0x3400 + i * 0x100 + 0x28] and ram[0x3400 + i * 0x100 + 0x7B] == 0 for i in range(30))
+            chain_on = blasts or self.logic_t - self.clear_chain[1] <= self.CLEAR_CHAIN_GAP
+            if alive:
+                self.speed, self.shot_vy = SPD.p2_speeds(ram)
+                zc.update(ram)
+                if nonchain == 1 and chain_on:
+                    # 起爆の後の連鎖が続いている: 今ある爆風から続く連鎖で、残ったザコが全部倒れると見込めるか、分からないなら、
+                    # 撃たずに、次に撃つ位置へ動いておくだけ（連鎖でパーフェクトになるかもしれない）。残るザコがあると
+                    # 見込めるなら、パーフェクトはもう取れないので撃つ
+                    self.clear_hold = zc.blast_chain(ram)[1] is not False
+                p = zc.plan(s.x, s.y, self.speed, self.shot_vy or self.SHOT_VY)
+                self.clear_plan = p
+                if p is not None:
+                    goal = (min(max(p[1], FIELD_X[0]), FIELD_X[1]), min(max(p[6], FIELD_Y[0]), FIELD_Y[1]), "clear", p[0])
+                    if self.clear_since is None and not self.clear_hold:
+                        self.clear_since = self.logic_t
+                        self.clear_stats["episodes"] += 1
+                        if self.CLEAR_LOG:
+                            print(f"[clear] f{s.frame}: formation {ram[0xD509]}: clear the {alive} zako left "
+                                  f"({n} came, {c} by explosion, {nonchain} lost outside the chain); first target slot {p[0]} at X {p[1]:#06x}"
+                                  + (f", hit in {p[3]} frames, formation over in ~{p[4]} frames ({p[5]} by the chain)" if p[2] is not None
+                                     else " (cannot reach it in time yet)"), file=sys.stderr, flush=True)
+                    self.clear_stats["frames"] += 1
+            if not alive and self.clear_since is not None:
+                if self.CLEAR_LOG:
+                    print(f"[clear] f{s.frame}: formation over {self.logic_t - self.clear_since} frames after starting to clear",
+                          file=sys.stderr, flush=True)
+                self.clear_since = None
+        if goal is None:
+            self.clear_plan = None
+        return goal
+
+    def clear_fire(self, s: State) -> int:
+        """片付けている間の A: 今撃ったショットが撃つ相手に当たると分かり、前のフレームに押しておらず、ショットの物体に空きがあれば押す"""
+        zc = ZAKO_CLEAR
+        if zc is None or s.ram is None or self.clear_hold:
+            return 0
+        if self.prev is not None and self.prev[2] & FIRE:
+            return 0
+        from tss_zako_paths import SHOT_OBJS
+        if all(s.ram[a + 0x28] for a in SHOT_OBJS):
+            return 0
+        if zc.fire_now(s.x, s.y, self.shot_vy or self.SHOT_VY):
+            self.clear_stats["shots"] += 1
+            return FIRE
+        return 0
+
     # 送られた攻撃（放物線で飛ぶもの）を画面の端へ誘導する（手順を実行していないとき。lure_goal を参照）
     LURE = True
     LURE_IN = 10 * DOT        # 端からこれだけ内側で待つ（端にぴったり付くと、避ける余裕がない）
@@ -1298,6 +1377,16 @@ class Agent:
         else:
             self.logic_t += 1
         now = self.logic_t
+        zc = ZAKO_CLEAR
+        if (zc is not None and s.ram is not None
+                and not (s.regs is not None and s.ram[0x5928] and not (FRAME_WAIT_PC[0] <= s.regs[17] <= FRAME_WAIT_PC[1]))):
+            # 編隊ザコの経路を表と照らし合わせる（ゲームの処理の途中の局面は、物体の一部だけが動いているので使わない）
+            try:
+                zc.zp.observe(s.ram, now)
+            except Exception as e:
+                self.clear_errors += 1
+                if self.clear_errors == 1:
+                    print(f"[clear] path tracking failed ({e})", file=sys.stderr, flush=True)
         for o in s.objects:
             if o.kind not in self.AIM_KINDS:
                 continue
@@ -1518,6 +1607,14 @@ class Agent:
         self.prev = None          # 前のフレームの (x, y, 押した方向)
         self.round_t = 0          # ラウンドの始めから何フレーム目か
         self.plan_seq = []        # これから押す方向の並び（途中で向きを変える動きのとき）
+        self.clear_plan = None    # 残ったザコを片付ける（clear_goal）: ZakoClear.plan の結果
+        self.clear_chain = (None, 0)   # (爆発で倒れた数 $10D50F, 最後に増えた時刻)
+        self.clear_since = None   # 片付け始めた時刻（ゲームの処理の回数）
+        self.clear_hold = False   # 起爆の後の連鎖を待っている（撃たない）
+        self.clear_errors = 0
+        self.clear_stats = {"episodes": 0, "frames": 0, "shots": 0}
+        if ZAKO_CLEAR is not None:
+            ZAKO_CLEAR.zp.reset()
         self.stats = {"zako_frames": 0, "zako_still": 0, "zako_fire": 0, "hurt": 0,   # 手順を実行していないときの集計
                       # 被弾（track_hurt。手順の実行中も数える）: 回数・減った体力・手順の途中だったか・いちばん近かった危ない物体
                       "hurt_plan": 0, "hurt_life": 0, "hurt_by": {},
@@ -1981,6 +2078,11 @@ class Agent:
             self.plan_age += 1
         self.fire_on = self.fire_ok(s)
         fire = self.fire_at(1) if self.fire_on else 0
+        if (self.goal is not None and self.goal[2] == "clear" and self.charge_fire is None
+                and not any(o.kind in self.ATTACK_KINDS and o.y > s.y for o in s.objects)):
+            # 片付けている間: 撃つ相手に当たると分かるときだけ押して放す（自機より上に送られた攻撃があるときは、ふだんの撃ち方）
+            fire = self.clear_fire(s)
+            self.fire_on = False              # 次のフレームの見込みの入力（next_hint）には A を入れない
         if (self.goal is not None and self.goal[2] == "wait" and self.charge_fire is None
                 and max(abs(s.x - self.goal[0]), abs(s.y - self.goal[1])) <= self.GOAL_HOLD_FIRE
                 and not any(o.kind in (1, 2, 3) for o in s.objects)):
@@ -2360,6 +2462,10 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                                 bits = 0                  # 何も押さない（練習メニューは 2P のボタンでも動くので、押したままにしない）
                             else:
                                 agent.goal = perfect.prep_goal(st) if hasattr(perfect, "prep_goal") else None
+                                if ZAKO_CLEAR is not None:
+                                    cg = agent.clear_goal(st, perfect)   # 残ったザコを片付ける（次の編隊の待つ位置より先）
+                                    if cg is not None:
+                                        agent.goal = cg
                                 g0 = agent.goal
                                 bits = agent.decide(st)
                                 if getattr(perfect, "survey", None) is not None:
@@ -2434,6 +2540,11 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
             print(f"[agent] plans chosen by the player's side: {getattr(perfect, 'side_picks', 0)} "
                   f"(right after contact: {getattr(perfect, 'slow_picks', 0)})", file=sys.stderr)
         print(f"[agent] MAME disconnected (decided {decided}, skipped {skipped}, mid-logic {mid_skips}, errors {errors}, broken {bad}, boss-rush frames {agent.boss_frames}, bosses destroyed {agent.boss_kills} / left {agent.boss_escapes}, reaper-center moves {agent.death_center_n}, center holds {agent.center_holds}, emergencies {agent.emergencies}, budget cuts {agent.budget_cuts} / emergency skips {agent.budget_skips})", file=sys.stderr)
+        if ZAKO_CLEAR is not None:
+            zs_ = ZAKO_CLEAR.zp.stats
+            print(f"[agent] zako clearing: {agent.clear_stats['episodes']} times, {agent.clear_stats['frames']} frames, "
+                  f"{agent.clear_stats['shots']} shots; path table: {zs_['matched']} of {zs_['seen']} zako matched, "
+                  f"{zs_['lost']} lost the match", file=sys.stderr)
         conn.close()
 
 
@@ -2514,6 +2625,9 @@ def main():
                     help="送られた攻撃（放物線で飛ぶもの）が飛び出すときに端へ寄って、落ちる位置を端へそらす動きを止める")
     ap.add_argument("--no-chase", action="store_true",
                     help="手順を実行していないとき、残った編隊ザコを追いかけて撃つ動きを止める（前の版: 上にいるザコの真下へ寄るだけ）")
+    ap.add_argument("--no-zako-clear", action="store_true",
+                    help="パーフェクトを逃したとき・編隊が欠けているときなどに、ザコの組の経路の表（perfect/tss_zako_paths.json.gz）で"
+                         "残ったザコの先の位置を引き、撃てる位置へ動いて撃って片付ける（次の編隊を早く出す）処理を止める")
     ap.add_argument("--prep", dest="prep", action="store_true", default=True,
                     help="次の編隊の手順の待機位置（手順の始まりの自機の位置）へ先に動く（tss_formation_seq の予測を使う）。既定で有効。"
                          "2026-12-02 の MAME の試験（相手は CPU、3 回ずつ）: 手順の始まりの待機位置からの距離が中央値 48 → 21 ドット、"
@@ -2742,6 +2856,12 @@ def main():
         print(f"[agent] charge attacks: level {CHARGE.level} extra attacks for the opponent's formations "
               f"{sorted(CHARGE.targets)} ({cpath})", file=sys.stderr)
     Agent.CHASE = not a.no_chase
+    global ZAKO_CLEAR
+    zp_path = os.path.join(script_dir, "perfect", "tss_zako_paths.json.gz")
+    if not a.no_zako_clear and os.path.exists(zp_path):
+        import tss_zako_paths as ZP
+        ZAKO_CLEAR = ZP.ZakoClear(ZP.ZakoPaths(ZP.load(zp_path)))
+        print(f"[agent] zako clearing: path table {os.path.basename(zp_path)} loaded", file=sys.stderr)
     Agent.BOSS_RUSH = not a.no_boss_rush
     Agent.BOSS_PREP = not a.no_boss_prep
     Agent.RISE_TRAP = not a.no_rise_trap
