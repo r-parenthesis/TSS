@@ -396,6 +396,7 @@ class ZakoPaths:
 
 SHOT_OBJS = (0x5B00, 0x5C00)     # 2P's normal shot objects (up to 2 at a time)
 SHOT_Y0 = 0x2C0                  # a shot appears at the player's Y + $2C0 on the frame A is pressed (then rises by the shot speed every frame)
+SHOT_TOP = 0xB000                # a shot vanishes once its Y passes about here (the simulator showed $A280-$B080; estimated late)
 FIELD_X = (0x9800, 0xD000)       # X range 2P's player can move in (same as tss_p2_agent.FIELD_X)
 FIELD_Y = (0x5000, 0xA000)       # Y likewise
 
@@ -441,6 +442,26 @@ class ZakoClear:
     LIN_EXTEND = 20              # frames the path is extended in a straight line beyond what the table knows
     SHOT_GAP = 4                 # interval between hits on the same zako (frames; for pressing and releasing, and up to 2 shots at a time)
     ORB_BONUS = 60               # when the chain also destroys the orb, subtract this from the expected end of the formation
+    # Keep the target (2026-12-17): choosing the target anew every frame made targets with the same expected end, and targets
+    # reachable with 0 frames to spare, swap every frame, and the goal X went back and forth (in the simulator, in 8700 frames of
+    # clearing, the X jumped by 16 dots or more 175 times and went back within 3 frames 29 times). A new target must leave
+    # KEEP_SLACK frames to spare; the current target counts as reachable even KEEP_LATE frames late, and is kept while its
+    # expected end is within KEEP_MARGIN frames of the best. The current target is also scored at the hit time chosen before
+    # (choosing the hit time anew every frame changed it with the player's movement, the chain's expected end moved by 20 frames
+    # or more, and targets kept swapping; the same when heading for a target that cannot be reached in time)
+    KEEP_SLACK = 2               # frames to spare required of a new target (frames needed to move must be this much less than the firing time)
+    KEEP_LATE = 2                # the current target counts as reachable even this many frames late
+    KEEP_MARGIN = 8              # keep the current target if its expected end is at most this much later than the best target's (also when heading for an unreachable target)
+    # Confirm before switching targets (2026-12-17): even with the rules above, the current target crossing the reachable /
+    # unreachable border back and forth, or the chain's expected end jumping with changes in the prediction, still made the target
+    # go back within 3 frames (13 times in 6 tests). Switch when another target has been the best for SWITCH_CONFIRM frames in a
+    # row, or when the current target cannot be hit for SWITCH_CONFIRM frames in a row. Switch at once when the current target is
+    # gone (destroyed or off the screen). Whether to fire is decided every frame by fire_now, so no chance to fire is lost
+    SWITCH_CONFIRM = 2
+    # When no shot object is free, other targets do not use firing times before one becomes free (not used for the current
+    # target: the shots on the screen were fired at it, and become free when they hit. Using it for the current target made the
+    # estimate jump each time a shot hit and freed its object, and the target went back and forth)
+    SHOT_WAIT = True
     BIG = (0xB00, 0xE00, 0x1000, 0x1100, 0x1280)   # half widths of the blast's big box (original level 0-4)
     SMALL = (0x400, 0x800, 0x900, 0xC00, 0x1000)    # the small box
 
@@ -449,11 +470,18 @@ class ZakoClear:
         self.preds = {}
         self.tg = []
         self.info = {}
+        self.cur = None           # current target (slot, time tracking started, hit time). A slot reused by another zako is another target
+        self.last = None          # result of plan returned on the previous frame
+        self.pend = None          # target waiting to be switched to (slot, frames it has been the best)
+        self.miss = 0             # frames in a row the current target could not be hit
+        self.shot_ys = []         # Y of the shots on the screen (if no shot object is free, the time one becomes free is estimated from these)
+        self.fire_from = 1        # earliest firing time (decided in plan)
 
     def update(self, ram):
         """Looks up the future positions of each zako for this frame: preds[slot] = [1 frame ahead, 2 frames ahead, ...] (until
         unknown; "gone" once it has left). info[slot] = (kind, bubble state, level, HP, box half width)"""
         self.preds, self.info, self.tg = {}, {}, []
+        self.shot_ys = [struct.unpack(">H", bytes(ram[a:a + 2]))[0] for a in SHOT_OBJS if ram[a + 0x28]]
         for i in range(30):
             o = P2F + i * 0x100
             if not ram[o + 0x28] or ram[o + 0x7B] not in ZAKO_KINDS:
@@ -513,14 +541,17 @@ class ZakoClear:
                     return True
         return False
 
-    def first_hit(self, i, half, px, py, vm, vs):
+    def first_hit(self, i, half, px, py, vm, vs, slack=0, only_th=None, fire_from=1):
         """First time the zako in slot i can be hit: (hit time th, firing time tf, shooting X, lateness, Y to head for).
-        If no time is in time, the time with the smallest lateness (frames needed to move - firing time; lateness > 0). None if neither"""
+        If no time is in time, the time with the smallest lateness (frames needed to move - firing time; lateness > 0). None if neither.
+        slack: frames to spare required to count as reachable (if negative, up to that many frames late counts as reachable;
+        lateness is returned as 0). If no time leaves that much to spare, the first time reachable with less to spare.
+        only_th: check only this hit time. fire_from: earliest firing time (earlier firing times are not checked)"""
         seq = self.preds.get(i, ())
-        late = None
+        late = tight = None
         vm = max(1, vm)
         tries = 0
-        for th in range(1, len(seq) + 1):
+        for th in (range(1, len(seq) + 1) if only_th is None else (only_th,) if 1 <= only_th <= len(seq) else ()):
             p = seq[th - 1]
             if p == "gone":
                 break
@@ -535,19 +566,24 @@ class ZakoClear:
                     continue
                 j = max(0, -(-(zy - half - self.HIT_Y - y - SHOT_Y0) // vs))   # frames until the shot gets there
                 tf = th - j
-                if tf < 1:
-                    continue
+                if tf < fire_from:
+                    continue                    # no shot object is free (cannot fire until a shot on the screen vanishes)
                 d = max(rx, -(-abs(y - py) // vm)) - tf
-                if d <= 0:
+                if d <= max(0, -slack):
                     tries += 1
                     if tries > self.SAFE_TRIES:
-                        return late
+                        return tight or late
                     if not self._safe_at(i, zx, y, tf, th):
                         continue                # a zako comes down onto the shooting position (cannot go there, or dangerous to)
-                    return th, tf, zx, 0, max(y, min(zy - self.STAND_DY, self.SHOOT_Y_MAX))
+                    hit = (th, tf, zx, 0, max(y, min(zy - self.STAND_DY, self.SHOOT_Y_MAX)))
+                    if d <= -slack:
+                        return hit
+                    if tight is None:
+                        tight = hit             # not enough to spare: use this if no later time leaves enough
+                    continue
                 if late is None or d < late[3]:
                     late = (th, tf, zx, d, min(y, py))   # when heading for a target that cannot be reached in time, do not move up
-        return late
+        return tight or late
 
     def _safe_at(self, i, x, y, tf, th):
         """Whether staying at the shooting position (x, y) from SAFE_PRE frames before firing until SAFE_POST frames after the hit
@@ -640,27 +676,79 @@ class ZakoClear:
         for i in self.info:
             ex = self.zp.exit_in(i)
             ends[i] = ex if ex is not None else self.LATE_END
-        best = None
-        for i, need, half in self.tg:
-            h = self.first_hit(i, half, px, py, vm, vs)
-            if h is None:
-                continue
+        cur = None
+        if self.cur is not None:
+            z = self.zp.track.get(self.cur[0])
+            if z is not None and z["t0"] == self.cur[1]:
+                cur = self.cur[0]
+        now = self.zp.now
+        # earliest firing time: if no shot object is free, the frame after the shot that vanishes first vanishes
+        self.fire_from = 1
+        if self.SHOT_WAIT and len(self.shot_ys) >= len(SHOT_OBJS):
+            self.fire_from = 1 + min(max(0, -(-(SHOT_TOP - y) // max(1, vs))) for y in self.shot_ys) + 1
+
+        def score(i, need, h):
             th, tf, zx, late, zy = h
             if late > 0:
                 # cannot be reached in time from here: move toward the target with the smallest lateness (no firing plan)
-                key = (1, late, th)
-                if best is None or key < best[0]:
-                    best = (key, (i, zx, None, th, None, 0, zy))
-                continue
+                return (1, late, th), (i, zx, None, th, None, 0, zy)
             tk = th + (need - 1) * self.SHOT_GAP
             dead = self.chain(i, tk)
             end = max([t for t in dead.values()] + [e for j, e in ends.items() if j not in dead])
             if any(self.info[j][0] == 3 for j in dead):
                 end -= self.ORB_BONUS
-            key = (0, end, tk)
-            if best is None or key < best[0]:
-                best = (key, (i, zx, tf, th, end, len(dead), zy))
-        return best[1] if best else None
+            return (0, end, tk), (i, zx, tf, th, end, len(dead), zy)
+
+        best = keep = None
+        for i, need, half in self.tg:
+            if i == cur:
+                # current target: the better of the hit time chosen before and a newly chosen one (scoring only at the time
+                # chosen before makes it look worse than other targets once it can be hit earlier, and the targets swap)
+                hs = [self.first_hit(i, half, px, py, vm, vs, slack=-self.KEEP_LATE, only_th=self.cur[2] - now),
+                      self.first_hit(i, half, px, py, vm, vs, slack=-self.KEEP_LATE)]
+            else:
+                hs = [self.first_hit(i, half, px, py, vm, vs, slack=self.KEEP_SLACK, fire_from=self.fire_from)]
+            cs = [score(i, need, h) for h in hs if h is not None]
+            if not cs:
+                continue
+            cand = min(cs, key=lambda c: c[0])
+            if i == cur and hs[0] is not None and cs[0] is not cand and cs[0][0][0] == cand[0][0] \
+                    and cs[0][0][1] <= cand[0][1] + self.KEEP_MARGIN:
+                # for the same target, keep heading for the position of the hit time chosen before if its expectation is close
+                # (other targets are compared with the better expectation. When heading for an unreachable target, the
+                # position kept swapping between two hit times)
+                cand = (cand[0], cs[0][1])
+            if best is None or cand[0] < best[0]:
+                best = cand
+            if i == cur:
+                keep = cand
+        if keep is not None and best is not keep and keep[0][0] == best[0][0] and keep[0][1] <= best[0][1] + self.KEEP_MARGIN:
+            best = keep              # keep the current target (do not choose again while the difference is small)
+        if cur is not None and best is not None and best[1][0] != cur:
+            if keep is not None:
+                # another target is the best: switch once this has lasted SWITCH_CONFIRM frames
+                n = self.pend[1] + 1 if self.pend is not None and self.pend[0] == best[1][0] else 1
+                self.pend = (best[1][0], n)
+                self.miss = 0
+                if n < self.SWITCH_CONFIRM:
+                    best = keep
+            else:
+                # the current target cannot be hit: keep the previous goal until this has lasted SWITCH_CONFIRM frames
+                self.miss += 1
+                if self.miss < self.SWITCH_CONFIRM and self.last is not None and self.last[0] == cur:
+                    return self.last
+        if best is None or best[1][0] == cur:
+            self.pend = None
+        if best is None or best[1][0] != cur or keep is not None:
+            self.miss = 0
+        if best is None:
+            self.cur = self.last = None
+            return None
+        i = best[1][0]
+        z = self.zp.track.get(i)
+        self.cur = (i, z["t0"], now + best[1][3]) if z is not None else None
+        self.last = best[1]
+        return best[1]
 
 
 def main():

@@ -940,6 +940,38 @@ These movements are tabulated in advance, and after missing a perfect, when a fo
 - Hits were the same for all methods.
 - The thinking time grew by about 0.5 ms per frame on average.
 
+**Keeping the target (2026-12-17)**
+- In match records, the goal X while clearing sometimes went back and forth every frame (e.g. $CC00 → $AF8A → $CC00). In the simulator too, in about 18600 frames of clearing, the goal X jumped by 16 dots or more about 380 times (total of 4 tests; about 100 of them because the target was destroyed), and went back within 3 frames 56 times.
+- The cause was choosing the target anew every frame.
+  - A target reachable with 0 frames to spare was chosen, so a small deviation of the player made it unreachable; the agent moved to another target and came back the next frame.
+  - The expected end of the formation is set by the remaining zako that leaves last, so many targets have the same expected end and swap on a 1-frame difference in when they fall.
+  - The hit time was also chosen anew every frame, so it changed with the player's movement and the chain's expected end moved by 20 frames or more.
+- Now:
+  - A new target must leave 2 frames to spare (`KEEP_SLACK`; if no time leaves that much, a time with less is still chosen).
+  - The current target counts as reachable even 2 frames late (`KEEP_LATE`), and is kept while its expected end is within 8 frames of the best target's (`KEEP_MARGIN`; also when heading for an unreachable target).
+  - The current target is scored with the better of the hit time chosen before and a newly chosen one.
+- Simulator tests (the same 4 tests as above; 40 cases each):
+
+| | Times the goal X jumped (excluding those because the target was destroyed) | Back and forth within 3 frames | Mean until the formation ends (mean of the 4) | Hits |
+|---|---|---|---|---|
+| Before | 282 | 56 | 176.3 | 48 |
+| Keeping the target | 153 | 7 | 176.8 | 48 |
+| + switch confirmation, shot slots | **52** | **3** | 178.1 | 48 |
+
+**Switch confirmation and shot slots (2026-12-17)**
+- Even with the target kept, the goal still went back within 3 frames at times. The current target crossed the reachable / unreachable border back and forth, or the chain's expected end jumped with changes in the prediction.
+- Now:
+  - The agent switches when another target has been the best for 2 frames in a row, or when the current target cannot be hit for 2 frames in a row (`SWITCH_CONFIRM`). Until then the previous goal is kept. When the current target is gone (destroyed or off the screen), the agent switches at once. Whether to fire is decided every frame, so no chance to fire is lost.
+  - For the same target, the agent keeps heading for the position of the hit time chosen before if its expectation is within 8 frames of a newly chosen time. When heading for an unreachable target, the position swapped between two hit times every frame (all the remaining back-and-forth was this).
+  - When both shot objects are in use, other targets do not use firing times before a shot vanishes at the top of the screen (Y $B000) (`SHOT_WAIT`). This is not used for the current target: the shots on the screen were fired at it and become free when they hit. Using it for the current target made the estimate jump each time a shot hit and freed its object, and the back-and-forth grew from 3 to 21.
+- With 2 more tests (random seed 3), 6 tests in all, the results are below. The mean until the formation ends was 1.4 frames later over the 4 tests and the same over the 6 tests; we regard this as within the noise.
+
+| 6 tests | Times the goal X jumped (excluding those because the target was destroyed) | Back and forth within 3 frames | Mean until the formation ends | Hits |
+|---|---|---|---|---|
+| Keeping the target | 230 | 13 | 176.6 | 76 |
+| + switch confirmation (no shot slots) | 85 | 2 | 176.3 | 76 |
+| + switch confirmation, shot slots | **79** | **3** | 176.6 | 76 |
+
 ## Luring parabolic attacks to the screen edge (Agent.observe / lure_goal, 2026-11-30)
 
 **How sent attacks aim, as confirmed in the simulator**

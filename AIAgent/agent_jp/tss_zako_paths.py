@@ -390,6 +390,7 @@ class ZakoPaths:
 
 SHOT_OBJS = (0x5B00, 0x5C00)     # 2P の通常のショットの物体（同時に 2 発まで）
 SHOT_Y0 = 0x2C0                  # ショットは、A を押したフレームに自機の Y + $2C0 に出る（その後、毎フレームショットの速さずつ上がる）
+SHOT_TOP = 0xB000                # ショットは、Y がおよそここを越えると消える（シミュレーターで $A280〜$B080 まで見えた。遅めに見積もる）
 FIELD_X = (0x9800, 0xD000)       # 2P の自機が動ける X の範囲（tss_p2_agent.FIELD_X と同じ）
 FIELD_Y = (0x5000, 0xA000)       # 同じく Y
 
@@ -432,6 +433,24 @@ class ZakoClear:
     LIN_EXTEND = 20              # 表で分からなくなった先を、まっすぐ延ばすフレーム数
     SHOT_GAP = 4                 # 同じザコに続けて当てる間隔（フレーム。押して放すのと、同時に 2 発までの分）
     ORB_BONUS = 60               # 連爆でオーブも倒れるとき、編隊が終わる見込みからこれだけ引いて比べる
+    # 撃つ相手を続ける（2026-12-17）: 毎フレーム相手を選び直すと、見込みが同じ相手どうしや、余裕 0 フレームで間に合う相手が
+    # 1 フレームごとに入れ替わり、目標の X が左右に往復していた（シミュレーターで片付けの 8700 フレームのうち、X が 16 ドット
+    # 以上跳んだのが 175 回、3 フレーム以内の往復が 29 回）。新しく選ぶ相手には KEEP_SLACK フレームの余裕を求め、
+    # 今の相手は KEEP_LATE フレーム遅れても間に合うものとして、編隊が終わる見込みが KEEP_MARGIN フレーム以内なら続ける。
+    # 今の相手は、前に決めた当たる時刻のまま見込みを出す（当たる時刻を毎フレーム選び直すと、自機の動きで当たる時刻が変わり、
+    # 連爆の見込みが 20 フレーム以上ぶれて、相手どうしが入れ替わり続けた。間に合わない相手へ寄るときも同じ）
+    KEEP_SLACK = 2               # 新しく選ぶ相手に求める余裕（移動にかかるフレーム数が、撃つ時刻よりこれだけ早いこと）
+    KEEP_LATE = 2                # 今の相手は、これだけ遅れても間に合うものとする
+    KEEP_MARGIN = 8              # 今の相手の見込みが、いちばん良い相手よりこれだけ遅くても続ける（間に合わない相手へ寄るときも同じ）
+    # 目標を切り替える前に確かめる（2026-12-17）: 上の決まりを入れても、今の相手が間に合うかどうかの境目を行き来したり、
+    # 連爆の見込みが予測の変化で跳んだりして、3 フレーム以内に目標が往復することが残っていた（6 通りの試験で 13 回）。
+    # ほかの相手が SWITCH_CONFIRM フレーム続けていちばん良いとき、または今の相手に SWITCH_CONFIRM フレーム続けて当てられない
+    # ときに切り替える。今の相手がいなくなった（倒れた・画面から出た）ときは、すぐ切り替える。撃つかどうかは fire_now で
+    # 毎フレーム決めるので、撃つ機会は減らない
+    SWITCH_CONFIRM = 2
+    # ショットの物体に空きがないとき、ほかの相手は、空くまでを撃つ時刻にしない（今の相手には使わない: 今あるショットは今の相手へ
+    # 撃ったもので、当たれば空く。今の相手にも使うと、ショットが当たって空くたびに見込みが跳び、目標が往復した）
+    SHOT_WAIT = True
     BIG = (0xB00, 0xE00, 0x1000, 0x1100, 0x1280)   # 爆風の大きい箱の半幅（もとのレベル 0〜4）
     SMALL = (0x400, 0x800, 0x900, 0xC00, 0x1000)    # 小さい箱
 
@@ -440,11 +459,18 @@ class ZakoClear:
         self.preds = {}
         self.tg = []
         self.info = {}
+        self.cur = None           # 今の撃つ相手（枠, 追い始めた時刻, 当たる時刻）。枠が別のザコに使われたら別の相手
+        self.last = None          # 前のフレームに返した plan の結果
+        self.pend = None          # 切り替えを待っている相手（枠, いちばん良かったフレーム数）
+        self.miss = 0             # 今の相手に当てられないフレームが続いた数
+        self.shot_ys = []         # 画面にあるショットの Y（ショットの物体に空きがなければ、空く時刻をこれから見積もる）
+        self.fire_from = 1        # 撃てるいちばん早い時刻（plan で決める）
 
     def update(self, ram):
         """このフレームの各ザコの先の位置を引いておく: preds[枠] = [1 フレーム先, 2 フレーム先, …]（分からなくなるところまで。
         いなくなる先は "gone"）。info[枠] = (種類, 泡の状態, レベル, 体力, 箱の半幅)"""
         self.preds, self.info, self.tg = {}, {}, []
+        self.shot_ys = [struct.unpack(">H", bytes(ram[a:a + 2]))[0] for a in SHOT_OBJS if ram[a + 0x28]]
         for i in range(30):
             o = P2F + i * 0x100
             if not ram[o + 0x28] or ram[o + 0x7B] not in ZAKO_KINDS:
@@ -503,14 +529,17 @@ class ZakoClear:
                     return True
         return False
 
-    def first_hit(self, i, half, px, py, vm, vs):
+    def first_hit(self, i, half, px, py, vm, vs, slack=0, only_th=None, fire_from=1):
         """枠 i のザコに初めて当てられる (当たる時刻 th, 撃つ時刻 tf, 撃つ X, 遅れ, 向かう Y)。
-        間に合う時刻がなければ、遅れ（移動にかかるフレーム数 - 撃つ時刻）がいちばん小さい時刻（遅れ > 0）。どちらもなければ None"""
+        間に合う時刻がなければ、遅れ（移動にかかるフレーム数 - 撃つ時刻）がいちばん小さい時刻（遅れ > 0）。どちらもなければ None。
+        slack: 間に合うとみなすのに求める余裕のフレーム数（負なら、その分の遅れまで間に合うとみなす。遅れは 0 として返す）。
+        余裕のある時刻がなければ、余裕が足りなくても間に合う最初の時刻。only_th: この当たる時刻だけを調べる。
+        fire_from: 撃てるいちばん早い時刻（これより早く撃つ時刻は調べない）"""
         seq = self.preds.get(i, ())
-        late = None
+        late = tight = None
         vm = max(1, vm)
         tries = 0
-        for th in range(1, len(seq) + 1):
+        for th in (range(1, len(seq) + 1) if only_th is None else (only_th,) if 1 <= only_th <= len(seq) else ()):
             p = seq[th - 1]
             if p == "gone":
                 break
@@ -525,19 +554,24 @@ class ZakoClear:
                     continue
                 j = max(0, -(-(zy - half - self.HIT_Y - y - SHOT_Y0) // vs))   # ショットが届くまでのフレーム数
                 tf = th - j
-                if tf < 1:
-                    continue
+                if tf < fire_from:
+                    continue                    # ショットの物体に空きがない（今あるショットが消えるまで撃てない）
                 d = max(rx, -(-abs(y - py) // vm)) - tf
-                if d <= 0:
+                if d <= max(0, -slack):
                     tries += 1
                     if tries > self.SAFE_TRIES:
-                        return late
+                        return tight or late
                     if not self._safe_at(i, zx, y, tf, th):
                         continue                # 撃つ位置にザコが降りてくる（そこには行けない・行くと危ない）
-                    return th, tf, zx, 0, max(y, min(zy - self.STAND_DY, self.SHOOT_Y_MAX))
+                    hit = (th, tf, zx, 0, max(y, min(zy - self.STAND_DY, self.SHOOT_Y_MAX)))
+                    if d <= -slack:
+                        return hit
+                    if tight is None:
+                        tight = hit             # 余裕が足りない: もっと先に余裕のある時刻がなければ、これにする
+                    continue
                 if late is None or d < late[3]:
                     late = (th, tf, zx, d, min(y, py))   # 間に合わない相手へ寄るときは、上へは動かない
-        return late
+        return tight or late
 
     def _safe_at(self, i, x, y, tf, th):
         """撃つ位置 (x, y) に、撃つ SAFE_PRE フレーム前から当たる SAFE_POST フレーム後まで（撃つ相手は当たるまで）とどまって、
@@ -628,27 +662,77 @@ class ZakoClear:
         for i in self.info:
             ex = self.zp.exit_in(i)
             ends[i] = ex if ex is not None else self.LATE_END
-        best = None
-        for i, need, half in self.tg:
-            h = self.first_hit(i, half, px, py, vm, vs)
-            if h is None:
-                continue
+        cur = None
+        if self.cur is not None:
+            z = self.zp.track.get(self.cur[0])
+            if z is not None and z["t0"] == self.cur[1]:
+                cur = self.cur[0]
+        now = self.zp.now
+        # 撃てるいちばん早い時刻: ショットの物体に空きがなければ、いちばん早く消えるショットが消えた次のフレーム
+        self.fire_from = 1
+        if self.SHOT_WAIT and len(self.shot_ys) >= len(SHOT_OBJS):
+            self.fire_from = 1 + min(max(0, -(-(SHOT_TOP - y) // max(1, vs))) for y in self.shot_ys) + 1
+        def score(i, need, h):
             th, tf, zx, late, zy = h
             if late > 0:
                 # 今からでは間に合わない: 間に合わなさのいちばん小さい相手の位置へ寄っておく（撃つ予定は立てない）
-                key = (1, late, th)
-                if best is None or key < best[0]:
-                    best = (key, (i, zx, None, th, None, 0, zy))
-                continue
+                return (1, late, th), (i, zx, None, th, None, 0, zy)
             tk = th + (need - 1) * self.SHOT_GAP
             dead = self.chain(i, tk)
             end = max([t for t in dead.values()] + [e for j, e in ends.items() if j not in dead])
             if any(self.info[j][0] == 3 for j in dead):
                 end -= self.ORB_BONUS
-            key = (0, end, tk)
-            if best is None or key < best[0]:
-                best = (key, (i, zx, tf, th, end, len(dead), zy))
-        return best[1] if best else None
+            return (0, end, tk), (i, zx, tf, th, end, len(dead), zy)
+
+        best = keep = None
+        for i, need, half in self.tg:
+            if i == cur:
+                # 今の相手: 前に決めた当たる時刻と、選び直した時刻の、見込みの良い方（前に決めた時刻だけで比べると、
+                # もっと早く当てられるようになったときに、ほかの相手より悪く見えて入れ替わる）
+                hs = [self.first_hit(i, half, px, py, vm, vs, slack=-self.KEEP_LATE, only_th=self.cur[2] - now),
+                      self.first_hit(i, half, px, py, vm, vs, slack=-self.KEEP_LATE)]
+            else:
+                hs = [self.first_hit(i, half, px, py, vm, vs, slack=self.KEEP_SLACK, fire_from=self.fire_from)]
+            cs = [score(i, need, h) for h in hs if h is not None]
+            if not cs:
+                continue
+            cand = min(cs, key=lambda c: c[0])
+            if i == cur and hs[0] is not None and cs[0] is not cand and cs[0][0][0] == cand[0][0] \
+                    and cs[0][0][1] <= cand[0][1] + self.KEEP_MARGIN:
+                # 同じ相手でも、前に決めた当たる時刻の見込みとの差が小さいなら、その時刻の位置へ向かい続ける（ほかの相手とは
+                # 良い方の見込みで比べる。間に合わない相手へ寄るときに、寄る先が 2 つの時刻の間で入れ替わり続けていた）
+                cand = (cand[0], cs[0][1])
+            if best is None or cand[0] < best[0]:
+                best = cand
+            if i == cur:
+                keep = cand
+        if keep is not None and best is not keep and keep[0][0] == best[0][0] and keep[0][1] <= best[0][1] + self.KEEP_MARGIN:
+            best = keep              # 今の相手を続ける（見込みの差が小さいなら選び直さない）
+        if cur is not None and best is not None and best[1][0] != cur:
+            if keep is not None:
+                # ほかの相手がいちばん良い: SWITCH_CONFIRM フレーム続いたら切り替える
+                n = self.pend[1] + 1 if self.pend is not None and self.pend[0] == best[1][0] else 1
+                self.pend = (best[1][0], n)
+                self.miss = 0
+                if n < self.SWITCH_CONFIRM:
+                    best = keep
+            else:
+                # 今の相手に当てられない: SWITCH_CONFIRM フレーム続くまでは、前の目標のまま
+                self.miss += 1
+                if self.miss < self.SWITCH_CONFIRM and self.last is not None and self.last[0] == cur:
+                    return self.last
+        if best is None or best[1][0] == cur:
+            self.pend = None
+        if best is None or best[1][0] != cur or keep is not None:
+            self.miss = 0
+        if best is None:
+            self.cur = self.last = None
+            return None
+        i = best[1][0]
+        z = self.zp.track.get(i)
+        self.cur = (i, z["t0"], now + best[1][3]) if z is not None else None
+        self.last = best[1]
+        return best[1]
 
 
 def main():
