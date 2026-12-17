@@ -1271,6 +1271,12 @@ class Agent:
     # and a reaper caught it (2026-12-07 test, round 3). Another candidate is chosen only if its real hit comes later
     CENTER_HOLD = 40
     DEATH_ROOM = 32 * DOT     # while a reaper is on the field, this much room to the edges counts as enough
+    # Compare the reaper items before "the later the boxes get close" even while bombs remain (DEATH_FIRST, 2026-12-17): with
+    # bombs, the reaper items were compared later, so the agent was driven into corners by a reaper or rows of zako and used a
+    # bomb (2 of the 3 bombs in the record 20261217_213109. In tests running the agent in the simulator from the recorded
+    # states, bombs were used in 17 of 31 runs -> 6. Whether life really drops is still compared first, as before).
+    # MAME test against character 12 (character 3, 68 rounds): hits per 10 minutes 2.04 -> 1.11, bombs 5.54 -> 4.56
+    DEATH_FIRST = True
     AIM_KINDS = (10, 11, 12)  # attacks that fly in a parabola aimed at the player's X at the frame of launch
     LAUNCH_WAIT = 27          # game logic runs from appearing to launching (297 of 366 in MAME were 27)
     LURE_LEAD = 6             # start heading out this many frames earlier than needed to reach the edge
@@ -1970,7 +1976,10 @@ class Agent:
                 first = plan[0] if isinstance(plan, (list, tuple)) else plan
                 dk = death_key(plan, room)
                 rk = rise_key(plan)
-                dk_first = dk if s.bombs == 0 else (0, 0)
+                # with no bombs (being caught by the reaper cannot be prevented), compare the reaper items before "the later the
+                # boxes get close" (MAME test of 2026-12-07: comparing the boxes first kept the agent in a corner while avoiding
+                # nearby attacks, and the reaper caught it). With DEATH_FIRST, also while bombs remain
+                dk_first = dk if s.bombs == 0 or self.DEATH_FIRST else (0, 0)
                 # 1) the later life really drops the better (not dropping is best)
                 # 2) the later the boxes get close (hit with the margin judgement) the better
                 # 2.5) while a reaper is on the field: the later it reaches the player after the move the better, and DEATH_ROOM or more
