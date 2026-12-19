@@ -2175,3 +2175,99 @@ recorded states; in brackets, keeping the previous input):
 | | 20261208_232635 | 86.7% (86.5%) | 85.1% (59.2%) |
 
 Computing the guess takes 0.05-0.07 ms on average while a plan runs, and 0.004 ms otherwise.
+
+## A formula for sent attacks, the attack queue, and the engulf check (tss_attack_formula.py, 2026-12-18)
+
+**A formula for how attacks fly (`tss_attack_formula.py`)**
+- Predicts the path of sent attacks (kind 10 and 11) with a formula, without the simulator. The meaning of the values and the rules at launch are described at the top of the file (checked with 7 records).
+- There are 3 ways to fly (object +$A1): 0 = parabola, 1 = straight line that bounces off the ceiling, 2 = vertical drop.
+- Only 3 things are random: the spread of the aimed X (±(+$A3 × 4 dots)), a longer flight time, and the gravity while a vertical drop falls.
+- `hit_chance` gives the chance (0-1) that an attack not yet launched comes near the player's path, summing over that randomness.
+
+**A prefilter before the aim check during a plan (`PerfectPlayer.AIM_PREFILTER`, `--no-aim-prefilter`)**
+- The check that shifts the aim of an attack launching during a plan (see "Diverting the aim of attacks launching midway through a plan" above) runs one lookahead per attack (about 5 ms).
+- Before it, compute the chance with the formula (about 0.1 ms). If it is below `AIM_PRE_P` (0.03), skip the lookahead.
+- The player's path is the plan's path (`tss_plan_paths`), approached from the current position at the player's speed. To cover the difference in the path, the near distance is `AIM_PRE_PAD` (6 dots) wider than `AIM_SAFE`.
+- Attacks the formula does not handle (kind 12, way to fly 3 or more, already moving) still get the lookahead.
+- When the player is more than `AIM_PRE_DEV` (8 dots) away from the plan's path, the lookahead runs without the formula too. In a test (15 rounds), the 5 attacks the formula missed were all in plans started 23-76 dots from the waiting position, or in the middle of a plan after a dodge.
+- `--aim-pre-dry` (for testing) only counts the chances; it does not skip the lookahead and compares the two. `[agent] aim prefilter: {...}` at the end of a match shows the time of the formula and the lookahead, and, for each band of chance, whether the lookahead came near.
+
+**The queue of attacks to send (`queued`, `Agent.ATT_QUEUE`, `--no-attack-queue`)**
+- Attacks sent by 1P's chain first go into a queue (read position $10CAF0, write position $10CAF1, interval $10CAF2, contents from $10CB00). From there, one comes out in 2P's field every 9 runs of the game logic.
+- Attacks are queued:
+  - when a formation zako explodes and the chain count is an even number of 4 or more (Normal Attack);
+  - when a sent attack is destroyed. Destroying a Normal Attack sends back a Reverse Attack; destroying a Reverse Attack sends back an Extra Attack (indestructible);
+  - during a Fever ($10C251 not 0), each time the hit count goes up, except for the first hit.
+- If no slot is free (2-17; 2-9 when $10CC00 is not 0), nothing comes out until one is free.
+- The launch time of queued attacks (the run where it comes out + `LAUNCH_WAIT`) is also used to decide when to start moving to the edge (`lure_goal`). Waiting until the attack appears is sometimes too late to reach the far edge.
+- Many attacks come out in the same run they are queued (about 40% in 2 records); those cannot be seen in advance. A prediction from the state one run earlier matched the run where it came out for 95% of the attacks (it is late when no slot is free; never early).
+- `[agent] normal play: {...}` at the end of a match shows how far ahead the queue showed an attack (`queue_lead`) and how many it did not show (`queue_unseen`).
+
+**Checking whether our Normal Attack is engulfed by the opponent's chain (`Agent.ENGULF_COUNT`, `--engulf-count`; off by default; counts only)**
+- After a Normal Attack we sent (kind 10 in the opponent's field) launches, every `ENGULF_EVERY` runs, run the simulator `ENGULF_LOOK` runs ahead from that state. If it turns into an explosion (kind 0), it is "engulfed". An engulfed Normal Attack is sent back as a Reverse Attack.
+- The lookahead runs at most once per frame, after the reply is sent and before the next state arrives (it does not delay the decision).
+- In a prototype on 2 records, it caught 247 of the 248 engulfed attacks, mostly 20-50 runs ahead, with 21 false alarms, about 1.9 ms each.
+- For now it only counts; the moves do not change. The results are in the `engulf_*` counts. It has not been checked in MAME yet.
+
+**MAME comparison test (stopped early)**
+- The test comparing the prefilter and the queue was stopped after 9 rounds, to put in the next 2 fixes (FIRE_MATCH and the Fever-start freeze) first.
+- With so few rounds, the effect is not known yet.
+
+## Giving the lookahead the same A as the A actually sent (`Agent.FIRE_MATCH`, `--no-fire-match`, 2026-12-18)
+
+**What caused the hits**
+- In rounds 3 and 9 of the 2026-12-18 comparison test, 2P was K.O.'d with 2 and 3 bombs left. Both went the same way:
+  1. While clearing the remaining zako (goal clear), the player was hit by a zako with 1 health.
+  2. The lookahead said "not hit" (first_hit 25) until 1 frame before.
+  3. B was pressed during the knock-back after the hit (state 5), but no bomb fired.
+  4. About 30 runs later, a nearby reaper hit.
+- The lookahead expected the usual firing (`fire_at`) to destroy the zako, but the actual A was overridden by the clearing fire (`clear_fire`) and was not pressed.
+- 4 of the 17 hits on 2P in the test went this way.
+
+**Bombs during the knock-back (in the simulator, pressing B in each of 1P's states)**
+
+| State | Bomb fired |
+|---|---|
+| 1 (normal) | 199/199 (2 frames after the press) |
+| 5 (knock-back after a hit; 10-70 runs, mostly 30-40) | 0/300 |
+| 6 (stun) | 48/164 (after recovering) |
+| 3 (down / K.O.) | 0/300 |
+
+- During state 5 the flag that blocks bombs (bomblock) stays 0, so the agent kept pressing a B that could not fire.
+
+**What was fixed**
+- When the actual A is overridden (`fire_override`: while clearing, and while not firing at the waiting position), the candidates in the lookahead get the same A (`_cand_fires`): the A actually sent in the first frame, and no firing after that (a more careful estimate, since it does not fire).
+- The clearing-fire decision made for the lookahead is not counted (`clear_fire(count=False)`).
+- In a smoke run (5 rounds, 1 machine): 0 errors, 0.60 hits on 2P per 10 minutes, and no hits while clearing that the lookahead missed.
+
+## Looking past the freeze at the start of a Fever (`Agent.FREEZE_LOOK`, `--no-freeze-look`, 2026-12-18)
+
+**How the freeze works (checked with recorded RAM and the simulator)**
+- When either side's Fever starts ($10C251 or $10D251 goes 0 → 1), $10BB42 is not 0 for 36-48 frames, and the whole field stops (matched at all 21 Fever starts).
+- No bomb fires during the freeze, whether B is pressed or held. The simulator reproduces the freeze.
+- The freeze eats the lookahead (H = 24 frames), so a hit right after the freeze is not seen.
+
+**An example (round 2 of the smoke run; K.O. with 1 bomb left)**
+- At frame 357262, 1P's Fever started and the field stopped for 36 frames. Right after it, at frame 357299, the reaper hit.
+- The box check in the lookahead said hit 1 frame ahead, but the real hit (the life dropping) was beyond H frames, so no bomb was used. The B pressed during the freeze at frame 357296 did not fire.
+- In the simulator, pressing B before the freeze fires the bomb and avoids the hit.
+- The records also show that the first hit in round 1 (Extra Attack, 40 → 16) and the first hit in round 3 (bubble, 40 → 32) of the same smoke run came from the same kind of freeze.
+
+**What the agent does**
+1. Check only when, for the chosen move, the box hits within H frames, the real hit looks later than `DANGER_BOMB` (10), and the field is not stopped now.
+2. Run the chosen move (the same A as the candidates; after H frames, keep holding the last direction) `FREEZE_PROBE` (11) frames to see whether a freeze starts. If not, stop there (usually 0.1-0.5 ms). Even a state that does not reach the first frame boundary spins only for this many frames.
+3. If it starts, count up to `FREEZE_ACT` (16) frames, leaving out the frozen ones, and see whether the life drops.
+4. If it drops, check up to `FREEZE_CANDS` (12) candidates from the best the same way and switch to one where it does not drop (or, if none, where it drops latest).
+5. If it drops within `DANGER_BOMB` for every candidate, bomb before the freeze.
+- The log line is `[freeze] f...: the field stops in N frames (a Fever starts); ...`. `[agent] normal play: {...}` at the end of a match shows `freeze_probe`, `freeze_seen`, `freeze_danger`, `freeze_switch`, `freeze_bomb` and `freeze_ms`.
+
+**Check on recorded states (from the actual positions, trying several moves as the chosen one)**
+
+| Hit | When the freeze was seen | Result |
+|---|---|---|
+| First hit in round 1 (Extra Attack) | 11 frames before the freeze | Switch to a move that is not hit |
+| Round 2 (reaper) | 11 frames before the freeze | Switch to a move that is not hit; if still there 2 frames before, bomb |
+| First hit in round 3 (bubble) | 4-6 frames before the freeze | Switch to a move that is not hit |
+
+- It took 3-5 ms per frame in the dangerous cases.
+- In the MAME smoke run (still running), the `[freeze]` lines show the agent switching moves. No errors so far.
