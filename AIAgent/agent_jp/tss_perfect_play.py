@@ -20,6 +20,7 @@ tss_perfect.py で見つけた手順（perfect/tss_perfect_lib.json）を、tss_
 """
 import json
 import struct
+import time
 from typing import List, Optional, Tuple
 
 import tss_perfect as P
@@ -35,6 +36,8 @@ LIFE1 = 0xC014              # 1P の体力（ラウンドの終わりの判定�
 SPEED = S2 + 0x50B
 DOT = 128
 import tss_speeds as SPD
+import tss_attack_formula as AF
+from tss_start_survey import StartSurvey
 
 
 class RamShim:
@@ -270,8 +273,10 @@ def entry_shot_targets(entry, char=None):
 def shot_char(pp):
     """ショットの撃ち込み先（entry_shot_targets）に使うキャラクター。体力がそろう編隊とフィーバー中は、キャラクター 3 の
     shot_targets を使う（None）。shot_targets_by_char は通常の編隊の始まりで作ったもので、ザコの出る順の違うこれらの編隊では
-    合わず、ずらさない開始で失敗する手順が多かった（2026-12-11）。pp: PerfectPlayer（または同じ属性を持つもの）"""
-    if getattr(pp, "cur_even", False) or getattr(pp, "cur_fever", False):
+    合わず、ずらさない開始で失敗する手順が多かった（2026-12-11）。オーブ入りの編隊も同じ（cur_orb。オーブになったザコには
+    ショットが効かないので撃ち込み先がずれ、シミュレーターで 318 通りが失敗していた。キャラクター 3 の shot_targets なら
+    そのうち 304 通りが成功。2026-12-11）。pp: PerfectPlayer（または同じ属性を持つもの）"""
+    if getattr(pp, "cur_even", False) or getattr(pp, "cur_fever", False) or getattr(pp, "cur_orb", False):
         return None
     return getattr(pp, "agent_char", None)
 
@@ -412,10 +417,15 @@ class PerfectPlayer:
         self.prep_last = None    # 前のフレームの待機の目標（表示の切り替え用）
         self.opp_chain = (None, -999)   # 相手（1P）の連鎖の数と、最後に増えたフレーム
         self.prep_stats = []     # 手順を始めたときの、待機位置からの距離（ドット）
+        self.prep_why = None     # prep_goal が待つ位置を返さなかった理由（tss_start_survey の分類 noprep:…）
+        self.survey = StartSurvey(log=log)   # 編隊が出たときの自機の位置の調べ（tss_start_survey.py）
         self.started_n = 0       # 始まった編隊の数（self.seq.spawns[1] の数で数える）
         self.prev_st = None      # 前のフレームの 2P の編隊の状態 $10D50A
         self.prev_orb = (0, 0)   # 前のフレームの 2P のオーブの準備 $10D240 と残り $10D241
         self.agent_char = None   # 2P のキャラクター（$10D007）
+        self.det_extra = 0       # 起爆の締め切り（DET_DEADLINE）: 救済でショットを遅らせた分だけ締め切りも遅らせる
+        self.det_why = None
+        self.det_stats = {"aborted": 0}
         # かわしてから手順に戻る（--dodge。tss_dodge.py）
         self.dodge_table = None  # tss_dodge.DodgeTable（手順ごとの、かわしてよい時刻と方向）
         self.evaluator = None    # (局面, [入力の並び]) -> 先読みの結果（tss_p2_agent.Agent.evaluate_plans。--rom のとき）
@@ -438,11 +448,17 @@ class PerfectPlayer:
         self.soft_deadline = None    # このフレームの目安の締め切り（FRAME_SOFT。後回しにできる計算に使う）
         self.soft_on = False         # True の間は、_time_left が目安の締め切りまでの時間を返す
         self.rescue_resume = None    # 時間切れで救済の候補を調べ切れなかったとき: (キー, 最後に調べた t, 候補の番号, 使った時間)
-        self.aim_stats = {"checked": 0, "danger": 0, "shift": 0, "no_shift": 0, "cancelled": 0, "deferred": 0}
+        self.aim_stats = {"checked": 0, "danger": 0, "shift": 0, "no_shift": 0, "cancelled": 0, "deferred": 0,
+                          "prefiltered": 0}
+        # 式のふるいの見比べ（AIM_PRE_DRY のとき）: (式の見込みの区分, 先読みで AIM_SAFE より近づいたか) -> 回数。
+        # 時間（秒）の合計も数える（"formula_s": 式, "sim_s": 先読み）
+        self.aim_pre_stats = {"formula_s": 0.0, "sim_s": 0.0, "n_formula": 0, "n_sim": 0}
         self.move_stats = {"checked": 0, "stopped": 0}
         self.move_check_next = -1
         self.death_arrival = None  # tss_p2_agent.death_arrival（死神の到達の予測）
         self.death_skips = self.death_checks = self.death_aborts = 0
+        self.side_picks = 0      # 自機の側に合わせて、主な手順の代わりに選んだ手順の数（side_pick）
+        self.slow_picks = 0      # そのうち、接触直後の成功数（chars_side_slow）で選んだ数
         self.boss_skips = self.boss_checks = 0
         try:
             from tss_plan_paths import PlanPaths
@@ -485,7 +501,7 @@ class PerfectPlayer:
         return sc, d, (int(sp) if sp else base_speed)
 
     # --- デモ: 編隊を出す（tss_perfect.Env.start_script と同じ書き込み） --------------------------------
-    def _inject(self, key, entry, even=None, orb=None):
+    def _inject(self, key, entry, even=None, orb=None, ship=None):
         sc, d, speed = self.parse_key(key, self.lib["speed"])
         w = self.shim.u.mem_write
         for i in range(32):
@@ -521,12 +537,15 @@ class PerfectPlayer:
         w(0x10D50A, b"\0")
         w(0x10D50C, bytes([d]))
         w(0x10D50B, bytes([speed]))
-        px, py = entry.get("px", 0xB400), entry.get("py", 0x5800)
+        px, py = ship if ship is not None else (entry.get("px", 0xB400), entry.get("py", 0x5800))
         w(0x105902, struct.pack(">H", px))
         w(0x105900, struct.pack(">H", py))
         w(0x10D088, b"\0\0")                    # 溜めゲージと溜め撃ちの最中を消す（押しっぱなしの名残りで溜め撃ちが出ないように）
         w(0x10D084, b"\0")
         w(0x105978, b"\0")                       # 自機の「遅くなっている」（前の被弾の名残り）を消す
+        if self.DEMO_SLOW is not None:          # デモ: 自機を接触直後（移動とショットが遅い間）にする
+            w(0x105978, b"\1")
+            w(0x105976, struct.pack(">H", self.DEMO_SLOW))
         w(0x100000 + MARK, bytes([MARK_VAL]))   # 目印: 書き込みが行われたことを、届いた RAM で確かめる
 
     # 手順の時刻を、画面のフレームではなく、ゲームの処理の回数（$10BB0A。処理落ちしたフレームでは増えない）で数える。
@@ -537,7 +556,8 @@ class PerfectPlayer:
     # 起爆の後、ザコの誘導が要らなければ（先読みで、撃たずにその位置へ動いてもパーフェクトのままで、被弾もしないと分かれば）、
     # 送られてくる攻撃の狙いを画面の端へそらす位置へ動く。攻撃は、出たときの自機の位置を狙うので、待つ位置から狙いを外せる。
     # 調べる位置は順に: 画面の下の内側（2P のフィールドの左下）、画面の上の外側（右上）
-    LURE = True
+    # 既定では使わない（--lure-after-trigger で使う）
+    LURE = False
     LURE_GOALS = (("bottom-inner", 0x9C00, 0x5400), ("top-outer", 0xCC00, 0x9C00))   # 次の編隊が分からないとき
     # 次の編隊の待つ位置が分かるとき: この中から、待つ位置から遠い順に確かめる（内側 = 2P のフィールドの左、外側 = 右）
     LURE_CANDS = (("bottom-inner", 0x9C00, 0x5400), ("bottom-center", 0xB400, 0x5400), ("bottom-outer", 0xCC00, 0x5400),
@@ -563,11 +583,11 @@ class PerfectPlayer:
                 if pr < self.LURE_NEXT_MIN_P:
                     break
                 for sp in (speed, speed - 1, speed + 1, speed - 2, speed + 2):
-                    key, entry = self.lookup(sc, d, sp, self.next_even(ram, sc, len(sp2) > self.started_n),
-                                             self.orb_k(sc, (ram[S2 + 0x240], ram[S2 + 0x241])),
-                                             self.fever_formation(ram, sc, sp))
+                    ev_, orb_ = self.next_even(ram, sc, len(sp2) > self.started_n), self.orb_k(sc, (ram[S2 + 0x240], ram[S2 + 0x241]))
+                    fev_ = self.fever_formation(ram, sc, sp)
+                    key, entry = self.lookup(sc, d, sp, ev_, orb_, fev_)
                     if entry is not None:
-                        gx, gy = entry.get("px", 0xB400), entry.get("py", 0x5800)
+                        gx, gy = self.wait_pos(entry, ev_, fev_, orb_)
                         if self.parse_key(key, self.lib["speed"])[0] in self.SIDE_RULE:
                             gx = self._side_x(d, gx)
                         return gx, gy, key
@@ -702,8 +722,8 @@ class PerfectPlayer:
             self.cap_frame = frame
         return (lc + frame - self.cap_frame) & 0xFFFF
 
-    def _start(self, key, entry, frame, ram, now=None):
-        ctl = make_controller(entry, self.shim, demo=self.demo, robust=True)
+    def _start(self, key, entry, frame, ram, now=None, orb=None):
+        ctl = self.make_ctl(entry, self.shim)
         self.active = [key, entry, ctl, frame, ram[BONUS], ram[LIFE]]
         # この局面が手順の何フレーム目か（now - frame。0 か 1）から、手順の 0 フレーム目のゲームの処理の回数を求める
         lc = self._logic(ram, now if now is not None else frame)
@@ -716,11 +736,13 @@ class PerfectPlayer:
         self.dodging, self.n_dodges, self.safe_until, self.dodge_log = None, 0, -1, None
         self.aim_checked, self.pre_dodge = set(), None
         self.move_check_next = -1
+        self.det_extra = 0
         # 編隊 12: 泡の外し漏らしで分ける（tss_bubble12.Bubble12）。体力がそろう編隊には泡がないので使わない
         self.bubble12 = None
         self.cur_even = self.EVEN_PLANS and bool(ram[S2 + 0x512])
         sc_, _, sp_ = self.parse_key(key, self.lib["speed"])
         self.cur_fever = not self.cur_even and self.fever_formation(ram, sc_, sp_)
+        self.cur_orb = orb is not None and not self.cur_even
         if self.BUBBLE12 and not self.cur_even and not self.cur_fever and sc_ == 12 and entry.get("bubble_pops"):
             from tss_bubble12 import Bubble12
             # 端に寄らない手順（edge_safe）で泡が残ったときに切り替える、これまでの手順（同じキー、このキャラクターで使えるもの）
@@ -747,6 +769,7 @@ class PerfectPlayer:
         if self.n_dodges and "dodges" not in why:
             why += f", after {self.n_dodges} dodges"
         res = "round over" if round_over else ("PERFECT" if ok else "no perfect")
+        self.survey.end("round_over" if round_over else ("perfect" if ok else "fail"), why)
         self.log(f"[perfect] formation {key}: {res} ({why})  "
                  f"[{r[0]}/{r[1]}]")
         self.dodging = None
@@ -861,6 +884,13 @@ class PerfectPlayer:
                 # パーフェクトがもう取れない（倒し漏らしがある）: 手順をやめる。ふだんの動き（危ないものを避け、
                 # 安全なら残ったザコの下へ寄って撃つ。撃つ目標があるときだけ撃つ）に任せて、残ったザコを倒すか避ける
                 self._finish(False, f"perfect impossible at t={t}: {self.lost_why}, back to normal play")
+                self.prev_ptr = ptr
+                return None
+            elif not self.demo and self.DET_DEADLINE and self._det_late(ram, entry, t):
+                # 起爆の予定を過ぎても起爆していない（かわして起爆のショットを撃てなかったなど）: 手順をやめて片付けに移る
+                self.det_stats["aborted"] += 1
+                self._finish(False, f"detonation check at t={t}: {self.det_why}, back to normal play"
+                                    + (f" (after {self.n_dodges} dodges)" if self.n_dodges else ""))
                 self.prev_ptr = ptr
                 return None
             elif t > self.MAX_T:
@@ -1046,7 +1076,7 @@ class PerfectPlayer:
                 # 書き込みの後の最初の局面 = 手順の 1 フレーム目
                 self.pending_start = None
                 self.shim.u.mem_write(0x100000 + MARK, b"\0")
-                self._start(key, entry, s.frame - 1, ram, now=s.frame)
+                self._start(key, entry, s.frame - 1, ram, now=s.frame, orb=getattr(self, "pending_orb", None))
                 if getattr(self, "pre_ctl", None) is not None:
                 # 書き込んだときに作ったコントローラー（0 フレーム目の局面で 1 フレーム目の入力を返した）で続ける
                     self.active[2], self.pre_ctl = self.pre_ctl, None
@@ -1084,8 +1114,26 @@ class PerfectPlayer:
             plans = [e for e in plans if not e.get("star_at") and not e.get("hurt_at")
                      and self.char_ok(e, self.DEMO_EVEN, fev)] or plans
             entry = plans[self.fails.get(key, 0) % len(plans)]
-            self._inject(key, entry)
-            self.pending_start = (key, entry, s.frame)
+            pos = None
+            if self.DEMO_SIDE is not None:
+                # --perfect-demo-side: 自機をその側に置いて編隊を出す。手順は実際の対戦と同じ選び方（主な手順と side_pick）
+                side_, dots_, y_ = self.DEMO_SIDE
+                pos = (self.side_start_x(side_, d_, dots_), y_)
+                entry = plans[0]
+                slow_ = self.DEMO_SLOW is not None and self.DEMO_SLOW >= self.SLOW_PICK_MIN
+                entry2, picked = self.side_pick(key, entry, pos[0], d_, self.DEMO_EVEN, fev, y=pos[1], slow=slow_)
+                if picked:
+                    self.log(f"[perfect] formation {key}: {picked}")
+                    self.side_picks += 1
+                    self.slow_picks += slow_ and self.SLOW_SELECT
+                    entry = entry2
+            if pos is None and self.WAIT_SELECT:
+                pos = self.wait_pos(entry, self.DEMO_EVEN, fev)
+            self.set_path(entry, self.DEMO_EVEN, fev)
+            if self.path_for is not None:
+                self.log(f"[perfect] formation {key}: hit-frame control (PathController)")
+            self._inject(key, entry, ship=pos)
+            self.pending_start, self.pending_orb = (key, entry, s.frame), None
             # 書き込んだこの局面が手順の 0 フレーム目（通常の対戦の「1 組目がまだ出ていない」局面と同じ）。ここで返す入力は、
             # 編隊が出る 1 フレーム目に効く。0 を返すと 1 フレーム目の入力が抜け、自機が 1 フレーム分遅れる（2026-12-04）
             return self._pre_start(entry)
@@ -1102,12 +1150,21 @@ class PerfectPlayer:
         self.prev_ptr = ptr
         if not started:
             return None
+        self.survey.start(s.frame, sc, d, ram[SPEED], s.x, s.y)
+        if getattr(self, "charge_hold", False):
+            # 溜め撃ち（tss_charge.ChargeEX）で A を押し続けている間（と、溜め始める少し前）は、手順を始めない
+            # （手順は A を押して離すので、溜めが消える）
+            self.log(f"[perfect] formation {sc}/{d}: charging (or about to charge) a level-2 shot for an extra attack (skip)")
+            self.survey.end("skip", "charge")
+            self.prep_last = None
+            return None
         first_now = self.lib["script_waits"][sc] != 0 if P.NATURAL_START else ram[S2 + 0x50D] == 0
         if self.seq is not None:
             self.started_n = len(self.seq.spawns[1])     # ここまでに選ばれた編隊は、もう始まった
         if not self.side_ok(sc, d, s.x):
             self.log(f"[perfect] formation {sc}/{d}: the player was on the same side as the formation's direction "
                      f"(X {s.x:#06x}) — the yellow zako follow the player, so give up the perfect")
+            self.survey.end("skip", "side rule")
             self.prep_last = None
             return None
         even = self.next_even(ram, sc, True)
@@ -1121,13 +1178,24 @@ class PerfectPlayer:
                     self.log(f"[perfect] formation {sc}/{d}: no plan for speed {ram[SPEED]} (skip)")
             else:
                 self.log(f"[perfect] formation {key}: no plan usable in a real match (star coin / hit / too slow character) (skip)")
+            self.survey.end("skip", "no plan" if key is None else "no usable plan")
             return None
+        picked = None
+        slow = self.is_slow(ram)
+        if orb is None:
+            entry2, picked = self.side_pick(key, entry, s.x, d, even, fever, y=s.y, slow=slow)
+            if picked:
+                self.log(f"[perfect] formation {key}: {picked}")
+                self.side_picks += 1
+                self.slow_picks += slow and self.SLOW_SELECT
+                entry = entry2
         if not self.demo and self.DEATH_CHECK:
             why = self._death_check(s, key, entry)
             if why:
                 # 死神が手順の途中で届く: 手順を始めず、ふだんの動き（死神をかわす・残った編隊ザコを追いかけて撃つ）に任せる
                 self.log(f"[perfect] formation {key}: {why} — do not start the plan, stay safe instead")
                 self.death_skips += 1
+                self.survey.end("skip", f"reaper: {why}")
                 self.prep_last = None
                 return None
         if not self.demo and self.BOSS_CHECK:
@@ -1136,6 +1204,7 @@ class PerfectPlayer:
                 # ボスが手順の通り道に来る: 手順を始めず、ふだんの動き（ボスを避ける）に任せる
                 self.log(f"[perfect] formation {key}: {why} — do not start the plan, stay safe instead")
                 self.boss_skips += 1
+                self.survey.end("skip", f"boss: {why}")
                 self.prep_last = None
                 return None
         if even:
@@ -1149,19 +1218,23 @@ class PerfectPlayer:
         if orb is not None and not even:
             self.log(f"[perfect] formation {key}: orb formation (K = {orb}: the orb is marked zako #{orb + 1}): "
                      + ("a plan checked with the orb (orb_plans)" if entry.get("orb_k") is not None else "the normal plan, which also succeeds with the orb"))
-        gx, gy = entry.get("px", 0xB400), entry.get("py", 0x5800)
+        gx, gy = self.wait_pos(entry, even, fever, orb)
+        self.set_path(entry, even, fever, orb)
+        if self.path_for is not None:
+            self.log(f"[perfect] formation {key}: hit-frame control (PathController)")
         dist = max(abs(s.x - gx), abs(s.y - gy)) // DOT
         self.prep_stats.append(dist)
         prepared = self.prep_last[3] if self.prep_last is not None else "-"
+        self.survey.plan(key, gx, gy, dist, prepared, picked=bool(picked), slow=slow)
         since = s.frame - getattr(self, "prep_since", s.frame) if self.prep_last is not None else -1
         self.log(f"[perfect] f={s.frame} formation {key}: start {dist} dots from the waiting position (prepared for {prepared}, "
                  f"last mode {self.prep_last[2] if self.prep_last else '-'} for {since} frames)")
         self.prep_last = None
         if first_now:
-            self._start(key, entry, s.frame, ram, now=s.frame)       # この局面が 0 フレーム目。この入力は 0 → 1 フレーム目に使われる
+            self._start(key, entry, s.frame, ram, now=s.frame, orb=orb)       # この局面が 0 フレーム目。この入力は 0 → 1 フレーム目に使われる
             b_, u_ = plan_bits(self.active[2], 0)
             return self._filter_fire(b_, u_, key, entry, ram) if u_ > 0 else 0
-        self._start(key, entry, s.frame - 1, ram, now=s.frame)       # この局面が 1 フレーム目
+        self._start(key, entry, s.frame - 1, ram, now=s.frame, orb=orb)       # この局面が 1 フレーム目
         b_, u_ = plan_bits(self.active[2], 1)
         return self._filter_fire(b_, u_, key, entry, ram)
 
@@ -1188,6 +1261,7 @@ class PerfectPlayer:
     EVEN_PLANS = True
     DEMO_EVEN = False          # デモ: 編隊を体力がそろう編隊として出す（tss_p2_agent.py --perfect-even）
     DEMO_FEVER = False         # デモ: 編隊をフィーバー中に出す（tss_p2_agent.py --perfect-fever）
+    DEMO_SIDE = None           # デモ: 自機を置く側 ("same" / "opp", 正中線からのドット, Y)（tss_p2_agent.py --perfect-demo-side）
 
     # 同じ性能のキャラクター: キャラクター 0 は、キャラクター 10 で確かめた手順を使う
     #   （速さの表が同じ。シミュレーターで、キャラクター番号だけを 0 にして 40 キーを実行し、毎フレーム完全に同じだった）
@@ -1307,9 +1381,12 @@ class PerfectPlayer:
             else:
                 self.lure_wait = (x, y, k, left - 1)
                 return (x, y, "wait", k)
+        self.prep_why = None
         if (not self.PREP and not self.SIDE_RULE) or self.demo or self.seq is None or self.active or ram is None:
+            self.prep_why = "active" if self.active else "off"
             return None
         if not (ram[0x5928] != 0 and ram[0x597A] == 1):
+            self.prep_why = "state"
             return None
         # 相手の連鎖の様子
         c1 = ram[0xC50F]
@@ -1332,6 +1409,7 @@ class PerfectPlayer:
             pred = self.prep_cache[1]
             speed = self.next_speed(ram)
         if not pred.get("cands"):
+            self.prep_why = "no_pred"
             return None
         if not self.PREP:
             # --prep なし: 位置の条件のある編隊（16 など）だけ、自機を正しい側に置く
@@ -1341,6 +1419,7 @@ class PerfectPlayer:
                 if sc in self.SIDE_RULE:
                     return self._side_goal(s, sc, pred["dir"], pr, None)
             self.prep_last = None
+            self.prep_why = "off"
             return None
         best = None
         for sc, pr in pred["cands"]:
@@ -1348,20 +1427,21 @@ class PerfectPlayer:
                 break
             # 速さの見込みは、選ぶ瞬間に変わることがある。その速さの手順がなければ、近い速さの手順の待機位置を使う
             for sp in (speed, speed - 1, speed + 1, speed - 2, speed + 2, speed - 3, speed + 3):
-                key, entry = self.lookup(sc, pred["dir"], sp, self.next_even(ram, sc, len(sp2) > self.started_n),
-                                         self.orb_k(sc, (ram[S2 + 0x240], ram[S2 + 0x241])),
-                                         self.fever_formation(ram, sc, sp))
+                ev_, orb_ = self.next_even(ram, sc, len(sp2) > self.started_n), self.orb_k(sc, (ram[S2 + 0x240], ram[S2 + 0x241]))
+                fev_ = self.fever_formation(ram, sc, sp)
+                key, entry = self.lookup(sc, pred["dir"], sp, ev_, orb_, fev_)
                 if entry is not None:
-                    best = (key, entry, pr)
+                    best = (key, entry, pr, ev_, orb_, fev_)
                     break
             if best:
                 break
         if best is None:
             if self.prep_last is not None:
                 self.prep_last = None
+            self.prep_why = "low_p" if pred["cands"][0][1] < self.PREP_MIN_P else "no_plan"
             return None
-        key, entry, pr = best
-        gx, gy = entry.get("px", 0xB400), entry.get("py", 0x5800)
+        key, entry, pr, ev_, orb_, fev_ = best
+        gx, gy = self.wait_pos(entry, ev_, fev_, orb_)
         sc_ = self.parse_key(key, self.lib["speed"])[0]
         if sc_ in self.SIDE_RULE:
             gx = self._side_x(pred["dir"], gx)          # 待機位置を、編隊の向きと逆側に限る
@@ -1513,6 +1593,115 @@ class PerfectPlayer:
         c = getattr(s, "coin", None)
         return c is not None and c.type == 0 and c.state in (1, 2)
 
+    # 編隊が出たときの自機の側（2P の正中線 CENTER_X から見て、編隊の向きと同じ側 "same" / 反対側 "opp"）に合わせて手順を選ぶ。
+    # ライブラリの "chars_side"（{キャラクター: {"same": 成功数, "opp": 成功数}}。tss_plan_faster.py sides で、その側の
+    # SIDE_STARTS の 3 か所から始めて測る）を使う。主な手順（lookup が選ぶもの）がその側で SIDE_KEEP 回以上成功すれば、
+    # そのまま使う。足りなければ、その側での成功数がいちばん多い手順（同じならライブラリの前のもの）を、主な手順より多いときだけ使う。
+    # 自機が主な手順の待つ位置の近く（SIDE_NEAR 以内）にいれば、選び直さない。
+    # 死神・ボスの確認は、こうして 1 つに決めた手順だけで行う（先読みの回数は変わらない）。2026-12-15
+    SIDE_SELECT = True
+    SIDE_KEEP = 3
+    SIDE_CENTER_DOTS = 4
+    SIDE_NEAR = 8 * DOT        # 主な手順の待つ位置にこれだけ近ければ、選び直さない（主な手順は待つ位置から ±8 ドットで確かめてある）
+    SIDE_STARTS = ((12, 0x6400), (20, 0x7200), (36, 0x8000))   # (正中線からのドット, Y)。MAME の対戦で編隊が出たときの自機の位置の中ほど
+    # 接触直後（編隊ザコに触れて、移動とショットが遅い間。自機の +$78 が 0 以外。はじかれた硬直・気絶の間も含む）に編隊が出たら、
+    # 側で選び直すときに、接触直後の成功数（"chars_side_slow"。tss_plan_faster.py sides --what slow で、タイマーの残り 299 の
+    # 自機を SIDE_STARTS の 3 か所に置いて測る）を使う。タイマー +$76 の残りが SLOW_PICK_MIN 未満なら、手順の途中で戻るので
+    # ふつうの成功数を使う。2026-12-15
+    SLOW_SELECT = True
+    SLOW_PICK_MIN = 150
+    DEMO_SLOW = None           # デモ: 自機を接触直後にして編隊を出すときの、タイマーの残り（tss_p2_agent.py --perfect-demo-slow）
+
+    # 手順ごとの待つ位置（"waits"。tss_plan_faster.py waits）: 自機の位置でザコの動きが変わらない編隊で、手順の待つ位置
+    # （px, py）の代わりに待つと、ふつうの成功は変わらず、接触直後によく成功する位置。キャラクターごと。通常の編隊（体力がそろう
+    # 編隊・フィーバー中・オーブ入りでない）の前だけ使う（その位置は通常の編隊として確かめてある）。2026-12-16
+    WAIT_SELECT = True
+    # "waits" に当たるフレーム基準の操作（"path"・"shots"。tss_perfect.PathController）があれば、手順の代わりにそれで動く。
+    # 手順の待つ位置から接触せずに始めれば元の手順と同じに動き、接触直後（移動とショットが遅い）や待つ位置からずれた開始でも、
+    # 各ショットが当たるフレームをそろえる。2026-12-16
+    PATH_SELECT = True
+
+    def _wait_rec(self, entry, even=False, fever=False, orb=None):
+        if self.WAIT_SELECT and not even and not fever and orb is None:
+            w = entry.get("waits", {}).get(str(self.CHAR_ALIAS.get(self.agent_char, self.agent_char)))
+            if w is not None and (self.PATH_SELECT or "path" not in w):
+                return w
+        return None
+
+    def wait_pos(self, entry, even=False, fever=False, orb=None):
+        """手順の前に待つ位置 (x, y)。このキャラクターの "waits" があり、通常の編隊ならそこ。なければ手順の待つ位置"""
+        w = self._wait_rec(entry, even, fever, orb)
+        if w is not None:
+            return w["x"], w["y"]
+        return entry.get("px", 0xB400), entry.get("py", 0x5800)
+
+    def set_path(self, entry, even=False, fever=False, orb=None):
+        """これから始める手順 entry に、当たるフレーム基準の操作を使うか決める（make_ctl が見る）"""
+        w = self._wait_rec(entry, even, fever, orb)
+        self.path_for = (entry, w) if w is not None and "path" in w else None
+
+    def make_ctl(self, entry, sim):
+        """手順のコントローラー。set_path で決めた手順なら PathController"""
+        pf = getattr(self, "path_for", None)
+        if pf is not None and pf[0] is entry:
+            return P.PathController(sim, pf[1]["path"], pf[1]["shots"], entry.get("star_at") if self.demo else None,
+                                    avoid=entry.get("avoid", False))
+        return make_controller(entry, sim, demo=self.demo, robust=True)
+
+    def side_of(self, x, d):
+        """編隊の向き d から見た自機の側 ("same" / "opp"、正中線から SIDE_CENTER_DOTS 以内は None) と、正中線からのドット（反対側が正）"""
+        off = (x - self.CENTER_X) // DOT if d == 0 else (self.CENTER_X - x) // DOT
+        if abs(off) <= self.SIDE_CENTER_DOTS:
+            return None, off
+        return ("opp" if off > 0 else "same"), off
+
+    @classmethod
+    def side_start_x(cls, side, d, dots):
+        """その側の、正中線から dots ドットの X"""
+        sign = 1 if side == "opp" else -1
+        return cls.CENTER_X + (sign if d == 0 else -sign) * dots * DOT
+
+    def is_slow(self, ram):
+        """接触直後（移動とショットが遅い。はじかれた硬直・気絶の間も含む）で、タイマー +$76 の残りが SLOW_PICK_MIN 以上か"""
+        if ram is None or not ram[0x5978]:
+            return False
+        return (ram[0x5976] << 8 | ram[0x5977]) >= self.SLOW_PICK_MIN
+
+    def side_count(self, entry, side, slow=False):
+        c = self.CHAR_ALIAS.get(self.agent_char, self.agent_char)
+        v = entry.get("chars_side_slow" if slow else "chars_side", {}).get(str(c))
+        return None if v is None else v.get(side)
+
+    def side_pick(self, key, entry, x, d, even=False, fever=False, y=None, slow=False):
+        """自機の X に合わせた手順。戻り値 (手順, 説明の文字列)。主な手順のままなら説明は None。
+        体力がそろう編隊・フィーバー中は、その状態で測っていないので選ばない。slow: 接触直後（is_slow）なら、接触直後の成功数で選ぶ"""
+        if not self.SIDE_SELECT or entry is None or x is None or even or fever:
+            return entry, None
+        if y is not None and max(abs(x - entry.get("px", 0xB400)), abs(y - max(0x5000, entry.get("py", 0x5800)))) <= self.SIDE_NEAR:
+            return entry, None
+        wx, wy = self.wait_pos(entry, even, fever)
+        if y is not None and max(abs(x - wx), abs(y - max(0x5000, wy))) <= self.SIDE_NEAR:
+            return entry, None
+        side, off = self.side_of(x, d)
+        if side is None:
+            return entry, None
+        slow = slow and self.SLOW_SELECT
+        cur = self.side_count(entry, side, slow)
+        if cur is None or cur >= self.SIDE_KEEP:
+            return entry, None
+        best, bn = None, cur
+        for e in self.lib["plans"].get(key, []):
+            if e is entry or e.get("star_at") or e.get("hurt_at") or not self.char_ok(e):
+                continue
+            n = self.side_count(e, side, slow)
+            if n is not None and n > bn:
+                best, bn = e, n
+        if best is None:
+            return entry, None
+        rc = " right after contact" if slow else ""
+        return best, (f"the player is on the {side} side ({off:+d} dots from the center){rc}: use the plan that succeeds {bn}/3 "
+                      f"from that side{rc} ({best.get('note', '')[:40]}) instead of the main plan ({cur}/3)")
+
     SIDE_RULE = {16}
     CENTER_X = 0xB400
     SIDE_MARGIN = 6 * DOT      # 正中線からこれだけ内側を目標にする
@@ -1569,8 +1758,9 @@ class PerfectPlayer:
             if entry is None:
                 self.log(f"[perfect] menu: no usable plan for {key} with orb {orb} (BLOK {sc} SPEED {sp} L-R {d})")
                 return None
+            self.set_path(entry, False, False, k)
             self._inject(key, entry, even=False, orb=k)
-            self.pending_start = (key, entry, s.frame)
+            self.pending_start, self.pending_orb = (key, entry, s.frame), k
             b0 = self._pre_start(entry)
             self.log(f"[perfect] menu: BLOK {sc} SPEED {sp} L-R {d} HOSHI {orb} NOFEVER {ram[self.BK_NOFEVER]} -> {key} (orb K = {k})")
             return b0
@@ -1594,8 +1784,9 @@ class PerfectPlayer:
                 return None
         entry = plans[self.fails.get(key, 0) % len(plans)]
         # ゲームも 2P 側に同じ編隊を入れるが（待っているとき）、手順を作ったときと同じ始まりにするため、こちらで出し直す
+        self.set_path(entry, even, fever)
         self._inject(key, entry, even=even)
-        self.pending_start = (key, entry, s.frame)
+        self.pending_start, self.pending_orb = (key, entry, s.frame), None
         b0 = self._pre_start(entry)
         self.log(f"[perfect] menu: BLOK {sc} SPEED {sp} L-R {d} HP-SAME {int(even)} -> {key}"
                  + (f" (fever, timer {self.fever_timer(ram)}: chars_fever)" if fever else ""))
@@ -1608,7 +1799,7 @@ class PerfectPlayer:
         self.pre_ctl = None
         if self.PLAN_LEAD <= 0:
             return 0
-        self.pre_ctl = make_controller(entry, self.shim, demo=self.demo, robust=True)
+        self.pre_ctl = self.make_ctl(entry, self.shim)
         # 書き込んだ後の局面（自機の位置など）で入力を決める。届いた RAM は書き込む前のもので、自機は前の位置にいる
         ram0 = self.shim.ram
         r = bytearray(ram0)
@@ -1850,6 +2041,20 @@ class PerfectPlayer:
     AIM_SAFE = 20 * DOT        # 攻撃との距離がこれより近づくなら、狙いをそらす
     AIM_GAIN = 6 * DOT         # そらしたときに、少なくともこれだけ離れるものだけ使う
     AIM_DIRS = (4, 8, 5, 9)    # 左・右・左上・右上
+    # 式のふるい（2026-12-18。--no-aim-prefilter で止める）: 飛び出す前の攻撃（kind 10・11）が手順の通り道に近づく見込みを、
+    # 先読みの前に式（tss_attack_formula.hit_chance）で出し、AIM_PRE_P より小さければ先読みしない（狙いをそらす必要がない）。
+    # 式が分かるのは飛び方・飛ぶ時間・狙う位置の決まりで、狙う X の乱数のずれと、途中で壊されることは分からない
+    # （見込みはその乱数を足し合わせたもの）。式 1 回は約 0.1 ms、先読み 1 回は約 5 ms（記録 7 本と先読みで確かめた）。
+    # 自機の通り道は手順の通り道（tss_plan_paths。_death_run と同じく、今の位置から自機の速さで近づいていくとみなす）。
+    # 通り道のずれの分、近づく距離は AIM_SAFE より AIM_PRE_PAD 広くとる。
+    # AIM_PRE_DRY: 試験用。見込みを数えるだけで先読みは省かず、先読みの結果と見比べる（--aim-pre-dry）
+    # AIM_PRE_DEV: 今の自機が手順の通り道からこれより離れているときは、式を使わず先読みする（2026-12-18 の試験（15 局）で、
+    # 式が見逃した 5 個は、どれも待機位置から 23〜76 ドット離れて始めた手順か、かわした後の手順の途中だった）
+    AIM_PREFILTER = True
+    AIM_PRE_P = 0.03
+    AIM_PRE_PAD = 6 * DOT
+    AIM_PRE_DEV = 8 * DOT
+    AIM_PRE_DRY = False
 
     # かわす・ずれる・待つ動きの最中の確かめ直し（MOVE_RECHECK フレームごと。0 で止める。--no-move-recheck）:
     # 今の局面から、残りの動き + MOVE_RECHECK_TAIL フレームを先読みし、体力が減るなら、その動きをやめて
@@ -1919,6 +2124,22 @@ class PerfectPlayer:
         for slot, a in list(ag.att_track.items()):
             if slot in self.aim_checked or a["launch"] is not None or a["appear"] is None:
                 continue
+            pre = None
+            if self.AIM_PREFILTER:
+                lin = a["appear"] + ag.LAUNCH_WAIT - ag.logic_t
+                if lin >= 11:
+                    t0 = time.perf_counter()
+                    try:
+                        pre = self._aim_pre(s, key, t, slot, lin)
+                    except Exception as e:
+                        self.log(f"[perfect] aim prefilter failed ({e})")
+                    if pre is not None:
+                        self.aim_pre_stats["formula_s"] += time.perf_counter() - t0
+                        self.aim_pre_stats["n_formula"] += 1
+                    if pre is not None and pre < self.AIM_PRE_P and not self.AIM_PRE_DRY:
+                        self.aim_checked.add(slot)
+                        self.aim_stats["prefiltered"] += 1
+                        continue
             if self.AIM_PER_FRAME and n_checked >= self.AIM_PER_FRAME:
                 self.aim_stats["deferred"] += 1
                 return
@@ -1928,12 +2149,58 @@ class PerfectPlayer:
                 continue                                              # ずれる時間がない
             self.aim_stats["checked"] += 1
             n_checked += 1
+            self._aim_last_d0 = None
+            t0 = time.perf_counter()
             r = self._aim_plan(s, key, ctl, t, slot, lin)
+            self.aim_pre_stats["sim_s"] += time.perf_counter() - t0
+            self.aim_pre_stats["n_sim"] += 1
+            if pre is not None:
+                # 式の見込みと先読みの結果を見比べる（先読みで近づかなかった・飛び出しが見えなかったものは「離れる」）
+                d0 = self._aim_last_d0
+                near = d0 is not None and d0 < self.AIM_SAFE
+                band = "p<0.03" if pre < 0.03 else ("p<0.1" if pre < 0.1 else ("p<0.3" if pre < 0.3 else "p>=0.3"))
+                k_ = f"{band} sim {'near' if near else 'far'}"
+                self.aim_pre_stats[k_] = self.aim_pre_stats.get(k_, 0) + 1
+                if near and pre < self.AIM_PRE_P:
+                    self.log(f"[perfect] formation {key}: t={t} aim prefilter would have missed attack (slot {slot}): "
+                             f"formula {pre:.3f}, prediction {d0 // DOT} dots; {self._aim_pre_dbg} / sim {self._aim_last_dbg}")
             if r is not None:
                 a["aim"] = "dry" if self.AIM_DRY else "shifted"
                 if not self.AIM_DRY:
                     self.pre_dodge = r
                     return
+
+    def _aim_pre(self, s, key, t, slot, lin):
+        """式のふるい: 飛び出す前の攻撃（枠 slot。lin 回後に動き出す）が、手順の通り道に AIM_SAFE + AIM_PRE_PAD より
+        近づく見込み（0〜1）。式で扱えない攻撃（kind 12・飛び方 3 以上）や、手順の通り道がないときは None"""
+        if s.ram is None or self.active is None or self.plan_paths is None:
+            return None
+        o = P.P2F + slot * 0x100
+        b = bytes(s.ram[o:o + 0x100])
+        if not b[0x28] or b[0x7B] not in (10, 11) or b[0xA1] > 2 or AF.s(b, 0x0C) or AF.s(b, 0x0E):
+            return None
+        pp = self.plan_paths.get(key, self.active[1], self.lib["plans"].get(key, []))
+        if pp is None:
+            return None
+        at = pp[1]
+        v = self.cur_speed(s.ram)
+        x0, y0 = s.x, s.y
+        px, py = at(t)
+        if max(abs(x0 - px), abs(y0 - py)) > self.AIM_PRE_DEV:
+            self.aim_pre_stats["off_path"] = self.aim_pre_stats.get("off_path", 0) + 1
+            return None
+        n = lin + self.AIM_AFTER
+        path = []
+        for u in range(n + 1):
+            tx, ty = at(t + u)
+            lim = v * u
+            path.append((x0 + max(-lim, min(lim, tx - x0)), y0 + max(-lim, min(lim, ty - y0))))
+        # 先読みの「飛び出した」は、動き出したフレーム（lin）。式の rem は速さが決まる 1 フレーム前
+        p, _ = AF.hit_chance(b, path, near=self.AIM_SAFE + self.AIM_PRE_PAD, n=n, rem=max(1, lin - 1))
+        self._aim_pre_dbg = (f"type {b[0xA1]} kind {b[0x7B]} a3 {b[0xA3]} a8 {b[0xA8]} pos ({AF.w(b, 2):#06x},{AF.w(b, 0):#06x}) "
+                             f"lin {lin} me ({x0:#06x},{y0:#06x}) path@launch ({path[lin - 2][0]:#06x},{path[lin - 2][1]:#06x}) "
+                             f"path@end ({path[-1][0]:#06x},{path[-1][1]:#06x})")
+        return p
 
     def _aim_plan(self, s, key, ctl, t, slot, lin):
         from tss_dodge import clone_controller
@@ -1960,6 +2227,9 @@ class PerfectPlayer:
             return None
         dist = lambda i, ax, mx_: max(abs(ax - mx_), abs(att[i][1] - me[i][1]))
         d0 = min((dist(i, att[i][0], me[i][0]) for i in range(L, m)), default=1 << 30)
+        self._aim_last_d0 = d0
+        i0 = min(range(L, m), key=lambda i: dist(i, att[i][0], me[i][0]), default=L)
+        self._aim_last_dbg = (L, me[L - 1], i0, att[i0] if i0 < m else None, me[i0] if i0 < m else None)
         if d0 >= self.AIM_SAFE:
             return None
         self.aim_stats["danger"] += 1
@@ -2405,6 +2675,7 @@ class PerfectPlayer:
         fp = types.SimpleNamespace(zorder=list(self.zorder), zorder_seen=set(self.zorder_seen), st_used=set(self.st_used),
                                    SHOT_CHECK=self.SHOT_CHECK, agent_char=self.agent_char,
                                    cur_even=getattr(self, "cur_even", False), cur_fever=getattr(self, "cur_fever", False),
+                                   cur_orb=getattr(self, "cur_orb", False),
                                    log=lambda *a: None)
         life0 = s.ram[LIFE]
         st = {"res": None, "prev": None, "chain": None, "lost": 0}
@@ -2578,6 +2849,8 @@ class PerfectPlayer:
         if ids:
             self.active[1] = shift_shot_targets(entry, ctl, t, self.st_used, ids, dl, shot_char(self))
             shift_shots(ctl, ids, dl, t)
+            if dl > 0:
+                self.det_extra += dl            # 起爆も遅れうる: 締め切り（DET_DEADLINE）も遅らせる
         if eg is not False:
             what = (f"dodge {DIR_NAME.get(dk[0], dk[0])} for {dk[1]} frames, " if dk else "") + desc
         else:
@@ -2673,6 +2946,36 @@ class PerfectPlayer:
     FAIL_CHECK = True
     CHAIN_GAP = 45             # 起爆の後、連鎖で倒れるザコがこのフレーム数出なければ、連鎖は終わったとみなす
                                # （爆風は倒れて 8 フレーム後に出て、約 29 フレーム続く）
+
+    # 起爆の締め切り（DET_DEADLINE。--no-det-deadline で止める。2026-12-19）: 手順をシミュレーターで実行したときの起爆の時刻
+    # （ライブラリの "det_at"。tss_shot_targets.py det）に DET_GRACE を足しても、最初のザコがまだ消えていなければ、手順は崩れている
+    # とみなしてやめ、ふだんの動き（残ったザコの片付け）に任せる。12/19 のテストプレイの記録では、かわしたことで起爆のショットを
+    # 撃てず、起爆の予定から 120〜300 フレームも撃たずに待ち続け、その間にザコが自機より下へ抜けて逃げた（編隊 3/1・5/0）
+    DET_DEADLINE = True
+    DET_GRACE = 30
+
+    def _det_late(self, ram, entry, t):
+        """起爆の締め切りを過ぎたのに起爆していなければ True（理由は self.det_why）。
+        体力がそろう編隊は "det_at_even"、オーブ入りの編隊はオーブ入りの手順（orb_plans）の "det_at_orb" を使う（ふつうの手順を
+        オーブ入りの編隊で使うときは、オーブで起爆の時刻が変わるので使わない）。フィーバーの編隊では使わない"""
+        if getattr(self, "cur_fever", False):
+            return False
+        even, orb = getattr(self, "cur_even", False), getattr(self, "cur_orb", False)
+        d = entry.get("det_at_even" if even else "det_at_orb" if orb else "det_at")
+        if not d:
+            return False
+        ch = self.agent_char
+        det = d.get(str(self.CHAR_ALIAS.get(ch, ch))) if ch is not None else None
+        if det is None:
+            det = max(d.values())   # このキャラクターで測れていなければ、いちばん遅いキャラクターの時刻
+        limit = det + self.det_extra + self.DET_GRACE
+        if t <= limit:
+            return False
+        if ram[S2 + 0x50F] or ram[S2 + 0x50E] > len(P.Env.zako(ram)):
+            return False            # 起爆した（爆発で倒れた・消えたザコがいる）
+        self.det_why = (f"no detonation by t={limit} (planned at t={det}"
+                        + (f", shots delayed by {self.det_extra}" if self.det_extra else "") + ")")
+        return True
 
     def _perfect_lost(self, ram, t):
         """パーフェクトの条件は「爆発で倒れた数 + 1 = 出た数」。連鎖以外で消えたザコ（ショットで倒した・画面の外へ出た）が

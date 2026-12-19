@@ -732,6 +732,45 @@ Once judged, the plan is abandoned and normal movement resumes ("perfect impossi
 - Simulator: among 200 successful plans, 0 were wrongly given up. All 42 deliberately failed runs were detected (median 47 frames before the formation ended).
 - Actual matches in MAME (700 seconds): the judgement triggered in 17 of 99 plans and normal movement resumed. 0 errors.
 
+## Detonation deadline (2026-12-19)
+
+**Problem**
+- In the 2026-12-19 test play, a dodge sometimes kept the plan from firing its detonating shot, and the agent went on waiting for the
+  broken plan without firing.
+- It waited 120-300 frames past the planned detonation, and meanwhile the zako went below the player and escaped (formations 3/1@11, 5/0, 3/1@12).
+
+**Detonation times (the library's `det_at`, `det_at_even` and `det_at_orb`)**
+- Each plan is run in the simulator from each character's start state, and the plan frame at which the first zako disappeared is stored
+  per character, only for the characters that got the perfect.
+  - `det_at`: normal formations.
+  - `det_at_even`: run as a same-HP formation.
+  - `det_at_orb`: orb plans (`orb_plans`) run as orb formations.
+- As at run time, shots are held back by the target's life (`_filter_fire`).
+- The "detonate by killing ... at N F" in a plan's note is not used: plans made from human records sometimes count it from a different start.
+- To build (after adding plans, measure only those keys again):
+
+```
+python3 tss_shot_targets.py det --rom twinspri.zip --bios neogeo.zip --jobs 3 [--keys 3/1,5/0]
+```
+
+**At run time (`_det_late` in tss_perfect_play.py; turned off by `--no-det-deadline`)**
+- If there is still no detonation after "detonation time + 30 frames (`DET_GRACE`)", the plan is stopped and the agent moves on to
+  clearing ("detonation check ... no detonation by t=..." is shown).
+  - A detonation means $10D50F (destroyed by explosions) is above 0, or $10D50E (zako that appeared) is above the zako now present
+    (a zako has disappeared).
+- When a rescue delays shots, the deadline is delayed by the same amount.
+- Same-HP formations use `det_at_even`.
+- Orb formations use only `det_at_orb`. A normal plan used in an orb formation has no deadline (the orb changes the detonation time).
+- Not used in Fever formations.
+
+**Checks (replays of 3 records from 12/18 and 12/19, going back to the recorded state every frame)**
+- The deadline stopped a plan 16 times.
+- In 11 of them, the actual match did not get the perfect either.
+  - 3/1@11 stopped at t=103 (the actual agent gave up at t=202), 5/0 at t=226 (t=319), 3/1@12 at t=90 (t=361).
+- The other 5 were perfects in the actual match. But in all of them the actual agent also gave up the plan (zako contact predicted,
+  t=90-318), and the perfect came during clearing. The deadline never stopped a plan that went on to a perfect on its own.
+- The first version wrongly stopped 2 plans where a normal plan ran in an orb formation. Orb formations now use only `det_at_orb`.
+
 ## Checking whether the star coin was collected, and going to get it (formations 32-39, 2026-11-29)
 
 **Checking collection**
@@ -788,7 +827,9 @@ After adding plans to the library, run it again (only plans without `shot_target
   they were added as `shot_targets_by_char` (`{"<character>": [...]}`). At run time, the agent's own character's list is used if there is one.
   In formations with even health and during fever, however, character 3's targets (`shot_targets`) are used (2026-12-11;
   `shot_targets_by_char` were found from the start of normal formations and do not fit these formations, whose zako appear in a
-  different order, so many plans failed from the unshifted start; `tss_perfect_play.shot_char`).
+  different order, so many plans failed from the unshifted start; `tss_perfect_play.shot_char`). The same goes for orb formations
+  (2026-12-11; shots do not affect the zako that became the orb, so the targets shift and 318 cases failed in the simulator.
+  The 20 cases left after the fix were added to `orb_fail`).
 - For the plans the agent picks first (938 keys), the successes from the unshifted start, summed over all characters but 3, went from 10,876 to 11,161
   (the 3 places that got worse — 22/1@13 for character 8, 5/0@14 and 21/1@17 for character 11 — keep character 3's shot targets).
 
@@ -900,6 +941,75 @@ The 30 frames before a hit are now shown (`[hurt] ...`), and this was investigat
 
 In 20 MAME matches after the fixes (600 seconds each), there was 1 hit while not running a plan.
 - It was a scene right after returning from a plan, surrounded by a fast attack (about 7 dots per frame) and zako. The lookahead had judged it would not hit.
+
+## Shooting down the remaining zako to bring the next formation sooner (tss_zako_paths.py / Agent.clear_goal, 2026-12-16)
+
+A formation is made of a few small groups of zako. For example formation 5 (direction 0) is a group of 4 red zako that move in a reversed N and a group of 4 green zako that come in from the right edge and fly straight at the player. The group movements (paths) are reused across formations (there are 32 path programs in the ROM; their address is stored at +$44 of the zako object).
+These movements are tabulated in advance, and after missing a perfect, when a formation is broken, etc., the player moves to where the remaining zako can be shot and shoots them, so that the next formation comes sooner (the next formation starts about 20 frames after the zako of the current one are gone).
+
+**The path table (perfect/tss_zako_paths.json.gz)**
+- In the simulator, for scripts 0-35 x direction x speeds 8-20, the formation was spawned with the player held still at 8 places, and the position of each zako was recorded every frame.
+- The paths relative to the spawn position are grouped by (speed, path, group direction, member) (4244 candidates, 616 KB).
+- For paths whose movement depends on the player's position (16 of the 32), only the part up to where the records with different player positions split is used. Beyond it, the last movement is extended in a straight line.
+- To rebuild: `python3 tss_zako_paths.py build --rom twinspri.zip --bios neogeo.zip --jobs 4` (`info` lists the contents).
+- During a match, each zako's path since it appeared is checked against the candidates of the table, and the matching candidates give its future positions (ZakoPaths). In simulator tests with a moving player, over 99.9% of the positions looked up 10, 30 and 60 frames ahead matched exactly (90%, 88% and 85% of them could be looked up).
+
+**When clearing happens**
+- Only while no perfect plan is running (a formation without a plan, after giving up a plan, a formation whose plan was skipped for a charged shot, ...).
+- While 1 zako is gone outside the chain (after the trigger) and the chain goes on, no shots are fired. However, if zako are expected to remain after the chain that continues from the blasts on the field now (the size, timing and power of the blasts applied to the zako's future positions from the table), the perfect can no longer be made, so the player shoots.
+- It comes before the next formation's waiting position (`--prep`). Bosses, charged shots and shooting sent attacks still come first.
+- Disable it with `--no-zako-clear` (the previous behavior: head for the next formation's waiting position, or chase and shoot the remaining zako if there is none).
+
+**How the target and position are chosen (ZakoClear)**
+- For each target, the first time it can be hit (the player reaches the zako's X at that time and the shot gets there). The shooting height is the current height, or $1800 or $2800 below the zako (up to $7800).
+- It also checks that no other zako comes down onto the shooting position from a little before firing to a little after the hit.
+- Zako destroyed by the blasts of destroyed zako (the chain) are followed too, and the target with the earliest expected end of the formation is chosen. A chain that also destroys the orb is favored a little.
+- The position to head for is $1C00 below the target. The movement is chosen by the lookahead like the other goals (not getting hit comes first).
+- A shot is fired only when the table shows that a shot fired now hits the target (press and release).
+
+**Simulator tests (character 3; the whole agent running; mean frames until the formation ends)**
+
+| Situation | Clearing | Chasing (no waiting position) | Waiting position (previous) |
+|---|---|---|---|
+| Broken formation (1 zako destroyed midway; 40 cases) | **192.3** | 210.5 | 240.8 |
+| Formation without a plan (30 cases) | **156.9** | 177.5 | 281.9 |
+| Check: broken formation (another 30 cases) | **192.6** | 202.8 | 229.4 |
+| Check: formation without a plan (another 30 cases) | **169.1** | 188.9 | 269.0 |
+
+- Hits were the same for all methods.
+- The thinking time grew by about 0.5 ms per frame on average.
+
+**Keeping the target (2026-12-17)**
+- In match records, the goal X while clearing sometimes went back and forth every frame (e.g. $CC00 → $AF8A → $CC00). In the simulator too, in about 18600 frames of clearing, the goal X jumped by 16 dots or more about 380 times (total of 4 tests; about 100 of them because the target was destroyed), and went back within 3 frames 56 times.
+- The cause was choosing the target anew every frame.
+  - A target reachable with 0 frames to spare was chosen, so a small deviation of the player made it unreachable; the agent moved to another target and came back the next frame.
+  - The expected end of the formation is set by the remaining zako that leaves last, so many targets have the same expected end and swap on a 1-frame difference in when they fall.
+  - The hit time was also chosen anew every frame, so it changed with the player's movement and the chain's expected end moved by 20 frames or more.
+- Now:
+  - A new target must leave 2 frames to spare (`KEEP_SLACK`; if no time leaves that much, a time with less is still chosen).
+  - The current target counts as reachable even 2 frames late (`KEEP_LATE`), and is kept while its expected end is within 8 frames of the best target's (`KEEP_MARGIN`; also when heading for an unreachable target).
+  - The current target is scored with the better of the hit time chosen before and a newly chosen one.
+- Simulator tests (the same 4 tests as above; 40 cases each):
+
+| | Times the goal X jumped (excluding those because the target was destroyed) | Back and forth within 3 frames | Mean until the formation ends (mean of the 4) | Hits |
+|---|---|---|---|---|
+| Before | 282 | 56 | 176.3 | 48 |
+| Keeping the target | 153 | 7 | 176.8 | 48 |
+| + switch confirmation, shot slots | **52** | **3** | 178.1 | 48 |
+
+**Switch confirmation and shot slots (2026-12-17)**
+- Even with the target kept, the goal still went back within 3 frames at times. The current target crossed the reachable / unreachable border back and forth, or the chain's expected end jumped with changes in the prediction.
+- Now:
+  - The agent switches when another target has been the best for 2 frames in a row, or when the current target cannot be hit for 2 frames in a row (`SWITCH_CONFIRM`). Until then the previous goal is kept. When the current target is gone (destroyed or off the screen), the agent switches at once. Whether to fire is decided every frame, so no chance to fire is lost.
+  - For the same target, the agent keeps heading for the position of the hit time chosen before if its expectation is within 8 frames of a newly chosen time. When heading for an unreachable target, the position swapped between two hit times every frame (all the remaining back-and-forth was this).
+  - When both shot objects are in use, other targets do not use firing times before a shot vanishes at the top of the screen (Y $B000) (`SHOT_WAIT`). This is not used for the current target: the shots on the screen were fired at it and become free when they hit. Using it for the current target made the estimate jump each time a shot hit and freed its object, and the back-and-forth grew from 3 to 21.
+- With 2 more tests (random seed 3), 6 tests in all, the results are below. The mean until the formation ends was 1.4 frames later over the 4 tests and the same over the 6 tests; we regard this as within the noise.
+
+| 6 tests | Times the goal X jumped (excluding those because the target was destroyed) | Back and forth within 3 frames | Mean until the formation ends | Hits |
+|---|---|---|---|---|
+| Keeping the target | 230 | 13 | 176.6 | 76 |
+| + switch confirmation (no shot slots) | 85 | 2 | 176.3 | 76 |
+| + switch confirmation, shot slots | **79** | **3** | 176.6 | 76 |
 
 ## Luring parabolic attacks to the screen edge (Agent.observe / lure_goal, 2026-11-30)
 
@@ -1779,7 +1889,10 @@ Number of (key, K) with no usable plan in an orb formation (of the 3328 cases wh
 | Plus human record 023723 | 3 | 4 | 4 | 2 | 3 | 3 | 2 | 2 | 2 | 3 | 2 | 2 |
 | Plus human record 024438 | 3 | 3 | 2 | 2 | 3 | 2 | 1 | 2 | 1 | 2 | 1 | 1 |
 | Plus time-scaled 024438 plans for 29/1@19 and @20 | 1 | 1 | 1 | 1 | 1 | 1 | 0 | 1 | 0 | 1 | 0 | 0 |
-| Plus characters 3 and 0 human records 030741 and 031809 (this version) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| Plus characters 3 and 0 human records 030741 and 031809 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| Rechecked on 2026-12-11; the 20 cases where the normal plan fails added to `orb_fail` | 0 | 8 | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 8 | 1 |
+| Plus human record 20261212_024836 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 1 |
+| Plus human record 20261212_031522 (this version) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 
 61 cases remain (31 with K = 0, 16 with K = 3, 9 with K = 1, 5 with K = 2; formation 29: 19, 21: 8, 4: 6, 5: 5, ...); they are listed at
 the end of `orb_fail_list.md` (Japanese only). Character 11 went up because many of its plans succeeded only thanks to the blast of the
@@ -1916,6 +2029,25 @@ and frame. For F5123, a shot at frame 214-217 makes it perfect in the character 
 every character but 5 in the all-character check (nothing was found for F15560). With this and the character 3 plans, 29/1@18 is filled
 for all characters, and no orb formation case is left without a plan (1286 plans for 1046 cases). MAME (2P is character 3): 29/1@18
 HOSHI 1 with the added shot was 3/3 perfect.
+
+**Human record 20261212_024836 (2026-12-12; 1P side, practice menu BLOK, characters 1, 2 and 11)**: practice, with HOSHI set and with
+the matching character, of 15 of the 20 cases added to `orb_fail` on 2026-12-11. Of 76 orb formations on the 1P side, 59 were perfect
+(the one where the ☆ coin was taken was not used as a model; there were no perfects of incomplete formations). The other 58 were traced
+from the human's character's start state with the orb (K = HOSHI − 1) into 56 plans; where the opposite direction had a case with no plan,
+the mirrored plan was added too, and all were checked for every character with the orb. Plans were picked to fill the characters with no
+usable plan: 16 plans were added (10/1@17 HOSHI 2 is the mirror of a 10/0@17 plan), filling the 15 cases plus 10/1@17 HOSHI 2. In the
+all-character recheck, no picked plan fails, and 4 cases have no plan: 13/1 HOSHI 2, 26/1@12 HOSHI 4 and 29/1@16 HOSHI 3 for character 11,
+and 4/0@12 HOSHI 1 for character 12 (1302 plans for 1055 cases; listed at the end of `orb_fail_list.md`, Japanese only).
+
+**Human record 20261212_031522 (2026-12-12; 1P side, practice menu BLOK, characters 11 and 12)**: practice of the 4 remaining cases.
+Of 61 orb formations on the 1P side, 32 were perfect (the one where the ☆ coin was taken was not used; no perfects of incomplete
+formations). All other 31 were traced into plans; after the all-character check, 4 plans were added. No orb formation case is left
+without a plan for any character (1306 plans for 1056 cases).
+
+MAME (modified trainer ROM, practice menu BLOK with NOFEVER 1, 2P is the agent fixed to the character): the 20 plans added from the two
+records, 3 tries each, gave 21/24 for character 1, 9/9 for 2, 24/24 for 11 and 3/3 for 12. The miss, 12/0@16 HOSHI 2 (character 1), was a
+plan (F3979 of record 024836) that is 3/3 in the simulator but left one zako at frame 274 all three times in MAME; it was replaced by the
+F5008 plan from the same record (3/3 in MAME). After the replacement: 60/60.
 
 
 ## Evaluating candidates in C, with a time limit (2026-12-08)
@@ -2082,3 +2214,99 @@ recorded states; in brackets, keeping the previous input):
 | | 20261208_232635 | 86.7% (86.5%) | 85.1% (59.2%) |
 
 Computing the guess takes 0.05-0.07 ms on average while a plan runs, and 0.004 ms otherwise.
+
+## A formula for sent attacks, the attack queue, and the engulf check (tss_attack_formula.py, 2026-12-18)
+
+**A formula for how attacks fly (`tss_attack_formula.py`)**
+- Predicts the path of sent attacks (kind 10 and 11) with a formula, without the simulator. The meaning of the values and the rules at launch are described at the top of the file (checked with 7 records).
+- There are 3 ways to fly (object +$A1): 0 = parabola, 1 = straight line that bounces off the ceiling, 2 = vertical drop.
+- Only 3 things are random: the spread of the aimed X (±(+$A3 × 4 dots)), a longer flight time, and the gravity while a vertical drop falls.
+- `hit_chance` gives the chance (0-1) that an attack not yet launched comes near the player's path, summing over that randomness.
+
+**A prefilter before the aim check during a plan (`PerfectPlayer.AIM_PREFILTER`, `--no-aim-prefilter`)**
+- The check that shifts the aim of an attack launching during a plan (see "Diverting the aim of attacks launching midway through a plan" above) runs one lookahead per attack (about 5 ms).
+- Before it, compute the chance with the formula (about 0.1 ms). If it is below `AIM_PRE_P` (0.03), skip the lookahead.
+- The player's path is the plan's path (`tss_plan_paths`), approached from the current position at the player's speed. To cover the difference in the path, the near distance is `AIM_PRE_PAD` (6 dots) wider than `AIM_SAFE`.
+- Attacks the formula does not handle (kind 12, way to fly 3 or more, already moving) still get the lookahead.
+- When the player is more than `AIM_PRE_DEV` (8 dots) away from the plan's path, the lookahead runs without the formula too. In a test (15 rounds), the 5 attacks the formula missed were all in plans started 23-76 dots from the waiting position, or in the middle of a plan after a dodge.
+- `--aim-pre-dry` (for testing) only counts the chances; it does not skip the lookahead and compares the two. `[agent] aim prefilter: {...}` at the end of a match shows the time of the formula and the lookahead, and, for each band of chance, whether the lookahead came near.
+
+**The queue of attacks to send (`queued`, `Agent.ATT_QUEUE`, `--no-attack-queue`)**
+- Attacks sent by 1P's chain first go into a queue (read position $10CAF0, write position $10CAF1, interval $10CAF2, contents from $10CB00). From there, one comes out in 2P's field every 9 runs of the game logic.
+- Attacks are queued:
+  - when a formation zako explodes and the chain count is an even number of 4 or more (Normal Attack);
+  - when a sent attack is destroyed. Destroying a Normal Attack sends back a Reverse Attack; destroying a Reverse Attack sends back an Extra Attack (indestructible);
+  - during a Fever ($10C251 not 0), each time the hit count goes up, except for the first hit.
+- If no slot is free (2-17; 2-9 when $10CC00 is not 0), nothing comes out until one is free.
+- The launch time of queued attacks (the run where it comes out + `LAUNCH_WAIT`) is also used to decide when to start moving to the edge (`lure_goal`). Waiting until the attack appears is sometimes too late to reach the far edge.
+- Many attacks come out in the same run they are queued (about 40% in 2 records); those cannot be seen in advance. A prediction from the state one run earlier matched the run where it came out for 95% of the attacks (it is late when no slot is free; never early).
+- `[agent] normal play: {...}` at the end of a match shows how far ahead the queue showed an attack (`queue_lead`) and how many it did not show (`queue_unseen`).
+
+**Checking whether our Normal Attack is engulfed by the opponent's chain (`Agent.ENGULF_COUNT`, `--engulf-count`; off by default; counts only)**
+- After a Normal Attack we sent (kind 10 in the opponent's field) launches, every `ENGULF_EVERY` runs, run the simulator `ENGULF_LOOK` runs ahead from that state. If it turns into an explosion (kind 0), it is "engulfed". An engulfed Normal Attack is sent back as a Reverse Attack.
+- The lookahead runs at most once per frame, after the reply is sent and before the next state arrives (it does not delay the decision).
+- In a prototype on 2 records, it caught 247 of the 248 engulfed attacks, mostly 20-50 runs ahead, with 21 false alarms, about 1.9 ms each.
+- For now it only counts; the moves do not change. The results are in the `engulf_*` counts. It has not been checked in MAME yet.
+
+**MAME comparison test (stopped early)**
+- The test comparing the prefilter and the queue was stopped after 9 rounds, to put in the next 2 fixes (FIRE_MATCH and the Fever-start freeze) first.
+- With so few rounds, the effect is not known yet.
+
+## Giving the lookahead the same A as the A actually sent (`Agent.FIRE_MATCH`, `--no-fire-match`, 2026-12-18)
+
+**What caused the hits**
+- In rounds 3 and 9 of the 2026-12-18 comparison test, 2P was K.O.'d with 2 and 3 bombs left. Both went the same way:
+  1. While clearing the remaining zako (goal clear), the player was hit by a zako with 1 health.
+  2. The lookahead said "not hit" (first_hit 25) until 1 frame before.
+  3. B was pressed during the knock-back after the hit (state 5), but no bomb fired.
+  4. About 30 runs later, a nearby reaper hit.
+- The lookahead expected the usual firing (`fire_at`) to destroy the zako, but the actual A was overridden by the clearing fire (`clear_fire`) and was not pressed.
+- 4 of the 17 hits on 2P in the test went this way.
+
+**Bombs during the knock-back (in the simulator, pressing B in each of 1P's states)**
+
+| State | Bomb fired |
+|---|---|
+| 1 (normal) | 199/199 (2 frames after the press) |
+| 5 (knock-back after a hit; 10-70 runs, mostly 30-40) | 0/300 |
+| 6 (stun) | 48/164 (after recovering) |
+| 3 (down / K.O.) | 0/300 |
+
+- During state 5 the flag that blocks bombs (bomblock) stays 0, so the agent kept pressing a B that could not fire.
+
+**What was fixed**
+- When the actual A is overridden (`fire_override`: while clearing, and while not firing at the waiting position), the candidates in the lookahead get the same A (`_cand_fires`): the A actually sent in the first frame, and no firing after that (a more careful estimate, since it does not fire).
+- The clearing-fire decision made for the lookahead is not counted (`clear_fire(count=False)`).
+- In a smoke run (5 rounds, 1 machine): 0 errors, 0.60 hits on 2P per 10 minutes, and no hits while clearing that the lookahead missed.
+
+## Looking past the freeze at the start of a Fever (`Agent.FREEZE_LOOK`, `--no-freeze-look`, 2026-12-18)
+
+**How the freeze works (checked with recorded RAM and the simulator)**
+- When either side's Fever starts ($10C251 or $10D251 goes 0 → 1), $10BB42 is not 0 for 36-48 frames, and the whole field stops (matched at all 21 Fever starts).
+- No bomb fires during the freeze, whether B is pressed or held. The simulator reproduces the freeze.
+- The freeze eats the lookahead (H = 24 frames), so a hit right after the freeze is not seen.
+
+**An example (round 2 of the smoke run; K.O. with 1 bomb left)**
+- At frame 357262, 1P's Fever started and the field stopped for 36 frames. Right after it, at frame 357299, the reaper hit.
+- The box check in the lookahead said hit 1 frame ahead, but the real hit (the life dropping) was beyond H frames, so no bomb was used. The B pressed during the freeze at frame 357296 did not fire.
+- In the simulator, pressing B before the freeze fires the bomb and avoids the hit.
+- The records also show that the first hit in round 1 (Extra Attack, 40 → 16) and the first hit in round 3 (bubble, 40 → 32) of the same smoke run came from the same kind of freeze.
+
+**What the agent does**
+1. Check only when, for the chosen move, the box hits within H frames, the real hit looks later than `DANGER_BOMB` (10), and the field is not stopped now.
+2. Run the chosen move (the same A as the candidates; after H frames, keep holding the last direction) `FREEZE_PROBE` (11) frames to see whether a freeze starts. If not, stop there (usually 0.1-0.5 ms). Even a state that does not reach the first frame boundary spins only for this many frames.
+3. If it starts, count up to `FREEZE_ACT` (16) frames, leaving out the frozen ones, and see whether the life drops.
+4. If it drops, check up to `FREEZE_CANDS` (12) candidates from the best the same way and switch to one where it does not drop (or, if none, where it drops latest).
+5. If it drops within `DANGER_BOMB` for every candidate, bomb before the freeze.
+- The log line is `[freeze] f...: the field stops in N frames (a Fever starts); ...`. `[agent] normal play: {...}` at the end of a match shows `freeze_probe`, `freeze_seen`, `freeze_danger`, `freeze_switch`, `freeze_bomb` and `freeze_ms`.
+
+**Check on recorded states (from the actual positions, trying several moves as the chosen one)**
+
+| Hit | When the freeze was seen | Result |
+|---|---|---|
+| First hit in round 1 (Extra Attack) | 11 frames before the freeze | Switch to a move that is not hit |
+| Round 2 (reaper) | 11 frames before the freeze | Switch to a move that is not hit; if still there 2 frames before, bomb |
+| First hit in round 3 (bubble) | 4-6 frames before the freeze | Switch to a move that is not hit |
+
+- It took 3-5 ms per frame in the dangerous cases.
+- In the MAME smoke run (still running), the `[freeze]` lines show the agent switching moves. No errors so far.

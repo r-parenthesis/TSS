@@ -20,6 +20,7 @@ All plans are written in frames counted one at a time from the state where the f
 """
 import json
 import struct
+import time
 from typing import List, Optional, Tuple
 
 import tss_perfect as P
@@ -35,6 +36,8 @@ LIFE1 = 0xC014              # 1P's life (used to judge the end of a round)
 SPEED = S2 + 0x50B
 DOT = 128
 import tss_speeds as SPD
+import tss_attack_formula as AF
+from tss_start_survey import StartSurvey
 
 
 class RamShim:
@@ -271,9 +274,11 @@ def entry_shot_targets(entry, char=None):
 def shot_char(pp):
     """The character used for the shot targets (entry_shot_targets). In formations with even health and during fever, character
     3's shot_targets are used (None). shot_targets_by_char were made from the start of normal formations and do not fit these
-    formations, whose zako appear in a different order; many plans failed from the unshifted start (2026-12-11).
+    formations, whose zako appear in a different order; many plans failed from the unshifted start (2026-12-11). The same goes
+    for orb formations (cur_orb: shots do not affect the zako that became the orb, so the targets shift; 318 cases failed in
+    the simulator, and 304 of them succeed with character 3's shot_targets. 2026-12-11).
     pp: PerfectPlayer (or something with the same attributes)"""
-    if getattr(pp, "cur_even", False) or getattr(pp, "cur_fever", False):
+    if getattr(pp, "cur_even", False) or getattr(pp, "cur_fever", False) or getattr(pp, "cur_orb", False):
         return None
     return getattr(pp, "agent_char", None)
 
@@ -414,10 +419,15 @@ class PerfectPlayer:
         self.prep_last = None    # waiting goal of the previous frame (for display changes)
         self.opp_chain = (None, -999)   # opponent's (1P) chain count and the frame it last increased
         self.prep_stats = []     # distance from the waiting position when plans started (dots)
+        self.prep_why = None     # why prep_goal returned no waiting position (tss_start_survey category noprep:...)
+        self.survey = StartSurvey(log=log)   # survey of the player position when formations appear (tss_start_survey.py)
         self.started_n = 0       # number of formations started (counted by the number of self.seq.spawns[1])
         self.prev_st = None      # 2P's formation state $10D50A in the previous frame
         self.prev_orb = (0, 0)   # 2P's orb preparation $10D240 and count $10D241 in the previous frame
         self.agent_char = None   # 2P's character ($10D007)
+        self.det_extra = 0       # detonation deadline (DET_DEADLINE): delay the deadline by as much as rescues delayed the shots
+        self.det_why = None
+        self.det_stats = {"aborted": 0}
         # dodge and return to the plan (--dodge; tss_dodge.py)
         self.dodge_table = None  # tss_dodge.DodgeTable (times and directions allowed for dodging, per plan)
         self.evaluator = None    # (state, [input sequences]) -> lookahead results (tss_p2_agent.Agent.evaluate_plans; with --rom)
@@ -441,11 +451,17 @@ class PerfectPlayer:
         self.soft_deadline = None    # this frame's soft deadline (FRAME_SOFT; used for work that can be put off)
         self.soft_on = False         # while True, _time_left returns the time left until the soft deadline
         self.rescue_resume = None    # when rescue candidates could not all be checked in time: (key, last t checked, candidate number, time used)
-        self.aim_stats = {"checked": 0, "danger": 0, "shift": 0, "no_shift": 0, "cancelled": 0, "deferred": 0}
+        self.aim_stats = {"checked": 0, "danger": 0, "shift": 0, "no_shift": 0, "cancelled": 0, "deferred": 0,
+                          "prefiltered": 0}
+        # Comparison for the formula filter (with AIM_PRE_DRY): (band of the formula's chance, whether the lookahead came within AIM_SAFE) -> count.
+        # Also sums the time in seconds ("formula_s": formula, "sim_s": lookahead)
+        self.aim_pre_stats = {"formula_s": 0.0, "sim_s": 0.0, "n_formula": 0, "n_sim": 0}
         self.move_stats = {"checked": 0, "stopped": 0}
         self.move_check_next = -1
         self.death_arrival = None  # tss_p2_agent.death_arrival (reaper arrival prediction)
         self.death_skips = self.death_checks = self.death_aborts = 0
+        self.side_picks = 0      # plans chosen instead of the main plan to suit the player's side (side_pick)
+        self.slow_picks = 0      # of those, chosen by the successes right after contact (chars_side_slow)
         self.boss_skips = self.boss_checks = 0
         try:
             from tss_plan_paths import PlanPaths
@@ -488,7 +504,7 @@ class PerfectPlayer:
         return sc, d, (int(sp) if sp else base_speed)
 
     # --- demo: spawn a formation (same writes as tss_perfect.Env.start_script) --------------------------------
-    def _inject(self, key, entry, even=None, orb=None):
+    def _inject(self, key, entry, even=None, orb=None, ship=None):
         sc, d, speed = self.parse_key(key, self.lib["speed"])
         w = self.shim.u.mem_write
         for i in range(32):
@@ -524,12 +540,15 @@ class PerfectPlayer:
         w(0x10D50A, b"\0")
         w(0x10D50C, bytes([d]))
         w(0x10D50B, bytes([speed]))
-        px, py = entry.get("px", 0xB400), entry.get("py", 0x5800)
+        px, py = ship if ship is not None else (entry.get("px", 0xB400), entry.get("py", 0x5800))
         w(0x105902, struct.pack(">H", px))
         w(0x105900, struct.pack(">H", py))
         w(0x10D088, b"\0\0")                    # clear the charge gauge and charging flag (so leftover holding does not fire a charged shot)
         w(0x10D084, b"\0")
         w(0x105978, b"\0")                       # clear the player's "slowed" flag (leftover from a previous hit)
+        if self.DEMO_SLOW is not None:          # demo: put the player right after contact (movement and shots slow)
+            w(0x105978, b"\1")
+            w(0x105976, struct.pack(">H", self.DEMO_SLOW))
         w(0x100000 + MARK, bytes([MARK_VAL]))   # marker: confirm in the received RAM that the writes were made
 
     # Plan time is counted in game logic runs ($10BB0A; does not increase on slowed-down frames), not screen frames.
@@ -540,7 +559,8 @@ class PerfectPlayer:
     # After detonation, if no luring of zako is needed (lookahead shows that moving there without firing keeps the perfect and avoids hits),
     # move to a position that diverts the aim of incoming attacks to the screen edge. Attacks aim at the player position when they appear, so the aim can be pulled away from the waiting position.
     # Positions checked in order: lower inside of the screen (bottom left of 2P's field), upper outside (top right)
-    LURE = True
+    # Not used by default (enabled with --lure-after-trigger)
+    LURE = False
     LURE_GOALS = (("bottom-inner", 0x9C00, 0x5400), ("top-outer", 0xCC00, 0x9C00))   # when the next formation is unknown
     # when the next formation's waiting position is known: check from these in order of distance from it (inside = left of 2P's field, outside = right)
     LURE_CANDS = (("bottom-inner", 0x9C00, 0x5400), ("bottom-center", 0xB400, 0x5400), ("bottom-outer", 0xCC00, 0x5400),
@@ -566,11 +586,11 @@ class PerfectPlayer:
                 if pr < self.LURE_NEXT_MIN_P:
                     break
                 for sp in (speed, speed - 1, speed + 1, speed - 2, speed + 2):
-                    key, entry = self.lookup(sc, d, sp, self.next_even(ram, sc, len(sp2) > self.started_n),
-                                             self.orb_k(sc, (ram[S2 + 0x240], ram[S2 + 0x241])),
-                                             self.fever_formation(ram, sc, sp))
+                    ev_, orb_ = self.next_even(ram, sc, len(sp2) > self.started_n), self.orb_k(sc, (ram[S2 + 0x240], ram[S2 + 0x241]))
+                    fev_ = self.fever_formation(ram, sc, sp)
+                    key, entry = self.lookup(sc, d, sp, ev_, orb_, fev_)
                     if entry is not None:
-                        gx, gy = entry.get("px", 0xB400), entry.get("py", 0x5800)
+                        gx, gy = self.wait_pos(entry, ev_, fev_, orb_)
                         if self.parse_key(key, self.lib["speed"])[0] in self.SIDE_RULE:
                             gx = self._side_x(d, gx)
                         return gx, gy, key
@@ -705,8 +725,8 @@ class PerfectPlayer:
             self.cap_frame = frame
         return (lc + frame - self.cap_frame) & 0xFFFF
 
-    def _start(self, key, entry, frame, ram, now=None):
-        ctl = make_controller(entry, self.shim, demo=self.demo, robust=True)
+    def _start(self, key, entry, frame, ram, now=None, orb=None):
+        ctl = self.make_ctl(entry, self.shim)
         self.active = [key, entry, ctl, frame, ram[BONUS], ram[LIFE]]
         # from which plan frame this state is (now - frame; 0 or 1), compute the game logic count at plan frame 0
         lc = self._logic(ram, now if now is not None else frame)
@@ -719,11 +739,13 @@ class PerfectPlayer:
         self.dodging, self.n_dodges, self.safe_until, self.dodge_log = None, 0, -1, None
         self.aim_checked, self.pre_dodge = set(), None
         self.move_check_next = -1
+        self.det_extra = 0
         # formation 12: split by missed bubbles (tss_bubble12.Bubble12). Not used for same-HP formations, which have no bubbles
         self.bubble12 = None
         self.cur_even = self.EVEN_PLANS and bool(ram[S2 + 0x512])
         sc_, _, sp_ = self.parse_key(key, self.lib["speed"])
         self.cur_fever = not self.cur_even and self.fever_formation(ram, sc_, sp_)
+        self.cur_orb = orb is not None and not self.cur_even
         if self.BUBBLE12 and not self.cur_even and not self.cur_fever and sc_ == 12 and entry.get("bubble_pops"):
             from tss_bubble12 import Bubble12
             # earlier plans (same key, usable by this character) to switch to when a bubble remains with a plan that does not move to the edge (edge_safe)
@@ -750,6 +772,7 @@ class PerfectPlayer:
         if self.n_dodges and "dodges" not in why:
             why += f", after {self.n_dodges} dodges"
         res = "round over" if round_over else ("PERFECT" if ok else "no perfect")
+        self.survey.end("round_over" if round_over else ("perfect" if ok else "fail"), why)
         self.log(f"[perfect] formation {key}: {res} ({why})  "
                  f"[{r[0]}/{r[1]}]")
         self.dodging = None
@@ -865,6 +888,13 @@ class PerfectPlayer:
                 # The perfect can no longer be achieved (missed zako): abandon the plan. Leave it to normal movement (avoid dangerous things,
                 # and if safe move under remaining zako and fire; fire only when there is a target) to destroy or avoid the remaining zako
                 self._finish(False, f"perfect impossible at t={t}: {self.lost_why}, back to normal play")
+                self.prev_ptr = ptr
+                return None
+            elif not self.demo and self.DET_DEADLINE and self._det_late(ram, entry, t):
+                # no detonation past the planned time (e.g. a dodge kept it from firing the detonating shot): stop the plan and clear
+                self.det_stats["aborted"] += 1
+                self._finish(False, f"detonation check at t={t}: {self.det_why}, back to normal play"
+                                    + (f" (after {self.n_dodges} dodges)" if self.n_dodges else ""))
                 self.prev_ptr = ptr
                 return None
             elif t > self.MAX_T:
@@ -1052,7 +1082,7 @@ class PerfectPlayer:
                 # the first state after the writes = plan frame 1
                 self.pending_start = None
                 self.shim.u.mem_write(0x100000 + MARK, b"\0")
-                self._start(key, entry, s.frame - 1, ram, now=s.frame)
+                self._start(key, entry, s.frame - 1, ram, now=s.frame, orb=getattr(self, "pending_orb", None))
                 if getattr(self, "pre_ctl", None) is not None:
                 # continue with the controller made at the writes (it returned the frame-1 input in the frame-0 state)
                     self.active[2], self.pre_ctl = self.pre_ctl, None
@@ -1090,8 +1120,26 @@ class PerfectPlayer:
             plans = [e for e in plans if not e.get("star_at") and not e.get("hurt_at")
                      and self.char_ok(e, self.DEMO_EVEN, fev)] or plans
             entry = plans[self.fails.get(key, 0) % len(plans)]
-            self._inject(key, entry)
-            self.pending_start = (key, entry, s.frame)
+            pos = None
+            if self.DEMO_SIDE is not None:
+                # --perfect-demo-side: put the player on that side and spawn the formation. Plans are chosen as in real matches (main plan and side_pick)
+                side_, dots_, y_ = self.DEMO_SIDE
+                pos = (self.side_start_x(side_, d_, dots_), y_)
+                entry = plans[0]
+                slow_ = self.DEMO_SLOW is not None and self.DEMO_SLOW >= self.SLOW_PICK_MIN
+                entry2, picked = self.side_pick(key, entry, pos[0], d_, self.DEMO_EVEN, fev, y=pos[1], slow=slow_)
+                if picked:
+                    self.log(f"[perfect] formation {key}: {picked}")
+                    self.side_picks += 1
+                    self.slow_picks += slow_ and self.SLOW_SELECT
+                    entry = entry2
+            if pos is None and self.WAIT_SELECT:
+                pos = self.wait_pos(entry, self.DEMO_EVEN, fev)
+            self.set_path(entry, self.DEMO_EVEN, fev)
+            if self.path_for is not None:
+                self.log(f"[perfect] formation {key}: hit-frame control (PathController)")
+            self._inject(key, entry, ship=pos)
+            self.pending_start, self.pending_orb = (key, entry, s.frame), None
             # This state with the writes is plan frame 0 (same as the "first group not out yet" state in a normal match). The input
             # returned here takes effect on frame 1, when the formation appears. Returning 0 drops the frame-1 input and leaves the
             # player one frame behind (2026-12-04)
@@ -1109,12 +1157,21 @@ class PerfectPlayer:
         self.prev_ptr = ptr
         if not started:
             return None
+        self.survey.start(s.frame, sc, d, ram[SPEED], s.x, s.y)
+        if getattr(self, "charge_hold", False):
+            # while A is held for a charged shot (tss_charge.ChargeEX), and shortly before it, do not start a plan
+            # (plans press and release A, which would lose the charge)
+            self.log(f"[perfect] formation {sc}/{d}: charging (or about to charge) a level-2 shot for an extra attack (skip)")
+            self.survey.end("skip", "charge")
+            self.prep_last = None
+            return None
         first_now = self.lib["script_waits"][sc] != 0 if P.NATURAL_START else ram[S2 + 0x50D] == 0
         if self.seq is not None:
             self.started_n = len(self.seq.spawns[1])     # formations chosen so far have already started
         if not self.side_ok(sc, d, s.x):
             self.log(f"[perfect] formation {sc}/{d}: the player was on the same side as the formation's direction "
                      f"(X {s.x:#06x}) — the yellow zako follow the player, so give up the perfect")
+            self.survey.end("skip", "side rule")
             self.prep_last = None
             return None
         even = self.next_even(ram, sc, True)
@@ -1128,13 +1185,24 @@ class PerfectPlayer:
                     self.log(f"[perfect] formation {sc}/{d}: no plan for speed {ram[SPEED]} (skip)")
             else:
                 self.log(f"[perfect] formation {key}: no plan usable in a real match (star coin / hit / too slow character) (skip)")
+            self.survey.end("skip", "no plan" if key is None else "no usable plan")
             return None
+        picked = None
+        slow = self.is_slow(ram)
+        if orb is None:
+            entry2, picked = self.side_pick(key, entry, s.x, d, even, fever, y=s.y, slow=slow)
+            if picked:
+                self.log(f"[perfect] formation {key}: {picked}")
+                self.side_picks += 1
+                self.slow_picks += slow and self.SLOW_SELECT
+                entry = entry2
         if not self.demo and self.DEATH_CHECK:
             why = self._death_check(s, key, entry)
             if why:
                 # a reaper reaches the player midway through the plan: do not start the plan; leave it to normal movement (dodge reapers, chase and shoot remaining formation zako)
                 self.log(f"[perfect] formation {key}: {why} — do not start the plan, stay safe instead")
                 self.death_skips += 1
+                self.survey.end("skip", f"reaper: {why}")
                 self.prep_last = None
                 return None
         if not self.demo and self.BOSS_CHECK:
@@ -1143,6 +1211,7 @@ class PerfectPlayer:
                 # the boss comes into the plan's path: do not start the plan; leave it to normal movement (avoid the boss)
                 self.log(f"[perfect] formation {key}: {why} — do not start the plan, stay safe instead")
                 self.boss_skips += 1
+                self.survey.end("skip", f"boss: {why}")
                 self.prep_last = None
                 return None
         if even:
@@ -1156,19 +1225,23 @@ class PerfectPlayer:
         if orb is not None and not even:
             self.log(f"[perfect] formation {key}: orb formation (K = {orb}: the orb is marked zako #{orb + 1}): "
                      + ("a plan checked with the orb (orb_plans)" if entry.get("orb_k") is not None else "the normal plan, which also succeeds with the orb"))
-        gx, gy = entry.get("px", 0xB400), entry.get("py", 0x5800)
+        gx, gy = self.wait_pos(entry, even, fever, orb)
+        self.set_path(entry, even, fever, orb)
+        if self.path_for is not None:
+            self.log(f"[perfect] formation {key}: hit-frame control (PathController)")
         dist = max(abs(s.x - gx), abs(s.y - gy)) // DOT
         self.prep_stats.append(dist)
         prepared = self.prep_last[3] if self.prep_last is not None else "-"
+        self.survey.plan(key, gx, gy, dist, prepared, picked=bool(picked), slow=slow)
         since = s.frame - getattr(self, "prep_since", s.frame) if self.prep_last is not None else -1
         self.log(f"[perfect] f={s.frame} formation {key}: start {dist} dots from the waiting position (prepared for {prepared}, "
                  f"last mode {self.prep_last[2] if self.prep_last else '-'} for {since} frames)")
         self.prep_last = None
         if first_now:
-            self._start(key, entry, s.frame, ram, now=s.frame)       # this state is frame 0. This input is used for frame 0 -> 1
+            self._start(key, entry, s.frame, ram, now=s.frame, orb=orb)       # this state is frame 0. This input is used for frame 0 -> 1
             b_, u_ = plan_bits(self.active[2], 0)
             return self._filter_fire(b_, u_, key, entry, ram) if u_ > 0 else 0
-        self._start(key, entry, s.frame - 1, ram, now=s.frame)       # this state is frame 1
+        self._start(key, entry, s.frame - 1, ram, now=s.frame, orb=orb)       # this state is frame 1
         b_, u_ = plan_bits(self.active[2], 1)
         return self._filter_fire(b_, u_, key, entry, ram)
 
@@ -1196,6 +1269,7 @@ class PerfectPlayer:
     EVEN_PLANS = True
     DEMO_EVEN = False          # demo: put formations out as same-HP formations (tss_p2_agent.py --perfect-even)
     DEMO_FEVER = False         # demo: put formations out in fever (tss_p2_agent.py --perfect-fever)
+    DEMO_SIDE = None           # demo: the side to put the player on ("same" / "opp", dots from the center line, Y) (tss_p2_agent.py --perfect-demo-side)
 
     # characters with the same performance: character 0 uses plans checked with character 10
     #   (same speed table. In the simulator, running 40 keys with only the character number set to 0 was identical every frame)
@@ -1318,9 +1392,12 @@ class PerfectPlayer:
             else:
                 self.lure_wait = (x, y, k, left - 1)
                 return (x, y, "wait", k)
+        self.prep_why = None
         if (not self.PREP and not self.SIDE_RULE) or self.demo or self.seq is None or self.active or ram is None:
+            self.prep_why = "active" if self.active else "off"
             return None
         if not (ram[0x5928] != 0 and ram[0x597A] == 1):
+            self.prep_why = "state"
             return None
         # state of the opponent's chain
         c1 = ram[0xC50F]
@@ -1343,6 +1420,7 @@ class PerfectPlayer:
             pred = self.prep_cache[1]
             speed = self.next_speed(ram)
         if not pred.get("cands"):
+            self.prep_why = "no_pred"
             return None
         if not self.PREP:
             # without --prep: only for formations with a position condition (16 etc.), put the player on the correct side
@@ -1352,6 +1430,7 @@ class PerfectPlayer:
                 if sc in self.SIDE_RULE:
                     return self._side_goal(s, sc, pred["dir"], pr, None)
             self.prep_last = None
+            self.prep_why = "off"
             return None
         best = None
         for sc, pr in pred["cands"]:
@@ -1359,20 +1438,21 @@ class PerfectPlayer:
                 break
             # the expected speed may change at the moment of choosing. If there is no plan for that speed, use the waiting position of a plan at a nearby speed
             for sp in (speed, speed - 1, speed + 1, speed - 2, speed + 2, speed - 3, speed + 3):
-                key, entry = self.lookup(sc, pred["dir"], sp, self.next_even(ram, sc, len(sp2) > self.started_n),
-                                         self.orb_k(sc, (ram[S2 + 0x240], ram[S2 + 0x241])),
-                                         self.fever_formation(ram, sc, sp))
+                ev_, orb_ = self.next_even(ram, sc, len(sp2) > self.started_n), self.orb_k(sc, (ram[S2 + 0x240], ram[S2 + 0x241]))
+                fev_ = self.fever_formation(ram, sc, sp)
+                key, entry = self.lookup(sc, pred["dir"], sp, ev_, orb_, fev_)
                 if entry is not None:
-                    best = (key, entry, pr)
+                    best = (key, entry, pr, ev_, orb_, fev_)
                     break
             if best:
                 break
         if best is None:
             if self.prep_last is not None:
                 self.prep_last = None
+            self.prep_why = "low_p" if pred["cands"][0][1] < self.PREP_MIN_P else "no_plan"
             return None
-        key, entry, pr = best
-        gx, gy = entry.get("px", 0xB400), entry.get("py", 0x5800)
+        key, entry, pr, ev_, orb_, fev_ = best
+        gx, gy = self.wait_pos(entry, ev_, fev_, orb_)
         sc_ = self.parse_key(key, self.lib["speed"])[0]
         if sc_ in self.SIDE_RULE:
             gx = self._side_x(pred["dir"], gx)          # restrict the waiting position to the side opposite the formation direction
@@ -1524,6 +1604,121 @@ class PerfectPlayer:
         c = getattr(s, "coin", None)
         return c is not None and c.type == 0 and c.state in (1, 2)
 
+    # Choose the plan by the player's side when the formation appears (seen from the 2P center line CENTER_X: the same side as
+    # the formation's direction "same" / the opposite side "opp"). Uses "chars_side" of the library ({char: {"same": successes,
+    # "opp": successes}}, measured by tss_plan_faster.py sides from the 3 SIDE_STARTS on that side). If the main plan (the one
+    # lookup chooses) succeeds SIDE_KEEP times or more from that side, it is used as is. Otherwise the plan with the most
+    # successes from that side (the earlier one in the library on ties) is used, only if it has more than the main plan.
+    # If the player is near the main plan's waiting position (within SIDE_NEAR), the main plan is kept.
+    # The reaper and boss checks run only on the plan chosen this way (the number of lookaheads does not change). 2026-12-15
+    SIDE_SELECT = True
+    SIDE_KEEP = 3
+    SIDE_CENTER_DOTS = 4
+    SIDE_NEAR = 8 * DOT        # within this of the main plan's waiting position, keep it (main plans are checked from ±8 dots of it)
+    SIDE_STARTS = ((12, 0x6400), (20, 0x7200), (36, 0x8000))   # (dots from the center line, Y). Middle of the player positions at formation starts in MAME matches
+    # When a formation appears right after contact (after touching a formation zako, while movement and shots are slow:
+    # player +$78 is not 0, including the knock-back and the stun), the choice by side uses the successes right after contact
+    # ("chars_side_slow", measured by tss_plan_faster.py sides --what slow with the player at the 3 SIDE_STARTS and 299 left
+    # on the timer). If less than SLOW_PICK_MIN is left on timer +$76, the player recovers during the plan, so the normal
+    # successes are used. 2026-12-15
+    SLOW_SELECT = True
+    SLOW_PICK_MIN = 150
+    DEMO_SLOW = None           # demo: timer left when the formation appears with the player right after contact (tss_p2_agent.py --perfect-demo-slow)
+
+    # Waiting positions by plan ("waits"; tss_plan_faster.py waits): in formations whose zako do not change with the player's
+    # position, a position to wait at instead of the plan's waiting position (px, py) where normal successes stay the same and
+    # the plan succeeds more often right after contact. By character. Used only before a normal formation (not with even
+    # health, not in fever, no orb), as it was checked as a normal formation. 2026-12-16
+    WAIT_SELECT = True
+    # If "waits" has control by hit frames ("path", "shots"; tss_perfect.PathController), move with it instead of the plan.
+    # Started from the plan's waiting position without contact, it moves the same as the plan; right after contact (slow
+    # movement and shots) or from a shifted start, it keeps the frame where each shot hits. 2026-12-16
+    PATH_SELECT = True
+
+    def _wait_rec(self, entry, even=False, fever=False, orb=None):
+        if self.WAIT_SELECT and not even and not fever and orb is None:
+            w = entry.get("waits", {}).get(str(self.CHAR_ALIAS.get(self.agent_char, self.agent_char)))
+            if w is not None and (self.PATH_SELECT or "path" not in w):
+                return w
+        return None
+
+    def wait_pos(self, entry, even=False, fever=False, orb=None):
+        """Position (x, y) to wait at before the plan: this character's "waits" if any and the formation is normal, otherwise
+        the plan's waiting position"""
+        w = self._wait_rec(entry, even, fever, orb)
+        if w is not None:
+            return w["x"], w["y"]
+        return entry.get("px", 0xB400), entry.get("py", 0x5800)
+
+    def set_path(self, entry, even=False, fever=False, orb=None):
+        """Decide whether the plan entry about to start uses control by hit frames (make_ctl looks at it)"""
+        w = self._wait_rec(entry, even, fever, orb)
+        self.path_for = (entry, w) if w is not None and "path" in w else None
+
+    def make_ctl(self, entry, sim):
+        """Controller of the plan. PathController for the plan decided by set_path"""
+        pf = getattr(self, "path_for", None)
+        if pf is not None and pf[0] is entry:
+            return P.PathController(sim, pf[1]["path"], pf[1]["shots"], entry.get("star_at") if self.demo else None,
+                                    avoid=entry.get("avoid", False))
+        return make_controller(entry, sim, demo=self.demo, robust=True)
+
+    def side_of(self, x, d):
+        """The player's side seen from formation direction d ("same" / "opp"; None within SIDE_CENTER_DOTS of the center line) and the dots from the center line (positive on the opposite side)"""
+        off = (x - self.CENTER_X) // DOT if d == 0 else (self.CENTER_X - x) // DOT
+        if abs(off) <= self.SIDE_CENTER_DOTS:
+            return None, off
+        return ("opp" if off > 0 else "same"), off
+
+    @classmethod
+    def side_start_x(cls, side, d, dots):
+        """X on that side, dots from the center line"""
+        sign = 1 if side == "opp" else -1
+        return cls.CENTER_X + (sign if d == 0 else -sign) * dots * DOT
+
+    def is_slow(self, ram):
+        """Right after contact (movement and shots are slow; including the knock-back and the stun) with at least SLOW_PICK_MIN
+        left on timer +$76"""
+        if ram is None or not ram[0x5978]:
+            return False
+        return (ram[0x5976] << 8 | ram[0x5977]) >= self.SLOW_PICK_MIN
+
+    def side_count(self, entry, side, slow=False):
+        c = self.CHAR_ALIAS.get(self.agent_char, self.agent_char)
+        v = entry.get("chars_side_slow" if slow else "chars_side", {}).get(str(c))
+        return None if v is None else v.get(side)
+
+    def side_pick(self, key, entry, x, d, even=False, fever=False, y=None, slow=False):
+        """The plan for the player's X. Returns (plan, description). The description is None if the main plan is kept.
+        Not used for same-HP formations and during fever (not measured in those states). slow: right after contact
+        (is_slow), choose by the successes right after contact"""
+        if not self.SIDE_SELECT or entry is None or x is None or even or fever:
+            return entry, None
+        if y is not None and max(abs(x - entry.get("px", 0xB400)), abs(y - max(0x5000, entry.get("py", 0x5800)))) <= self.SIDE_NEAR:
+            return entry, None
+        wx, wy = self.wait_pos(entry, even, fever)
+        if y is not None and max(abs(x - wx), abs(y - max(0x5000, wy))) <= self.SIDE_NEAR:
+            return entry, None
+        side, off = self.side_of(x, d)
+        if side is None:
+            return entry, None
+        slow = slow and self.SLOW_SELECT
+        cur = self.side_count(entry, side, slow)
+        if cur is None or cur >= self.SIDE_KEEP:
+            return entry, None
+        best, bn = None, cur
+        for e in self.lib["plans"].get(key, []):
+            if e is entry or e.get("star_at") or e.get("hurt_at") or not self.char_ok(e):
+                continue
+            n = self.side_count(e, side, slow)
+            if n is not None and n > bn:
+                best, bn = e, n
+        if best is None:
+            return entry, None
+        rc = " right after contact" if slow else ""
+        return best, (f"the player is on the {side} side ({off:+d} dots from the center){rc}: use the plan that succeeds {bn}/3 "
+                      f"from that side{rc} ({best.get('note', '')[:40]}) instead of the main plan ({cur}/3)")
+
     SIDE_RULE = {16}
     CENTER_X = 0xB400
     SIDE_MARGIN = 6 * DOT      # aim this far inside the center line
@@ -1580,8 +1775,9 @@ class PerfectPlayer:
             if entry is None:
                 self.log(f"[perfect] menu: no usable plan for {key} with orb {orb} (BLOK {sc} SPEED {sp} L-R {d})")
                 return None
+            self.set_path(entry, False, False, k)
             self._inject(key, entry, even=False, orb=k)
-            self.pending_start = (key, entry, s.frame)
+            self.pending_start, self.pending_orb = (key, entry, s.frame), k
             b0 = self._pre_start(entry)
             self.log(f"[perfect] menu: BLOK {sc} SPEED {sp} L-R {d} HOSHI {orb} NOFEVER {ram[self.BK_NOFEVER]} -> {key} (orb K = {k})")
             return b0
@@ -1605,8 +1801,9 @@ class PerfectPlayer:
                 return None
         entry = plans[self.fails.get(key, 0) % len(plans)]
         # the game also puts the same formation on the 2P side (when waiting), but respawn it here to get the same start as when the plan was made
+        self.set_path(entry, even, fever)
         self._inject(key, entry, even=even)
-        self.pending_start = (key, entry, s.frame)
+        self.pending_start, self.pending_orb = (key, entry, s.frame), None
         b0 = self._pre_start(entry)
         self.log(f"[perfect] menu: BLOK {sc} SPEED {sp} L-R {d} HP-SAME {int(even)} -> {key}"
                  + (f" (fever, timer {self.fever_timer(ram)}: chars_fever)" if fever else ""))
@@ -1619,7 +1816,7 @@ class PerfectPlayer:
         self.pre_ctl = None
         if self.PLAN_LEAD <= 0:
             return 0
-        self.pre_ctl = make_controller(entry, self.shim, demo=self.demo, robust=True)
+        self.pre_ctl = self.make_ctl(entry, self.shim)
         # Decide the input on the state after the writes (ship position etc.); the received RAM is from before the writes
         ram0 = self.shim.ram
         r = bytearray(ram0)
@@ -1863,6 +2060,22 @@ class PerfectPlayer:
     AIM_SAFE = 20 * DOT        # divert the aim if the attack comes closer than this
     AIM_GAIN = 6 * DOT         # only use diversions that gain at least this much distance
     AIM_DIRS = (4, 8, 5, 9)    # left, right, up-left, up-right
+    # Formula filter (2026-12-18; --no-aim-prefilter disables it): before the lookahead, compute with formulas
+    # (tss_attack_formula.hit_chance) the chance that an attack before launch (kind 10 or 11) comes near the plan's path, and skip
+    # the lookahead when it is below AIM_PRE_P (no need to divert the aim). The formulas know the flight type, flight time and
+    # aiming rules, but not the random offset of the target X or whether the attack is destroyed on the way (the chance adds up
+    # that random offset). One formula call takes about 0.1 ms, one lookahead about 5 ms (checked with 7 records and the lookahead).
+    # The player's path is the plan's path (tss_plan_paths; as in _death_run, the player approaches it from the current position at its speed).
+    # To allow for drift from that path, the near distance is AIM_PRE_PAD wider than AIM_SAFE.
+    # AIM_PRE_DRY: for testing. Only counts the chance, never skips the lookahead, and compares with its result (--aim-pre-dry)
+    # AIM_PRE_DEV: when the player is farther than this from the plan's path now, use the lookahead instead of the formula
+    # (in the 2026-12-18 test (15 rounds), all 5 attacks the formula missed were in plans started 23-76 dots from the waiting
+    # position or in the middle of a plan after a dodge)
+    AIM_PREFILTER = True
+    AIM_PRE_P = 0.03
+    AIM_PRE_PAD = 6 * DOT
+    AIM_PRE_DEV = 8 * DOT
+    AIM_PRE_DRY = False
 
     # rechecking dodges / side-steps / waits while they run (every MOVE_RECHECK frames; 0 disables; --no-move-recheck):
     # look ahead the rest of the move + MOVE_RECHECK_TAIL frames from the current state, and if life drops, stop the move and
@@ -1932,6 +2145,22 @@ class PerfectPlayer:
         for slot, a in list(ag.att_track.items()):
             if slot in self.aim_checked or a["launch"] is not None or a["appear"] is None:
                 continue
+            pre = None
+            if self.AIM_PREFILTER:
+                lin = a["appear"] + ag.LAUNCH_WAIT - ag.logic_t
+                if lin >= 11:
+                    t0 = time.perf_counter()
+                    try:
+                        pre = self._aim_pre(s, key, t, slot, lin)
+                    except Exception as e:
+                        self.log(f"[perfect] aim prefilter failed ({e})")
+                    if pre is not None:
+                        self.aim_pre_stats["formula_s"] += time.perf_counter() - t0
+                        self.aim_pre_stats["n_formula"] += 1
+                    if pre is not None and pre < self.AIM_PRE_P and not self.AIM_PRE_DRY:
+                        self.aim_checked.add(slot)
+                        self.aim_stats["prefiltered"] += 1
+                        continue
             if self.AIM_PER_FRAME and n_checked >= self.AIM_PER_FRAME:
                 self.aim_stats["deferred"] += 1
                 return
@@ -1941,12 +2170,59 @@ class PerfectPlayer:
                 continue                                              # no time to side-step
             self.aim_stats["checked"] += 1
             n_checked += 1
+            self._aim_last_d0 = None
+            t0 = time.perf_counter()
             r = self._aim_plan(s, key, ctl, t, slot, lin)
+            self.aim_pre_stats["sim_s"] += time.perf_counter() - t0
+            self.aim_pre_stats["n_sim"] += 1
+            if pre is not None:
+                # Compare the formula's chance with the lookahead (attacks that did not come near or whose launch was not seen count as "far")
+                d0 = self._aim_last_d0
+                near = d0 is not None and d0 < self.AIM_SAFE
+                band = "p<0.03" if pre < 0.03 else ("p<0.1" if pre < 0.1 else ("p<0.3" if pre < 0.3 else "p>=0.3"))
+                k_ = f"{band} sim {'near' if near else 'far'}"
+                self.aim_pre_stats[k_] = self.aim_pre_stats.get(k_, 0) + 1
+                if near and pre < self.AIM_PRE_P:
+                    self.log(f"[perfect] formation {key}: t={t} aim prefilter would have missed attack (slot {slot}): "
+                             f"formula {pre:.3f}, prediction {d0 // DOT} dots; {self._aim_pre_dbg} / sim {self._aim_last_dbg}")
             if r is not None:
                 a["aim"] = "dry" if self.AIM_DRY else "shifted"
                 if not self.AIM_DRY:
                     self.pre_dodge = r
                     return
+
+    def _aim_pre(self, s, key, t, slot, lin):
+        """Formula filter: chance (0 to 1) that an attack before launch (slot slot; starts moving after lin logic runs) comes
+        closer than AIM_SAFE + AIM_PRE_PAD to the plan's path. None for attacks the formulas do not handle (kind 12, flight type 3
+        or more) or when the plan has no path"""
+        if s.ram is None or self.active is None or self.plan_paths is None:
+            return None
+        o = P.P2F + slot * 0x100
+        b = bytes(s.ram[o:o + 0x100])
+        if not b[0x28] or b[0x7B] not in (10, 11) or b[0xA1] > 2 or AF.s(b, 0x0C) or AF.s(b, 0x0E):
+            return None
+        pp = self.plan_paths.get(key, self.active[1], self.lib["plans"].get(key, []))
+        if pp is None:
+            return None
+        at = pp[1]
+        v = self.cur_speed(s.ram)
+        x0, y0 = s.x, s.y
+        px, py = at(t)
+        if max(abs(x0 - px), abs(y0 - py)) > self.AIM_PRE_DEV:
+            self.aim_pre_stats["off_path"] = self.aim_pre_stats.get("off_path", 0) + 1
+            return None
+        n = lin + self.AIM_AFTER
+        path = []
+        for u in range(n + 1):
+            tx, ty = at(t + u)
+            lim = v * u
+            path.append((x0 + max(-lim, min(lim, tx - x0)), y0 + max(-lim, min(lim, ty - y0))))
+        # The lookahead's "launch" is the frame it starts moving (lin). The formula's rem is one frame earlier, when the speed is set
+        p, _ = AF.hit_chance(b, path, near=self.AIM_SAFE + self.AIM_PRE_PAD, n=n, rem=max(1, lin - 1))
+        self._aim_pre_dbg = (f"type {b[0xA1]} kind {b[0x7B]} a3 {b[0xA3]} a8 {b[0xA8]} pos ({AF.w(b, 2):#06x},{AF.w(b, 0):#06x}) "
+                             f"lin {lin} me ({x0:#06x},{y0:#06x}) path@launch ({path[lin - 2][0]:#06x},{path[lin - 2][1]:#06x}) "
+                             f"path@end ({path[-1][0]:#06x},{path[-1][1]:#06x})")
+        return p
 
     def _aim_plan(self, s, key, ctl, t, slot, lin):
         from tss_dodge import clone_controller
@@ -1973,6 +2249,9 @@ class PerfectPlayer:
             return None
         dist = lambda i, ax, mx_: max(abs(ax - mx_), abs(att[i][1] - me[i][1]))
         d0 = min((dist(i, att[i][0], me[i][0]) for i in range(L, m)), default=1 << 30)
+        self._aim_last_d0 = d0
+        i0 = min(range(L, m), key=lambda i: dist(i, att[i][0], me[i][0]), default=L)
+        self._aim_last_dbg = (L, me[L - 1], i0, att[i0] if i0 < m else None, me[i0] if i0 < m else None)
         if d0 >= self.AIM_SAFE:
             return None
         self.aim_stats["danger"] += 1
@@ -2425,6 +2704,7 @@ class PerfectPlayer:
         fp = types.SimpleNamespace(zorder=list(self.zorder), zorder_seen=set(self.zorder_seen), st_used=set(self.st_used),
                                    SHOT_CHECK=self.SHOT_CHECK, agent_char=self.agent_char,
                                    cur_even=getattr(self, "cur_even", False), cur_fever=getattr(self, "cur_fever", False),
+                                   cur_orb=getattr(self, "cur_orb", False),
                                    log=lambda *a: None)
         life0 = s.ram[LIFE]
         st = {"res": None, "prev": None, "chain": None, "lost": 0}
@@ -2598,6 +2878,8 @@ class PerfectPlayer:
         if ids:
             self.active[1] = shift_shot_targets(entry, ctl, t, self.st_used, ids, dl, shot_char(self))
             shift_shots(ctl, ids, dl, t)
+            if dl > 0:
+                self.det_extra += dl            # the detonation may be delayed too: delay the deadline (DET_DEADLINE)
         if eg is not False:
             what = (f"dodge {DIR_NAME.get(dk[0], dk[0])} for {dk[1]} frames, " if dk else "") + desc
         else:
@@ -2694,6 +2976,37 @@ class PerfectPlayer:
     FAIL_CHECK = True
     CHAIN_GAP = 45             # after detonation, if no zako is destroyed by the chain for this many frames, the chain is considered over
                                # (a blast appears 8 frames after destruction and lasts about 29 frames)
+
+    # Detonation deadline (DET_DEADLINE. Turned off by --no-det-deadline. 2026-12-19): if the first zako has still not disappeared
+    # DET_GRACE after the detonation time found by running the plan in the simulator (the library's "det_at". tss_shot_targets.py det),
+    # the plan is taken as broken: stop it and leave it to normal play (clearing the zako left). In the 2026-12-19 test play records,
+    # a dodge kept the plan from firing the detonating shot, the agent waited without firing 120-300 frames past the planned
+    # detonation, and meanwhile the zako went below the player and escaped (formations 3/1 and 5/0)
+    DET_DEADLINE = True
+    DET_GRACE = 30
+
+    def _det_late(self, ram, entry, t):
+        """True if the detonation deadline has passed with no detonation (the reason in self.det_why).
+        Same-HP formations use "det_at_even", and orb formations the orb plans' (orb_plans) "det_at_orb" (not used when a normal plan
+        runs in an orb formation, since the orb changes the detonation time). Not used in Fever formations"""
+        if getattr(self, "cur_fever", False):
+            return False
+        even, orb = getattr(self, "cur_even", False), getattr(self, "cur_orb", False)
+        d = entry.get("det_at_even" if even else "det_at_orb" if orb else "det_at")
+        if not d:
+            return False
+        ch = self.agent_char
+        det = d.get(str(self.CHAR_ALIAS.get(ch, ch))) if ch is not None else None
+        if det is None:
+            det = max(d.values())   # not measured for this character: the latest time among the characters
+        limit = det + self.det_extra + self.DET_GRACE
+        if t <= limit:
+            return False
+        if ram[S2 + 0x50F] or ram[S2 + 0x50E] > len(P.Env.zako(ram)):
+            return False            # detonated (a zako was destroyed by an explosion or disappeared)
+        self.det_why = (f"no detonation by t={limit} (planned at t={det}"
+                        + (f", shots delayed by {self.det_extra}" if self.det_extra else "") + ")")
+        return True
 
     def _perfect_lost(self, ram, t):
         """The perfect condition is "destroyed by explosions + 1 = appeared". If 2 or more zako disappeared other than by the chain (destroyed by shots, left the screen),

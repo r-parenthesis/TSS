@@ -17,11 +17,19 @@ rem number of parallel jobs (CPU cores - 1)
 set JOBS=3
 rem stop starting new formations after this many hours (0 = no limit)
 set HOURS=0
+rem search by the player's side when the formation appears: leave empty for the normal search for faster plans;
+rem same / opp / both = plans that succeed more often when the player starts on that side of the center line
+rem (same = the side the formation comes from, opp = the other side). The agent picks them by the player's side.
+set SIDE=
+rem with SIDE: a side plan may be this many frames slower than the main plan
+set SIDE_SLACK=30
 rem result file (upload this file to Claude Code)
 set OUT=faster_result.json
 rem ------------------
 
-python tss_plan_faster.py search --rom %ROM% --bios %BIOS% --chars %CHARS% --records %HUMAN_REC% --jobs %JOBS% --hours %HOURS% -o %OUT%
+set SIDEOPT=
+if not "%SIDE%"=="" set SIDEOPT=--side %SIDE% --side-slack %SIDE_SLACK%
+python tss_plan_faster.py search --rom %ROM% --bios %BIOS% --chars %CHARS% --records %HUMAN_REC% --jobs %JOBS% --hours %HOURS% %SIDEOPT% -o %OUT%
 if errorlevel 1 goto :err
 echo.
 python tss_plan_faster.py show %OUT%

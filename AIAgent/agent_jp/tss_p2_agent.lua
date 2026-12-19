@@ -41,6 +41,11 @@ local CONFIG = {
   log_every  = 60,     -- ログを書く間隔（フレーム）
   result_file = nil,   -- 例 "results.txt"。ラウンドが終わるたびに「フレーム 1P の体力 2P の体力 勝った側（1P / 2P / draw） 決着の種類 経過フレーム」を
                        -- 1 行足す（エージェント同士の対戦で、版を比べるとき用）。結果は MAME の画面の出力にも出す
+  -- 止まったときの調べ用の記録（2026-12-13）。1 フレームの中の段階（状態を送る・返事を待つ・入力を出す）を、
+  -- 1 フレーム 1 行でファイルに書く。MAME が止まったら、最後の行を見るとどこで止まったかが分かる（README_trace.md）。
+  -- nil なら書かない。trace_rotate フレームごとに、それまでの分を「<名前>.old」に移して書き直す（ファイルが大きくならないように）
+  trace_file   = "tss_trace.txt",
+  trace_rotate = 18000,  -- 18000 フレーム = 約 5 分
   -- ボタンの割り当て（ゲーム側の意味は要確認。A=ショット、B=ボム を想定）
   btn_fire   = "P2 A",
   btn_bomb   = "P2 B",
@@ -425,6 +430,56 @@ end
 --         来なかったとき、前の入力の代わりに使う（2026-12-09）
 --   数値はすべて 10 進。座標は内部単位（128 = 1 ドット、Y は上が大きい）。
 -- ---------------------------------------------------------------------------
+-- ---------------------------------------------------------------------------
+-- 止まったときの調べ用の記録（CONFIG.trace_file。README_trace.md）
+--   1 フレーム 1 行。行の始めは「<フレーム> +<前のフレームからの ms>」、600 フレームごとに「@<時刻>」を添える。
+--   そのあとに、段階ごとの印を順に足す:
+--     c / c+ / c-  Python につなぎに行く / つながった / つながらなかった
+--     s            状態を読んで、送る形にし終えた
+--     w            送り始める（ここで止まっていれば、ソケットへの書き込みが返ってこなかった）
+--     W<ms> / Wx   送り終えた（かかった ms）/ 送れなかった
+--     r<ms>        返事が来た（待った ms）
+--     t<ms> / th   返事が py_timeout までに来なかった / そのとき「次のフレームの入力」を使った
+--     x            記録だけのとき（返事を待たない）
+--     a            入力を出し終えた
+--     e<ms>        このフレームの Lua の処理が終わった（かかった ms）
+--   side = "both" のときは、側ごとの印の前に 1P / 2P を付ける。
+--   「e」で終わった行が最後なら、Lua の処理は終わっていて、その後の MAME の中（エミュレーションや描画）で止まった。
+--   ファイルはバッファーを使わずに書く（MAME を強制的に閉じても、書いた分が残るように）。
+--   ms は os.clock の差（Windows では経過時間、Linux では CPU 時間）
+-- ---------------------------------------------------------------------------
+local TRACE = { f = nil, n = 0, t_prev = nil, t_begin = 0 }
+local function trace_open()
+  if not CONFIG.trace_file then return end
+  TRACE.f = io.open(CONFIG.trace_file, "w")
+  if TRACE.f then
+    TRACE.f:setvbuf("no")
+    TRACE.f:write("# tss_p2_agent.lua trace, started " .. os.date("%Y-%m-%d %H:%M:%S"))
+  else
+    print("[agent] trace: WARNING: cannot open " .. CONFIG.trace_file)
+  end
+end
+trace_open()
+if TRACE.f then print("[agent] trace: writing to " .. CONFIG.trace_file) end
+local function tr(s) if TRACE.f then TRACE.f:write(s) end end
+local function ms_since(t0) return math.floor((os.clock() - t0) * 1000 + 0.5) end
+local function trace_begin(frame)
+  if not TRACE.f then return end
+  TRACE.n = TRACE.n + 1
+  if CONFIG.trace_rotate and TRACE.n % CONFIG.trace_rotate == 0 then
+    local old = CONFIG.trace_file .. ".old"
+    TRACE.f:close(); TRACE.f = nil
+    os.remove(old); os.rename(CONFIG.trace_file, old)
+    trace_open()
+    if not TRACE.f then return end
+  end
+  local now = os.clock()
+  local dt = TRACE.t_prev and math.floor((now - TRACE.t_prev) * 1000 + 0.5) or 0
+  TRACE.t_prev, TRACE.t_begin = now, now
+  TRACE.f:write(string.format("\n%d +%d%s", frame, dt, (TRACE.n % 600 == 1) and (" @" .. os.date("%H:%M:%S")) or ""))
+end
+local function trace_end() tr(" e" .. ms_since(TRACE.t_begin)) end
+
 -- Python とのつながりは、AI が操作する側ごとに 1 つ（new_conn）。
 --   最初に「M <mode> <p1_cpu 0/1> <perfect_demo 0/1> <side>」を送る。side = 1 なら、Python は届いた RAM とレジスタの
 --   1P と 2P を入れ替えて見る（古い版の Python は side を読まないので、1P 側には tss_side_proxy.py を間に入れる）
@@ -436,9 +491,11 @@ local function new_conn(port, sd)
 end
 
 local function connect(c)
+  tr(" c")
   c.sock = emu.file("rw")
   local err = c.sock:open("socket." .. CONFIG.py_host .. ":" .. c.port)
   c.ok = (err == nil)
+  tr(c.ok and "+" or "-")
   if c.ok then
     c.rbuf = ""; print(string.format("[agent] %dP: connected to Python (port %d)", c.sd.n, c.port))
     pcall(function() c.sock:write(string.format("M %s %d %d %d\n", CONFIG.mode,
@@ -522,9 +579,18 @@ local function ensure_conn(c)
   return c.ok
 end
 
+-- 送る（止まったときの調べ用の記録に、送る前と後の印を書く）
+local function sock_send(c, msg)
+  tr(" s w")
+  local t0 = os.clock()
+  local ok = pcall(function() c.sock:write(msg) end)
+  tr(ok and (" W" .. ms_since(t0)) or " Wx")
+  return ok
+end
+
 local function remote_decide(c, s)
   if not ensure_conn(c) then return local_decide(s) end
-  local ok = pcall(function() c.sock:write(encode(s)) end)
+  local ok = sock_send(c, encode(s))
   if not ok then c.ok = false; return local_decide(s) end
   -- 返事は「A <bits> <frame> [<次のフレームの bits>]」。遅れて届いた古い返事も含め、届いている返事をすべて読み、
   -- いちばん新しいものを使う。このフレームへの返事が来たらすぐ戻る。py_timeout を過ぎたら、いちばん新しい返事が
@@ -534,11 +600,13 @@ local function remote_decide(c, s)
   while true do
     local d = c.sock:read(4096)
     if d and #d > 0 then c.rbuf = c.rbuf .. d end
-    if read_replies(c, s.frame) then return c.last end
+    if read_replies(c, s.frame) then tr(" r" .. ms_since(t0)); return c.last end
     if os.clock() - t0 > CONFIG.py_timeout then
       c.stats.late = c.stats.late + 1
+      tr(" t" .. ms_since(t0))
       if c.nxt and c.nxt.frame == s.frame then
         c.stats.hinted = c.stats.hinted + 1
+        tr(" th")
         return c.nxt.a
       end
       return c.last
@@ -550,8 +618,9 @@ end
 -- ゲームが遅くなるため）。先頭に「X」の行を付け、Python には考えずに記録だけするよう知らせる。届いている W の行は書き換える
 local function send_only(c, s)
   if not ensure_conn(c) then return end
-  local ok = pcall(function() c.sock:write("X\n" .. encode(s)) end)
+  local ok = sock_send(c, "X\n" .. encode(s))
   if not ok then c.ok = false; return end
+  tr(" x")
   local d = c.sock:read(4096)
   if d and #d > 0 then c.rbuf = c.rbuf .. d end
   read_replies(c, nil)
@@ -662,6 +731,7 @@ local function track_round()
 end
 
 emu.register_frame_done(function()
+  trace_begin(machine.screens[":screen"]:frame_number())
   tick_frame()
   local p1 = ADR.p1_obj
   local in_game = u8(p1 + OBJ.active) ~= 0
@@ -677,6 +747,7 @@ emu.register_frame_done(function()
   for _, act in ipairs(ACTIVE) do
     local sd, c = act.sd, act.conn
     local me = sd.obj
+    if #ACTIVE > 1 then tr(" " .. sd.n .. "P") end
     if CONFIG.mode == "record" then
       -- 記録だけ: 対戦中は毎フレーム状態を送る（返事は使わない）
       if in_game and u8(me + OBJ.active) ~= 0 then remote_decide(c, read_state(sd)) end
@@ -693,6 +764,7 @@ emu.register_frame_done(function()
         local s = read_state(sd)
         local a = remote_decide(c, s)
         apply(sd, a)
+        tr(" a")
         if log and s.frame % CONFIG.log_every == 0 then
           log:write(string.format("%dP f=%d x=%04x y=%04x slowed=%s shots=%d gauge=%04x/%04x charging=%s bombs=%d bombing=%s boss=%s bshots=%d deaths=%d objs=%d in=%s%s%s%s%s%s late=%d hinted=%d\n",
             sd.n, s.frame, s.x, s.y, tostring(s.slowed), s.shots, s.gauge, s.gauge_max, tostring(s.charging), s.bombs, tostring(s.bombing),
@@ -711,8 +783,12 @@ emu.register_frame_done(function()
       end
     end
   end
+  trace_end()
 end)
 
 local stop_sub = emu.add_machine_stop_notifier(function()
   if log then log:close() end
+  tr("\n# stop " .. os.date("%Y-%m-%d %H:%M:%S") .. "\n")
+  if TRACE.f then TRACE.f:close(); TRACE.f = nil end
 end)
+TRACE.stop_sub = stop_sub   -- 参照を持っていないと、通知が外れることがある（TRACE はフレームごとの処理から参照されているので残る）

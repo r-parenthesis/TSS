@@ -27,6 +27,7 @@ Collecting match records (--record DIR; format and reading in tss_record.py):
         python3 tss_p2_agent.py --record rec            (no --rom needed)
     Records contain the RAM of every frame, so both inputs (1P $10FD96 / 2P $10FD9C), characters
     ($10C007 / $10D007), life ($10C014 / $10D014; 40 at round start, lose at 0), etc. can be extracted later.
+    With --record, the console log is also written to agent_log_<date>_<time>.txt in the same folder (turned off by --no-log-file).
 
 --workers N: run the lookahead of the 9 candidates in N processes in parallel. With one, one run takes 40-100 ms,
     which does not fit in one frame (about 17 ms). Use about the number of CPU cores - 1 (max 9).
@@ -80,7 +81,9 @@ Boxes (ylo..xhi) are relative to the object's position.
 import argparse
 from tss_side import swap_ram, swap_regs, swap_addr
 import math
+import os
 import tss_speeds as SPD
+import tss_attack_formula as AF
 import socket
 import sys
 import time
@@ -464,6 +467,32 @@ def _next_hint(obj, bits):
         return obj.next_hint(bits)
     except Exception:
         return None
+def _survey_note(perfect, st, cat, agent):
+    """Pass this frame's category to the survey of the player position when formations appear (tss_start_survey). Never raises"""
+    sv = getattr(perfect, "survey", None)
+    if sv is None:
+        return
+    try:
+        sv.note(st.frame, cat, getattr(agent, "charge_fire", None) is not None)
+    except Exception:
+        pass
+
+
+def _survey_cat(agent, perfect, st, g0, bits):
+    """Category of a normal-play frame (see "categories" in tss_start_survey). g0: the waiting position from prep_goal (agent.goal before decide)"""
+    if g0 is None:
+        return f"noprep:{getattr(perfect, 'prep_why', None) or '-'}"
+    g = agent.goal
+    if g is None or g[2] != g0[2] or (g[0], g[1]) != (g0[0], g0[1]):
+        return f"over:{g[2] if g is not None else 'none'}"
+    want = agent.preferred(st)
+    if want == STAY:
+        return "at"
+    move = bits & (UP | DOWN | LEFT | RIGHT)
+    opp = (RIGHT if want & LEFT else 0) | (LEFT if want & RIGHT else 0) | (DOWN if want & UP else 0) | (UP if want & DOWN else 0)
+    return "toward" if (move & want) and not (move & opp) else "dodge"
+
+
 STUN_PATTERN = (0x15, 0x0A)     # up, left, A / down, right
 STUN_STATE = 6
 # Knocked-back stiffness ($105940 = 5) and stun (6): the player cannot move and cannot bomb. With low life (4 in the 2026-12-07
@@ -475,6 +504,8 @@ HIT_STATES = (5, 6)
 HIT_STATES_REAL = True
 
 PERFECT = None           # formation perfect plans (tss_perfect_play.PerfectPlayer). Loaded with --perfect in main()
+CHARGE = None            # extra attacks with a charged shot (tss_charge.ChargeEX). Made in main() (off with --no-charge-ex)
+ZAKO_CLEAR = None        # shooting down the remaining zako (tss_zako_paths.ZakoClear). main() loads the path table (off with --no-zako-clear)
 
 
 def predict_field(s: "State", frames: int, p2_input=None, kinds=None, p1_input=None):
@@ -799,6 +830,27 @@ class Agent:
     GOAL_GAP = 8 * DOT    # while heading to the waiting position, if the gap to objects is this or more, prefer the desired direction over the gap
     GOAL_SAFE = 6 * DOT   # gap prioritized over the bomb coin while heading to the waiting position (instead of the usual COIN_GAP)
     GOAL_HOLD_FIRE = 6 * DOT   # within this of the waiting position and with no zako on your field, do not fire
+    # Give the candidates in the lookahead the same A as the A actually sent (FIRE_MATCH; --no-fire-match disables; 2026-12-18):
+    # while clearing (clear_fire) and while holding fire at the waiting position, the actual A overrides the usual firing
+    # (fire_at) (fire_override). The lookahead follows it: the first frame uses the A actually sent and later frames do not fire
+    # (a more cautious estimate by the shots left out).
+    # Rounds 3 and 9 of the 2026-12-18 comparison test: while clearing, the lookahead took the usual firing to remove a zako with
+    # health 1 and judged "no hit", but A was not actually pressed, so the agent neither dodged nor bombed until 1 frame before the
+    # hit. During the knock-back after a hit (state 5) no bomb comes out, and the nearby reaper hit for a K.O. (2 and 3 bombs left)
+    FIRE_MATCH = True
+    # Look past the freeze at the start of a Fever (FREEZE_LOOK; --no-freeze-look disables; 2026-12-18):
+    # when either side's Fever starts, the whole field stops while $10BB42 is not 0 (36-48 frames), and no bomb fires during
+    # that time (pressed or held). The freeze eats the lookahead (H frames), so a hit right after the freeze is not seen.
+    # When the box hits within H frames and the real hit looks later than DANGER_BOMB, run the chosen move FREEZE_PROBE frames
+    # to see whether a freeze starts. If it does, count up to FREEZE_ACT frames, leaving out the frozen ones, and see whether
+    # the life drops. If it does, check up to FREEZE_CANDS candidates from the best the same way and switch to one that is not
+    # hit (or is hit later). If all are hit within DANGER_BOMB, bomb before the freeze. Round 2 of the 2026-12-18 smoke run:
+    # the reaper hit 1 frame after a freeze, and the round was lost with 1 bomb left (the bomb pressed during the freeze did not
+    # fire; in the simulator, pressing before the freeze fires it and avoids the hit)
+    FREEZE_LOOK = True
+    FREEZE_PROBE = 11
+    FREEZE_ACT = 16
+    FREEZE_CANDS = 12
                                # (plans are made in the state "no shots out when the formation starts")
 
     # fire only when there is a target (prevents shots fired between formations from hitting the next formation)
@@ -812,8 +864,8 @@ class Agent:
         own field. Looking ahead (_cand_args) fires under the same condition (2026-12-08 versus-mode test, round 3: the look-ahead
         always fired, so it judged moving down-left safe because the shot would destroy the falling sent attack (health 1), but
         in play there was no target (the attack was still outside the shot's path), so the player did not fire and was hit)"""
-        if self.has_target(s):
-            return True
+        if getattr(self, "charge_fire", None) is not None or self.has_target(s):
+            return True                    # while charging, fire_at decides holding / releasing
         return any(o.kind in self.ATTACK_KINDS and o.y > s.y and FIELD_X[0] <= o.x <= FIELD_X[1] for o in s.objects)
 
     def has_target(self, s: State) -> bool:
@@ -1115,10 +1167,124 @@ class Agent:
             return (gx, gy, "chase", None)
         return None
 
+    # --- shoot down the remaining formation zako so that the next formation comes sooner (ZAKO_CLEAR; off with --no-zako-clear) ---
+    # A formation is made of a few small groups (sets of zako that move the same way), and the group movements (paths) are
+    # reused across formations (tss_zako_paths.py). With the path table, the future positions of the remaining zako are looked up,
+    # the target whose destruction ends the formation soonest is chosen, and the player moves to a position to shoot it and shoots.
+    # The next formation starts about 20 frames after the zako of the current one are gone, so the sooner they are cleared,
+    # the sooner the next formation (and its perfect) comes. Clearing happens only when:
+    #   - no perfect plan is running (a formation without a plan, after giving up a plan, a broken formation where no plan started, ...)
+    #   - the perfect can no longer be made: 2 or more zako gone outside the chain (destroyed by a shot or left the screen),
+    #     or 1 with the chain stopped (no blasts left), or with zako expected to remain after the chain that continues from
+    #     the blasts on the field now (while the chain goes on and every zako is expected to be destroyed, or it is unknown,
+    #     the player only moves to the next shooting position without firing).
+    #     Clearing is also allowed while no zako is gone yet (before the trigger) (no plan is running, so it would not become
+    #     a perfect anyway; the target is chosen including the chain)
+    # The movement is chosen by the lookahead like the other goals (not getting hit comes first). A shot is fired only when the
+    # table shows that a shot fired now hits the target (press and release, when a shot object is free). Charged shots come first
+    CLEAR_CHAIN_GAP = 3       # once no blasts are left and the count of zako destroyed by explosions has not grown for this many frames, the chain is over
+    CLEAR_LOG = True
+
+    def clear_goal(self, s: State, perfect):
+        """Goal (x, y, "clear", slot) when clearing, None otherwise"""
+        zc = ZAKO_CLEAR
+        ram = s.ram
+        goal = None
+        self.clear_hold = False
+        if zc is not None and ram is not None and ram[0x5928] and ram[0x597A] == 1 \
+                and not (perfect is not None and getattr(perfect, "active", None)):
+            alive = sum(1 for i in range(30) if ram[0x3400 + i * 0x100 + 0x28] and ram[0x3400 + i * 0x100 + 0x7B] in (1, 2, 3))
+            n, c = ram[0xD50E], ram[0xD50F]
+            if c != self.clear_chain[0]:
+                self.clear_chain = (c, self.logic_t)
+            nonchain = n - c - alive
+            # whether the chain goes on: blasts (objects of kind 0) are left, or the count of zako destroyed by explosions just grew
+            # (a blast lasts about 30 frames and can catch other zako near its end)
+            blasts = any(ram[0x3400 + i * 0x100 + 0x28] and ram[0x3400 + i * 0x100 + 0x7B] == 0 for i in range(30))
+            chain_on = blasts or self.logic_t - self.clear_chain[1] <= self.CLEAR_CHAIN_GAP
+            if alive:
+                self.speed, self.shot_vy = SPD.p2_speeds(ram)
+                zc.update(ram)
+                if nonchain == 1 and chain_on:
+                    # the chain after the trigger goes on: if every remaining zako is expected to be destroyed by the chain that
+                    # continues from the blasts on the field now, or it is unknown, only move to the next shooting position
+                    # without firing (the chain may still make a perfect). If some zako are expected to remain,
+                    # the perfect can no longer be made, so fire
+                    self.clear_hold = zc.blast_chain(ram)[1] is not False
+                p = zc.plan(s.x, s.y, self.speed, self.shot_vy or self.SHOT_VY)
+                self.clear_plan = p
+                if p is not None:
+                    goal = (min(max(p[1], FIELD_X[0]), FIELD_X[1]), min(max(p[6], FIELD_Y[0]), FIELD_Y[1]), "clear", p[0])
+                    if self.clear_since is None and not self.clear_hold:
+                        self.clear_since = self.logic_t
+                        self.clear_stats["episodes"] += 1
+                        if self.CLEAR_LOG:
+                            print(f"[clear] f{s.frame}: formation {ram[0xD509]}: clear the {alive} zako left "
+                                  f"({n} came, {c} by explosion, {nonchain} lost outside the chain); first target slot {p[0]} at X {p[1]:#06x}"
+                                  + (f", hit in {p[3]} frames, formation over in ~{p[4]} frames ({p[5]} by the chain)" if p[2] is not None
+                                     else " (cannot reach it in time yet)"), file=sys.stderr, flush=True)
+                    self.clear_stats["frames"] += 1
+            if not alive and self.clear_since is not None:
+                if self.CLEAR_LOG:
+                    print(f"[clear] f{s.frame}: formation over {self.logic_t - self.clear_since} frames after starting to clear",
+                          file=sys.stderr, flush=True)
+                self.clear_since = None
+        if goal is None:
+            self.clear_plan = None
+        return goal
+
+    def clear_fire(self, s: State, count=True) -> int:
+        """A while clearing: pressed when a shot fired now is known to hit the target, A was not pressed on the previous frame,
+        and a shot object is free.
+        count: count it in the shots fired (clear_stats) (not counted when building the inputs of lookahead candidates)"""
+        zc = ZAKO_CLEAR
+        if zc is None or s.ram is None or self.clear_hold:
+            return 0
+        if self.prev is not None and self.prev[2] & FIRE:
+            return 0
+        from tss_zako_paths import SHOT_OBJS
+        if all(s.ram[a + 0x28] for a in SHOT_OBJS):
+            return 0
+        if zc.fire_now(s.x, s.y, self.shot_vy or self.SHOT_VY):
+            if count:
+                self.clear_stats["shots"] += 1
+            return FIRE
+        return 0
+
+    def fire_override(self, s: State):
+        """When the actual A overrides the usual firing (fire_at), that A (0 or FIRE); None when it does not.
+        While clearing (clear_fire, when no sent attack is above the player) and while holding fire at the waiting position
+        (GOAL_HOLD_FIRE)"""
+        if self.goal is None or self.charge_fire is not None:
+            return None
+        if self.goal[2] == "clear" and not any(o.kind in self.ATTACK_KINDS and o.y > s.y for o in s.objects):
+            return self.clear_fire(s, count=False)
+        if (self.goal[2] == "wait" and max(abs(s.x - self.goal[0]), abs(s.y - self.goal[1])) <= self.GOAL_HOLD_FIRE
+                and not any(o.kind in (1, 2, 3) for o in s.objects)):
+            return 0
+        return None
+
     # lure sent attacks (those flying in parabolas) to the screen edge (when not running a plan; see lure_goal)
     LURE = True
     LURE_IN = 10 * DOT        # wait this far inside the edge (touching the edge leaves no room to dodge)
     LURE_LOW = 0x1800         # upper limit of the waiting height (up to this far above the bottom)
+    # Also watch attacks before they appear (ATT_QUEUE; --no-attack-queue disables; 2026-12-18): attacks sent by 1P's chain
+    # explosions are put in a queue (tss_attack_formula.queued) and come out one every 9 ticks. The launch times of queued
+    # attacks (tick they come out + LAUNCH_WAIT) are also used when deciding to move to the edge (lure_goal) (waiting until
+    # they appear is sometimes too late to reach the far edge)
+    ATT_QUEUE = True
+    # Judging whether our Normal Attacks get caught in the opponent's chain (ENGULF_COUNT; --engulf-count enables;
+    # 2026-12-18; counting only): after a Normal Attack we sent (kind 10 on the opponent's field) launches, every ENGULF_EVERY
+    # ticks the simulator runs ENGULF_LOOK ticks ahead from that state (both players are assumed to keep their current
+    # input), and if it turns into an explosion (kind 0) it is judged "caught". A caught Normal Attack is sent back as a
+    # Reverse Attack.
+    # It looks ahead only once per frame, after the reply is sent and before the next state arrives (it does not delay
+    # deciding). Prototype on 2 records: caught 247 of 248 caught attacks, mostly 20-50 ticks before; 21 false alarms;
+    # about 1.9 ms per run
+    ENGULF_COUNT = False
+    ENGULF_EVERY = 5
+    ENGULF_LOOK = 60
+    ENGULF_SLOTS = range(2, 18)   # slots on the opponent's field that sent attacks use
     ATTACK_KINDS = (9, 10, 11, 12)
     DEATH_LOOK = DEATH_LOOK   # how many frames ahead to check reaper arrival (death_arrival)
     DEATH_LOG = False         # --death-log: show reaper arrival predictions
@@ -1160,6 +1326,12 @@ class Agent:
     # and a reaper caught it (2026-12-07 test, round 3). Another candidate is chosen only if its real hit comes later
     CENTER_HOLD = 40
     DEATH_ROOM = 32 * DOT     # while a reaper is on the field, this much room to the edges counts as enough
+    # Compare the reaper items before "the later the boxes get close" even while bombs remain (DEATH_FIRST, 2026-12-17): with
+    # bombs, the reaper items were compared later, so the agent was driven into corners by a reaper or rows of zako and used a
+    # bomb (2 of the 3 bombs in the record 20261217_213109. In tests running the agent in the simulator from the recorded
+    # states, bombs were used in 17 of 31 runs -> 6. Whether life really drops is still compared first, as before).
+    # MAME test against character 12 (character 3, 68 rounds): hits per 10 minutes 2.04 -> 1.11, bombs 5.54 -> 4.56
+    DEATH_FIRST = True
     AIM_KINDS = (10, 11, 12)  # attacks that fly in a parabola aimed at the player's X at the frame of launch
     LAUNCH_WAIT = 27          # game logic runs from appearing to launching (297 of 366 in MAME were 27)
     LURE_LEAD = 6             # start heading out this many frames earlier than needed to reach the edge
@@ -1286,6 +1458,21 @@ class Agent:
         else:
             self.logic_t += 1
         now = self.logic_t
+        if self.ATT_QUEUE and s.ram is not None:
+            self._observe_queue(s, now)
+        if self.ENGULF_COUNT and s.ram is not None:
+            self._engulf_track(s, now)
+        zc = ZAKO_CLEAR
+        if (zc is not None and s.ram is not None
+                and not (s.regs is not None and s.ram[0x5928] and not (FRAME_WAIT_PC[0] <= s.regs[17] <= FRAME_WAIT_PC[1]))):
+            # check the formation zako's paths against the table (states in the middle of the game logic are not used:
+            # only some of the objects have moved)
+            try:
+                zc.zp.observe(s.ram, now)
+            except Exception as e:
+                self.clear_errors += 1
+                if self.clear_errors == 1:
+                    print(f"[clear] path tracking failed ({e})", file=sys.stderr, flush=True)
         for o in s.objects:
             if o.kind not in self.AIM_KINDS:
                 continue
@@ -1296,6 +1483,8 @@ class Agent:
                 a = self.att_track[o.slot] = {"appear": None if moving else now, "launch": None, "land_x": None}
                 if moving:
                     a["launch"] = -1                      # first seen after launch (aimed X unknown)
+                elif self.ATT_QUEUE:
+                    self._queue_check(o.kind, now)
             if moving and a["launch"] is None:
                 a["launch"] = now
                 a["land_x"] = self.prev_x if self.prev_x is not None else s.x   # player X just before the launch frame
@@ -1346,6 +1535,102 @@ class Agent:
                              + (f", leaves the field at +{r['exit_t']}" if r["exit_t"] else "") + ")"),
                           file=sys.stderr)
 
+    def _engulf_track(self, s: State, now: int):
+        """Every frame (from observe): watch our Normal Attacks on the opponent's field launch and what becomes of them, and
+        compare with the judgement (engulf_judge)"""
+        ram = s.ram
+        st = self.stats
+        for i in self.ENGULF_SLOTS:
+            o = i * 0x100
+            k = ram[o + 0x7B] if ram[o + 0x28] else None
+            e = self.engulf.get(i)
+            if e is not None and k != 10:
+                del self.engulf[i]
+                true = k == 0
+                pred = e["first"] is not None
+                key = f"engulf_{'yes' if pred else 'no'}_{'yes' if true else 'no'}"   # judged_actual
+                st[key] = st.get(key, 0) + 1
+                if pred and true:
+                    h = st.setdefault("engulf_lead", {})          # how many ticks before being caught it was first judged (by 10)
+                    b = (now - e["first"]) // 10 * 10
+                    h[b] = h.get(b, 0) + 1
+                    h = st.setdefault("engulf_when", {})          # actual tick minus predicted tick of being caught
+                    d = max(-9, min(9, now - e["at"]))
+                    h[d] = h.get(d, 0) + 1
+                e = None
+            if k == 10 and e is None and any(ram[o + 0x0C:o + 0x10]):
+                self.engulf[i] = {"first": None, "at": None, "next": now}
+
+    def engulf_judge(self, s: State, sim) -> bool:
+        """Call after sending the reply: look ahead for just one Normal Attack whose judging time has come. True if it looked ahead"""
+        if s.ram is None or s.regs is None or not self.engulf:
+            return False
+        now = self.logic_t
+        due = [(e["next"], i) for i, e in self.engulf.items() if e["first"] is None and e["next"] <= now]
+        if not due:
+            return False
+        _, i = min(due)
+        e = self.engulf[i]
+        e["next"] = now + self.ENGULF_EVERY
+        ram, o = s.ram, i * 0x100
+        res = {}
+
+        class _Stop(Exception):
+            pass
+
+        def p1(j):
+            m = bytes(sim.u.mem_read(0x100000 + o, 0x100))
+            if j > 1 and (not m[0x28] or m[0x7B] != 10):
+                if m[0x28] and m[0x7B] == 0:
+                    res["at"] = j
+                raise _Stop()
+            return ram[0xFD96]
+        t0 = time.perf_counter()
+        try:
+            sim.predict_run(ram, s.regs, self.ENGULF_LOOK, p2_input=lambda j: ram[0xFD9C], p1_input=p1)
+        except _Stop:
+            pass
+        st = self.stats
+        st["engulf_runs"] = st.get("engulf_runs", 0) + 1
+        st["engulf_ms"] = round(st.get("engulf_ms", 0) + 1000 * (time.perf_counter() - t0), 1)
+        if "at" in res:
+            e["first"], e["at"] = now, now + res["at"] - 1
+        return True
+
+    def _observe_queue(self, s: State, now: int):
+        """Read the queue (tss_attack_formula.queued). The one from the previous game tick is kept for comparing with attacks
+        that come out (_queue_check)"""
+        if now != self.q_t:
+            self.q_prev, self.q_prev_t, self.q_first_prev = self.att_queue, self.q_t, self.q_first
+            self.q_t = now
+        self.att_queue = AF.queued(s.ram)
+        first = {}
+        for q in self.att_queue:
+            k = (q["idx"], q["x"], q["y"])
+            first[k] = self.q_first.get(k, now)
+        self.q_first = first
+
+    def _queue_check(self, kind: int, now: int):
+        """An attack (kind 10-12) came out standing still: compare with the prediction for the head of the queue one tick
+        earlier (statistics only)"""
+        st = self.stats
+        q = self.q_prev[0] if self.q_prev and self.q_prev_t is not None else None
+        if q is None:
+            st["queue_unseen"] = st.get("queue_unseen", 0) + 1         # came out on the tick it was queued (not known in advance)
+            return
+        d = now - (self.q_prev_t + q["eta"])
+        k_ = "queue_eta_exact" if d == 0 else ("queue_eta_late" if d > 0 else "queue_eta_early")
+        if q["blocked"]:
+            k_ = "queue_eta_blocked"
+        st[k_] = st.get(k_, 0) + 1
+        if q["kind"] != kind:
+            st["queue_kind_diff"] = st.get("queue_kind_diff", 0) + 1
+        f = self.q_first_prev.get((q["idx"], q["x"], q["y"]))
+        if f is not None:
+            h = st.setdefault("queue_lead", {})          # from first seen in the queue to coming out (grouped by 9 ticks)
+            b = (now - f) // 9 * 9
+            h[b] = h.get(b, 0) + 1
+
     def lure_goal(self, s: State):
         """(x, y, "lure" / "away", None) or None
 
@@ -1362,6 +1647,12 @@ class Agent:
                 if a["launch"] is None and a["appear"] is not None]
         pend = [t for t in pend if t >= -2]
         need = abs(s.x - lx) // speed + self.LURE_LEAD
+        # while no slot is free for them (blocked), it is not known when they come out, so they are not counted
+        qpend = ([q["eta"] + self.LAUNCH_WAIT for q in self.att_queue if q["kind"] in (10, 11) and not q["blocked"]]
+                 if self.ATT_QUEUE else [])
+        if qpend and min(qpend) <= need and not (pend and min(pend) <= need):
+            self.stats["lure_queue"] = self.stats.get("lure_queue", 0) + 1    # frames that started moving to the edge because of the queue
+        pend += qpend
         if pend and min(pend) <= need:
             self.lure_side = side
             y = max(FIELD_Y[0], min(s.y, FIELD_Y[0] + self.LURE_LOW))
@@ -1479,6 +1770,10 @@ class Agent:
     def __init__(self):
         self.safe_cache = None    # (frame checked, result of safe_spot)
         self.att_track = {}
+        self.att_queue = []       # attacks before they appear (tss_attack_formula.queued; read every frame when ATT_QUEUE)
+        self.q_prev, self.q_prev_t, self.q_t = [], None, None
+        self.q_first, self.q_first_prev = {}, {}
+        self.engulf = {}          # slot on the opponent's field -> judgement of our Normal Attack (ENGULF_COUNT)
         self.death_info = []      # arrival predictions per reaper (return value of death_arrival; same order as s.deaths)
         self.death_logged = {}
         self.freeze_start = None
@@ -1489,6 +1784,7 @@ class Agent:
         self.lure_side = None
         self.goal = None          # (x, y, "wait" / "decoy", key): waiting position for the next formation (tss_perfect_play.PerfectPlayer.prep_goal)
         self.fire_timer = 0
+        self.charge_fire = None     # charged shot (set every frame by tss_charge.ChargeEX): None / "hold" (keep A pressed) / "release"
         self.boss_mode = False      # BOSS_RUSH: shooting the boss now
         self.boss_since = 0
         self.boss_frames = 0
@@ -1505,6 +1801,14 @@ class Agent:
         self.prev = None          # previous frame's (x, y, direction pressed)
         self.round_t = 0          # frames since the start of the round
         self.plan_seq = []        # sequence of directions to press (for moves that change direction midway)
+        self.clear_plan = None    # clearing the remaining zako (clear_goal): result of ZakoClear.plan
+        self.clear_chain = (None, 0)   # (zako destroyed by explosions $10D50F, time it last grew)
+        self.clear_since = None   # time clearing started (game logic runs)
+        self.clear_hold = False   # waiting for the chain after the trigger (no firing)
+        self.clear_errors = 0
+        self.clear_stats = {"episodes": 0, "frames": 0, "shots": 0}
+        if ZAKO_CLEAR is not None:
+            ZAKO_CLEAR.zp.reset()
         self.stats = {"zako_frames": 0, "zako_still": 0, "zako_fire": 0, "hurt": 0,   # statistics while not running a plan
                       # hits (track_hurt; also counted while running plans): count, life lost, in a plan, nearest harmful object
                       "hurt_plan": 0, "hurt_life": 0, "hurt_by": {},
@@ -1538,7 +1842,13 @@ class Agent:
 
     # --- firing: press and release (holding charges a shot) -------------------------------
     def fire_at(self, t: int) -> int:
-        """A to press t frames later (t = 1 is the next frame). While shooting a boss (boss_mode), period BOSS_FIRE_PERIOD"""
+        """A to press t frames later (t = 1 is the next frame). While shooting a boss (boss_mode), period BOSS_FIRE_PERIOD.
+        While charging a shot (charge_fire = "hold") keep A pressed; when releasing ("release"), release it for 2 frames"""
+        cf = getattr(self, "charge_fire", None)
+        if cf == "hold":
+            return FIRE
+        if cf == "release" and t <= 2:
+            return 0
         p = self.BOSS_FIRE_PERIOD if self.boss_mode else 6
         return FIRE if (self.fire_timer + t - 1) % p < max(1, p // 2) else 0
 
@@ -1567,12 +1877,25 @@ class Agent:
         return STAY
 
     # --- evaluate one candidate: (first hit frame, minimum gap) ------------------------
+    def _cand_fires(self, s: State, fire=True):
+        """A added to a lookahead candidate (sequence for t = 1..H). fire = False: no firing. Decided the same way as the A
+        actually sent (fire_ok, fire_override)"""
+        if not fire:
+            return [0] * self.H
+        if self.FIRE_MATCH:
+            ov = self.fire_override(s)
+            if ov is not None:
+                return [ov] + [0] * (self.H - 1)
+        if not self.fire_ok(s):
+            return [0] * self.H
+        return [self.fire_at(t) for t in range(1, self.H + 1)]
+
     def _cand_args(self, s: State, plan, fire=True):
         """plan: a direction (same for all frames) or a sequence of directions per frame (length H).
         fire: add the usual firing (press and release) (False: plan input as is; for looking ahead the rest of a plan)"""
         seq = plan if isinstance(plan, (list, tuple)) else [plan] * self.H
-        fire = fire and self.fire_ok(s)     # same condition as when actually firing (fire_ok)
-        inputs = [seq[t - 1] | (self.fire_at(t) if fire else 0) for t in range(1, self.H + 1)]
+        fires = self._cand_fires(s, fire)
+        inputs = [seq[t - 1] | fires[t - 1] for t in range(1, self.H + 1)]
         return (s.ram, s.regs, inputs, DODGE_KINDS, self.MARGIN, self.SAFE_GAP, self.ME_BOX, self.OBJ_BOX,
                 self.round_t + self.H)
 
@@ -1583,17 +1906,97 @@ class Agent:
         return (C_SCORE and EVAL_POOL is None and VALUE_NET is None and s.regs is not None and s.ram is not None
                 and getattr(GAME_SIM, "FAST_SCORE", False))
 
+    def freeze_hit(self, s: State, plan, look: int, frames=None):
+        """Run the move plan (with the same A as the candidates) and return (the frame where the freeze at the start of a
+        Fever ($10BB42 not 0) begins, the frame where the life drops, counting only the frames that are not frozen).
+        If no freeze begins within FREEZE_PROBE frames, stop there with None for the freeze. If the life does not drop,
+        look + 1. After H frames, keep holding the last direction"""
+        sim = GAME_SIM
+        seq = list(plan) if isinstance(plan, (list, tuple)) else [plan] * self.H
+        fires = self._cand_fires(s, True)
+        inputs = [seq[t] | fires[t] for t in range(self.H)]
+        last = seq[-1]
+        ram = s.ram
+        life = ram[0xD014]
+        res = {"fz": None, "act": 0, "hit": look + 1}
+
+        class _Stop(Exception):
+            pass
+
+        def p2(t):
+            if t > 1:
+                b = bytes(sim.u.mem_read(0x10BB42, 2))
+                if b[0] | b[1]:
+                    if res["fz"] is None:
+                        res["fz"] = t - 1
+                else:
+                    res["act"] += 1
+                if bytes(sim.u.mem_read(0x10D014, 1))[0] < life:
+                    res["hit"] = res["act"]
+                    raise _Stop()
+                if res["act"] > look or (res["fz"] is None and t - 1 >= self.FREEZE_PROBE):
+                    raise _Stop()
+            return inputs[t - 1] if t <= self.H else last
+        try:
+            sim.predict_run(ram, s.regs, frames or self.FREEZE_PROBE + look + 64, p2_input=p2, p1_input=ram[0xFD96])
+        except _Stop:
+            pass
+        return res["fz"], res["hit"]
+
+    def freeze_check(self, s: State, scored, plan, ev):
+        """The check that looks past the freeze (see FREEZE_LOOK). Returns (the move to use, its evaluation, bomb before the freeze)"""
+        st = self.stats
+        t0 = time.perf_counter()
+        st["freeze_probe"] = st.get("freeze_probe", 0) + 1
+        out = (plan, ev, False)
+        # First run only FREEZE_PROBE frames to see whether a freeze begins (most cases end here; a state that does not reach
+        # the first frame boundary also spins only for this many frames)
+        fz, act = self.freeze_hit(s, plan, self.FREEZE_ACT, self.FREEZE_PROBE + 1)
+        if fz is not None and act > self.FREEZE_ACT:
+            fz, act = self.freeze_hit(s, plan, self.FREEZE_ACT)
+        if fz is not None:
+            st["freeze_seen"] = st.get("freeze_seen", 0) + 1
+            if act <= self.FREEZE_ACT:
+                st["freeze_danger"] = st.get("freeze_danger", 0) + 1
+                best = (act, plan, ev)
+                tried = 0
+                for _, m, e in scored:
+                    if tried >= self.FREEZE_CANDS:
+                        break
+                    if m is plan or m == plan:
+                        continue
+                    tried += 1
+                    _, a = self.freeze_hit(s, m, self.FREEZE_ACT)
+                    if a > best[0]:
+                        best = (a, m, e)
+                        if a > self.FREEZE_ACT:
+                            break
+                bomb = best[0] <= self.DANGER_BOMB
+                fmt = lambda p: str(p) if not isinstance(p, (list, tuple)) else f"{p[0]}..{p[-1]}"
+                msg = (f"[freeze] f{s.frame}: the field stops in {fz} frames (a Fever starts); the chosen move {fmt(plan)} is hit "
+                       f"after {act} moving frames")
+                if best[1] is not plan:
+                    st["freeze_switch"] = st.get("freeze_switch", 0) + 1
+                    msg += (f"; switch to {fmt(best[1])} ("
+                            + ("not hit" if best[0] > self.FREEZE_ACT else f"hit after {best[0]}") + ")")
+                if bomb:
+                    msg += f"; bomb before the freeze (bombs {s.bombs})"
+                print(msg, file=sys.stderr, flush=True)
+                out = (best[1], best[2], bomb)
+        st["freeze_ms"] = round(st.get("freeze_ms", 0) + 1000 * (time.perf_counter() - t0), 1)
+        return out
+
     def evaluate_plans(self, s: State, plans, fire=True, share=0, deadline=None):
         """Evaluate each candidate in plans (direction, or per-frame direction sequence). Sequence of results in the same form as score_candidate.
         share: candidates whose first share frames are the same look ahead that part only once (with the C evaluation; same results).
         deadline: a time.perf_counter() value. After it, the remaining candidates are not evaluated and their result is None
         (with the C evaluation; the first candidate is always evaluated)"""
         if self._c_score_ok(s):
-            fire = fire and self.fire_ok(s)
+            fires = self._cand_fires(s, fire)
             inputs = []
             for plan in plans:
                 seq = plan if isinstance(plan, (list, tuple)) else [plan] * self.H
-                inputs.append([seq[t - 1] | (self.fire_at(t) if fire else 0) for t in range(1, self.H + 1)])
+                inputs.append([seq[t - 1] | fires[t - 1] for t in range(1, self.H + 1)])
             st_hit = HIT_STATES_REAL and s.ram[0x5940] not in HIT_STATES
             params = (self.MARGIN, self.SAFE_GAP, tuple(self.ME_BOX), tuple(self.OBJ_BOX), tuple(HIT_STATES), st_hit,
                       (FIELD_X[0], FIELD_X[1], FIELD_Y[0], FIELD_Y[1]), 24 * DOT)
@@ -1698,7 +2101,7 @@ class Agent:
                 for _ in range(ticks):
                     self.plan = self.plan_seq.pop(0)
                     self.plan_age += 1
-                bits = self.plan | (self.prev[2] & FIRE)
+                bits = self.plan | ((self.prev[2] & FIRE) if self.charge_fire is None else self.fire_at(1))
                 self.prev = (s.x, s.y, bits)
                 return bits
         else:
@@ -1833,7 +2236,10 @@ class Agent:
                 first = plan[0] if isinstance(plan, (list, tuple)) else plan
                 dk = death_key(plan, room)
                 rk = rise_key(plan)
-                dk_first = dk if s.bombs == 0 else (0, 0)
+                # with no bombs (being caught by the reaper cannot be prevented), compare the reaper items before "the later the
+                # boxes get close" (MAME test of 2026-12-07: comparing the boxes first kept the agent in a corner while avoiding
+                # nearby attacks, and the reaper caught it). With DEATH_FIRST, also while bombs remain
+                dk_first = dk if s.bombs == 0 or self.DEATH_FIRST else (0, 0)
                 # 1) the later life really drops the better (not dropping is best)
                 # 2) the later the boxes get close (hit with the margin judgement) the better
                 # 2.5) while a reaper is on the field: the later it reaches the player after the move the better, and DEATH_ROOM or more
@@ -1926,6 +2332,11 @@ class Agent:
                     scored.insert(0, ce)
                     self.center_holds += 1
             _, plan, ev = scored[0]
+            # A freeze at the start of a Fever is near: if hit counting only the moving frames, switch the move or bomb before it (FREEZE_LOOK)
+            fz_bomb = False
+            if (self.FREEZE_LOOK and use_sim and s.regs is not None and ev[0] <= self.H and ev[6] > self.DANGER_BOMB
+                    and not (s.ram[0xBB42] | s.ram[0xBB43])):
+                plan, ev, fz_bomb = self.freeze_check(s, scored, plan, ev)
             if is_center(plan):
                 if lock is None and self.CENTER_HOLD and calias != STAY:
                     self.center_lock = (center[0], center[1], s.frame + self.CENTER_HOLD)
@@ -1951,8 +2362,10 @@ class Agent:
             # bomb: use only when every candidate really loses life within DANGER_BOMB frames (bombs are kept for unavoidable hits).
             # without --rom, decide by the box judgement (with margin)
             danger = ev[6] if (use_sim and self.BOMB_REAL) else ev[0]
-            if danger <= self.DANGER_BOMB and s.bombs > 0 and not s.bomb_lock and not s.bombing:
+            if (danger <= self.DANGER_BOMB or fz_bomb) and s.bombs > 0 and not s.bomb_lock and not s.bombing:
                 bits |= BOMB
+                if fz_bomb:
+                    self.stats["freeze_bomb"] = self.stats.get("freeze_bomb", 0) + 1
         # advance the chosen move sequence by the number of game logic runs (from its start if chosen again this frame)
         n_pop = 1 if self.plan_age == 0 else ticks
         for _ in range(n_pop):
@@ -1961,11 +2374,14 @@ class Agent:
             self.plan_age += 1
         self.fire_on = self.fire_ok(s)
         fire = self.fire_at(1) if self.fire_on else 0
-        if (self.goal is not None and self.goal[2] == "wait"
-                and max(abs(s.x - self.goal[0]), abs(s.y - self.goal[1])) <= self.GOAL_HOLD_FIRE
-                and not any(o.kind in (1, 2, 3) for o in s.objects)):
-            fire = 0
-            self.fire_on = False
+        if self.fire_override(s) is not None:
+            if self.goal[2] == "clear":
+                # while clearing: press and release only when the shot is known to hit the target (the usual firing when a sent attack is above the player)
+                fire = self.clear_fire(s)
+            else:
+                # do not fire at the waiting position
+                fire = 0
+            self.fire_on = False              # do not include A in the expected input of the next frame (next_hint)
         bits |= self.plan | fire
         if self.HURT_LOG:
             near = sorted(s.objects, key=lambda o: max(abs(o.x - s.x), abs(o.y - s.y)))[:4]
@@ -2122,6 +2538,49 @@ def attach_perfect(agent, perfect):
         perfect.death_arrival = death_arrival
 
 
+class _Tee:
+    """Writes to both the original output (the console) and a file"""
+
+    def __init__(self, base, f):
+        self.base, self.f = base, f
+
+    def write(self, s):
+        n = self.base.write(s)
+        try:
+            self.f.write(s)
+            if s.endswith("\n"):
+                self.f.flush()
+        except Exception:
+            pass
+        return n
+
+    def flush(self):
+        self.base.flush()
+        try:
+            self.f.flush()
+        except Exception:
+            pass
+
+    def __getattr__(self, k):
+        return getattr(self.base, k)
+
+
+def tee_console(directory):
+    """Also writes the console log (standard output and standard error) to directory/agent_log_<date>_<time>.txt (with --record;
+    turned off by --no-log-file), so the log can be read with the record files and start_survey even after the console is closed"""
+    try:
+        os.makedirs(directory, exist_ok=True)
+        path = os.path.join(directory, f"agent_log_{time.strftime('%Y%m%d_%H%M%S')}.txt")
+        f = open(path, "a", encoding="utf-8", errors="replace")
+    except OSError as e:
+        print(f"[agent] cannot write the log file in {directory}: {e}", file=sys.stderr)
+        return None
+    sys.stdout = _Tee(sys.stdout, f)
+    sys.stderr = _Tee(sys.stderr, f)
+    print(f"[agent] writing the console log to {path} too", file=sys.stderr)
+    return path
+
+
 def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[str] = None,
           record_rotate: int = 36000, pipe: Optional[str] = None):
     """Wait for a connection from MAME and return input for each frame's state.
@@ -2134,6 +2593,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
     import select
     agent = Agent()
     perfect = PERFECT
+    charge = CHARGE
     attach_perfect(agent, perfect)
     seq = None
     if SEQ_PREDICT:
@@ -2178,6 +2638,10 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
             from tss_record import RecordWriter, new_path
             path = new_path(record_dir)
             print(f"[agent] recording to {path}", file=sys.stderr)
+            # the survey of the player position when formations appear (tss_start_survey) goes to the same folder
+            sv = getattr(perfect, "survey", None)
+            if sv is not None and sv.f is None:
+                sv.open(os.path.join(record_dir, f"start_survey_{time.strftime('%Y%m%d_%H%M%S')}.jsonl"))
             # with side = 1 too, the swapped view (2P's form) is recorded. Swapping twice gives the original (tss_side.swap_ram)
             return RecordWriter(path, {"mode": mode, "p1_cpu": p1_cpu, "start": time.strftime("%Y-%m-%d %H:%M:%S"),
                                        "agent": type(agent).__name__, "side": side})
@@ -2280,6 +2744,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                         try:
                             if perfect is not None:
                                 perfect.step(st)
+                            _survey_note(perfect, st, "stun", agent)
                         except Exception:
                             pass
                     elif (MID_LOGIC_SKIP and st.regs is not None and ram is not None and ram[0x5928]
@@ -2304,6 +2769,19 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                     else:
                         # if the thinking code raises an exception, keep going (so the record is not interrupted). Exceptions are shown the 1st time and every 100th
                         try:
+                            if charge is not None:
+                                # charged shot: decide when to start charging / release, and set agent.charge_fire (before the plans; no plan starts while charging)
+                                try:
+                                    charge.update(st, agent, perfect)
+                                except Exception:
+                                    agent.charge_fire = None
+                                    charge.errors += 1
+                                    if charge.errors == 1 or charge.errors % 100 == 0:
+                                        import traceback
+                                        print(f"[charge] ERROR at frame {st.frame} (#{charge.errors}):\n{traceback.format_exc()}",
+                                              file=sys.stderr, flush=True)
+                                if perfect is not None:
+                                    perfect.charge_hold = charge.busy()
                             pb = perfect.step(st) if perfect is not None else None
                             # when the game is stopped (e.g. the practice menu is open; the game logic count $10BB0A does not increase),
                             # return at once without lookahead (lookahead in a stopped state is slow, and late replies would overflow MAME's send queue)
@@ -2314,15 +2792,28 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                             last_lc = lc
                             if pb is not None:
                                 bits = pb
+                                _survey_note(perfect, st, "plan" if getattr(perfect, "active", None) else "perfect", agent)
                                 if NEXT_HINT and hasattr(perfect, "next_hint"):
                                     hint = _next_hint(perfect, bits)
                             elif still >= 3:              # not slowdown (1-2 frames) but stopped (e.g. menu open)
                                 bits = 0                  # press nothing (the practice menu also responds to 2P's buttons, so do not keep them pressed)
                             else:
                                 agent.goal = perfect.prep_goal(st) if hasattr(perfect, "prep_goal") else None
+                                if ZAKO_CLEAR is not None:
+                                    cg = agent.clear_goal(st, perfect)   # clear the remaining zako (before the next formation's waiting position)
+                                    if cg is not None:
+                                        agent.goal = cg
+                                g0 = agent.goal
                                 bits = agent.decide(st)
+                                if getattr(perfect, "survey", None) is not None:
+                                    _survey_note(perfect, st, _survey_cat(agent, perfect, st, g0, bits), agent)
                                 if NEXT_HINT and hasattr(agent, "next_hint"):
                                     hint = _next_hint(agent, bits)
+                                if agent.charge_fire is not None:
+                                    # charged shot: keep A pressed / release it (the normal fire pattern is not used)
+                                    bits = (bits & ~FIRE) | agent.fire_at(1)
+                                    if hint is not None:
+                                        hint = (hint & ~FIRE) | (FIRE if agent.charge_fire == "hold" else 0)
                             last_bits = bits
                         except Exception:
                             errors += 1
@@ -2355,6 +2846,12 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                         rec.write(st.frame, bits, st.regs, st.ram, st.ticks)
                         if rec.frames >= record_rotate:
                             rec.close(); rec = open_rec()
+                    if (Agent.ENGULF_COUNT and GAME_SIM is not None and mode != "record"
+                            and not (conn.pending() if pipe else select.select([conn], [], [], 0)[0])):
+                        try:
+                            agent.engulf_judge(st, GAME_SIM)      # in the spare time after the reply (counting only)
+                        except Exception:
+                            pass
                     if log and st.frame % 60 == 0:
                         log.write(f"f={st.frame} x={st.x:04x} y={st.y:04x} gauge={st.gauge:04x}/{st.gauge_max:04x} "
                                   f"charging={int(st.charging)} bombs={st.bombs} bombing={int(st.bombing)} "
@@ -2373,15 +2870,28 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
             rec.close()
         agent.end_hurt_round()                # also report the hits of a round cut off by disconnecting
         print(f"[agent] normal play: {agent.stats}", file=sys.stderr)
+        if charge is not None:
+            print(f"[agent] charge attacks: {charge.summary()}", file=sys.stderr)
         if perfect is not None and hasattr(perfect, "aim_stats"):
             print(f"[agent] aim shift: {perfect.aim_stats}, move recheck: {getattr(perfect, 'move_stats', {})}", file=sys.stderr)
+            if getattr(perfect, "aim_pre_stats", None):
+                print(f"[agent] aim prefilter: {perfect.aim_pre_stats}", file=sys.stderr)
             print(f"[agent] dodges: {perfect.dodge_stats}, return check: {getattr(perfect, 'return_stats', {})}",
                   file=sys.stderr)
+            if getattr(perfect, "det_stats", None) is not None:
+                print(f"[agent] detonation check: gave up {perfect.det_stats['aborted']} plans", file=sys.stderr)
             print(f"[agent] boss check before plans: checked {getattr(perfect, 'boss_checks', 0)}, "
                   f"did not start {getattr(perfect, 'boss_skips', 0)}", file=sys.stderr)
             print(f"[agent] reaper check before plans: checked {perfect.death_checks}, did not start {perfect.death_skips}; "
                   f"gave up during plans {getattr(perfect, 'death_aborts', 0)}", file=sys.stderr)
+            print(f"[agent] plans chosen by the player's side: {getattr(perfect, 'side_picks', 0)} "
+                  f"(right after contact: {getattr(perfect, 'slow_picks', 0)})", file=sys.stderr)
         print(f"[agent] MAME disconnected (decided {decided}, skipped {skipped}, mid-logic {mid_skips}, errors {errors}, broken {bad}, boss-rush frames {agent.boss_frames}, bosses destroyed {agent.boss_kills} / left {agent.boss_escapes}, reaper-center moves {agent.death_center_n}, center holds {agent.center_holds}, emergencies {agent.emergencies}, budget cuts {agent.budget_cuts} / emergency skips {agent.budget_skips})", file=sys.stderr)
+        if ZAKO_CLEAR is not None:
+            zs_ = ZAKO_CLEAR.zp.stats
+            print(f"[agent] zako clearing: {agent.clear_stats['episodes']} times, {agent.clear_stats['frames']} frames, "
+                  f"{agent.clear_stats['shots']} shots; path table: {zs_['matched']} of {zs_['seen']} zako matched, "
+                  f"{zs_['lost']} lost the match", file=sys.stderr)
         conn.close()
 
 
@@ -2398,11 +2908,14 @@ def main():
     ap.add_argument("--sim", choices=("auto", "fast", "unicorn"), default="auto",
                     help="lookahead simulator. fast = C extension module (build with python3 setup_fastsim.py build_ext --inplace), "
                          "unicorn = tss_sim.py, auto = fast if built (default)")
+    ap.add_argument("--lure-after-trigger", action="store_true",
+                    help="after detonation, move to the position that diverts the aim of incoming attacks to the screen edge (bottom left, else top right), "
+                         "if lookahead shows that moving there without firing keeps the perfect and avoids hits. "
+                         "Off by default")
     ap.add_argument("--no-lure-after-trigger", action="store_true",
-                    help="after detonation, do not move to the position that diverts the aim of incoming attacks to the screen edge (bottom left, else top right). "
-                         "By default it moves there if lookahead shows that moving there without firing keeps the perfect and avoids hits")
+                    help="after detonation, do not move to the edge (now the default; kept for old command lines; overrides --lure-after-trigger)")
     ap.add_argument("--lure-fixed", action="store_true",
-                    help="choose the edge position to move to after detonation always in the order bottom left -> top right, without weighing the next formation's waiting position")
+                    help="with --lure-after-trigger, choose the edge position to move to after detonation always in the order bottom left -> top right, without weighing the next formation's waiting position")
     ap.add_argument("--no-continue-margin", action="store_true",
                     help="when a dangerous object is near midway through a plan, continue the plan if lookahead shows no life loss (the old behaviour). "
                          "By default it also does not continue when the hitbox gap falls to 3 dots or less (a near graze)")
@@ -2413,6 +2926,9 @@ def main():
                     help="number of processes looking ahead candidates in parallel (0 = none. About the number of CPU cores - 1; max 9 is enough. "
                          "1 cannot parallelize and is only slower due to handoff, so it is treated as 0)")
     ap.add_argument("--record", default=None, metavar="DIR", help="record all received states to DIR (tss_record.py)")
+    ap.add_argument("--no-log-file", action="store_true",
+                    help="with --record: do not also write the console log (standard output and standard error) to "
+                         "DIR/agent_log_<date>_<time>.txt")
     ap.add_argument("--value", default=None, metavar="FILE",
                     help="trained state evaluation (.npz made by tss_learn.py train). Used to measure how good the final lookahead state is (needs --rom)")
     ap.add_argument("--rotate", type=int, default=36000, help="split record files every this many frames (default 36000 = 10 minutes)")
@@ -2428,6 +2944,20 @@ def main():
                          "(default: library order)")
     ap.add_argument("--perfect-even", action="store_true",
                     help="demo: put formations out as same-HP formations ($x512 = 1: no bubble zako, all zako of a group get the same HP)")
+    ap.add_argument("--perfect-demo-side", default=None, metavar="SIDE[:DOTS[:Y]]",
+                    help="demo: put the player DOTS dots (default 20) on that side of the center line (same: the same side as the "
+                         "formation's direction, opp: the opposite side) at Y (default 0x7200) and spawn the formation. Plans are "
+                         "chosen as in real matches: the main plan and the choice by the player's side")
+    ap.add_argument("--perfect-demo-slow", nargs="?", const=299, type=lambda v: int(v, 0), default=None, metavar="TIMER",
+                    help='demo: start formations with the player right after contact (movement and shots slow, +$78 = 1). TIMER is the time left on timer +$76 (default 299)')
+    ap.add_argument("--no-wait-pos", action="store_true",
+                    help='do not use the waiting positions by plan (library "waits"; tss_plan_faster.py waits); always wait at the plan\'s waiting position (PerfectPlayer.WAIT_SELECT)')
+    ap.add_argument("--no-path-ctl", action="store_true",
+                    help='do not use control by hit frames ("path" in "waits"; tss_perfect.PathController); move as the plan says (PerfectPlayer.PATH_SELECT)')
+    ap.add_argument("--no-slow-pick", action="store_true",
+                    help='do not choose plans by the successes right after contact (chars_side_slow) when a formation appears right after contact (PerfectPlayer.SLOW_SELECT; the normal successes are used)')
+    ap.add_argument("--no-side-pick", action="store_true",
+                    help="do not choose plans by the player's side when the formation appears (PerfectPlayer.SIDE_SELECT; main plans only)")
     ap.add_argument("--perfect-fever", action="store_true",
                     help="demo: put formations out in fever ($x251 = 1, timer $x252 = $300: bubble-marked zako become normal zako)")
     ap.add_argument("--perfect-menu", action="store_true",
@@ -2445,8 +2975,25 @@ def main():
                          "(disabled automatically in demo, practice menu and practice 1P, since formations are spawned by writing)")
     ap.add_argument("--no-lure", action="store_true",
                     help="disable moving to the edge when sent attacks (those flying in parabolas) launch, which diverts where they land to the edge")
+    ap.add_argument("--engulf-count", action="store_true",
+                    help="judge with the lookahead whether Normal Attacks we sent get caught in the opponent's chain, and count "
+                         "whether the judgement was right (counting only; behavior does not change; looks ahead at most once per "
+                         "frame, in the spare time after the reply is sent)")
+    ap.add_argument("--no-fire-match", action="store_true",
+                    help="keep the usual firing in the A of lookahead candidates (even when the actual A is overridden while clearing or at "
+                         "the waiting position, the lookahead assumes firing; the behavior before 2026-12-18)")
+    ap.add_argument("--no-freeze-look", action="store_true",
+                    help="Do not look past the freeze at the start of a Fever (even if a hit right after the freeze is beyond the lookahead, "
+                         "do not switch the move or bomb before the freeze; the behavior before 2026-12-18)")
+    ap.add_argument("--no-attack-queue", action="store_true",
+                    help="do not watch the queue of attacks sent by the opponent's chain explosions (attacks before they appear). "
+                         "When watched, their launch times are also used when deciding to move to the edge")
     ap.add_argument("--no-chase", action="store_true",
                     help="when not running a plan, disable chasing and shooting remaining formation zako (previous version: just move below zako above)")
+    ap.add_argument("--no-zako-clear", action="store_true",
+                    help="disable clearing the remaining zako after missing a perfect, when a formation is broken, etc.: looking up their "
+                         "future positions in the path table of the zako groups (perfect/tss_zako_paths.json.gz), moving to where they "
+                         "can be shot and shooting them (to bring the next formation sooner)")
     ap.add_argument("--prep", dest="prep", action="store_true", default=True,
                     help="move ahead to the waiting position of the next formation's plan (player position at plan start) (uses tss_formation_seq predictions). On by default. "
                          "MAME test 2026-12-02 (vs CPU, 3 runs each): median distance from the plan's starting waiting position 48 -> 21 dots, "
@@ -2457,6 +3004,8 @@ def main():
                     help="stop firing once at the waiting position (if there are no zako on your field)")
     ap.add_argument("--no-bubble12", action="store_true",
                     help="formation 12: do not check for giving up the perfect when the red bubble remains")
+    ap.add_argument("--no-det-deadline", action="store_true",
+                    help="do not stop a plan when there is still no detonation past its planned detonation (the library's det_at; DET_DEADLINE)")
     ap.add_argument("--safe-spot", action="store_true",
                     help="turn on moving to a safer position (SAFE_SPOT; off by default): when no attack hits soon but continuing the current movement would come close to attacks, move to a safer nearby position")
     ap.add_argument("--no-death-run", action="store_true",
@@ -2466,6 +3015,10 @@ def main():
     ap.add_argument("--death-log", action="store_true",
                     help="for each reaper, show whether it reaches the player if staying at the current position, and after how many frames ([death] ...)")
     ap.add_argument("--aim-dry", action="store_true", help=argparse.SUPPRESS)   # for testing: only predict, do not side-step
+    ap.add_argument("--no-aim-prefilter", action="store_true",
+                    help="before the lookahead for attacks launching midway through a plan, stop computing with formulas "
+                         "(tss_attack_formula) the chance that they come near the plan's path and skipping the lookahead when it is small")
+    ap.add_argument("--aim-pre-dry", action="store_true", help=argparse.SUPPRESS)   # for testing: only count the formula's chance, never skip the lookahead
     ap.add_argument("--no-aim-dodge", action="store_true",
                     help="disable side-stepping just before launch to divert the aim when attacks launching midway through a plan aim at the plan position")
     ap.add_argument("--no-move-recheck", action="store_true",
@@ -2535,6 +3088,11 @@ def main():
                     help="in the lookahead, do not count entering knock-back stiffness / stun ($105940 = 5, 6) as a hit (only life loss)")
     ap.add_argument("--no-inv-death", action="store_true",
                     help="do not reflect the invincibility after stun ($10597C) in the reaper arrival prediction")
+    ap.add_argument("--no-charge-ex", action="store_true",
+                    help="do not send extra attacks with a level-2 charged shot (by default, they are sent when the opponent "
+                         "gets a formation in perfect/charge_ex.json (now formation 12 and the bubble formations 32-39). README_charge.md)")
+    ap.add_argument("--charge-config", default=None, metavar="JSON",
+                    help="settings file for the charged shot (default perfect/charge_ex.json: aimed frames, frames to reach per character, adjustment)")
     ap.add_argument("--no-stun-mash", action="store_true",
                     help="while stunned (player state 6), disable alternately pressing up/left/A and down/right every frame to recover faster")
     ap.add_argument("--prep-gap", type=float, default=None, metavar="DOTS",
@@ -2546,6 +3104,8 @@ def main():
                     help="use plans even when the formation speed differs from when the plan was made (normally only at the same speed)")
     a = ap.parse_args()
     import os
+    if a.record and not a.no_log_file:
+        tee_console(a.record)
     script_dir = os.path.dirname(os.path.abspath(__file__))
     sys.path.insert(0, script_dir)          # tss_sim.py / tss_record.py go in the same folder
     global STOP_ON_HIT, SKIP_DISPLAY, C_SCORE, EVAL_BUDGET_MS
@@ -2619,20 +3179,33 @@ def main():
         PERFECT.DANGER_MODE = "path" if a.danger_path else a.danger
         PERFECT.DEMO_EVEN = a.perfect_even
         PERFECT.DEMO_FEVER = a.perfect_fever
+        PERFECT.SIDE_SELECT = not a.no_side_pick
+        PERFECT.SLOW_SELECT = not a.no_slow_pick
+        PERFECT.WAIT_SELECT = not a.no_wait_pos
+        PERFECT.PATH_SELECT = not a.no_path_ctl
+        PERFECT.DEMO_SLOW = a.perfect_demo_slow
+        if a.perfect_demo_side:
+            ps = a.perfect_demo_side.split(":")
+            if ps[0] not in ("same", "opp"):
+                raise SystemExit("--perfect-demo-side takes same or opp (e.g. opp:20:0x7200)")
+            PERFECT.DEMO_SIDE = (ps[0], int(ps[1]) if len(ps) > 1 else 20, int(ps[2], 0) if len(ps) > 2 else 0x7200)
         PERFECT.FRAME_BUDGET = a.frame_budget if a.frame_budget > 0 else None
         PERFECT.BOSS_CHECK = not a.no_boss_check
         PerfectPlayer.PLAN_LEAD = a.plan_lead
         PERFECT.CONTINUE_MARGIN = not a.no_continue_margin
         PERFECT.CONTINUE_GAP = int(a.continue_gap * 128)
-        PERFECT.LURE = not a.no_lure_after_trigger
+        PERFECT.LURE = a.lure_after_trigger and not a.no_lure_after_trigger
         PERFECT.LURE_NEXT = not a.lure_fixed
         PERFECT.AIM_DODGE = not a.no_aim_dodge
         if a.no_move_recheck:
             PERFECT.MOVE_RECHECK = 0
         PERFECT.AIM_DRY = a.aim_dry
+        PERFECT.AIM_PREFILTER = not a.no_aim_prefilter
+        PERFECT.AIM_PRE_DRY = a.aim_pre_dry
         PERFECT.DEATH_CHECK = not a.no_death_check
         PERFECT.DEATH_RUN = not a.no_death_run
         PERFECT.BUBBLE12 = not a.no_bubble12
+        PERFECT.DET_DEADLINE = not a.no_det_deadline
         PERFECT.GUARD_IN_DEMO = a.guard_in_demo
         PERFECT.SIDE_RULE = set() if a.side_rule in ("none", "") else {int(x) for x in a.side_rule.split(",")}
         PERFECT.ZAKO_GUARD = (set() if a.zako_guard in ("none", "") else set(range(40)) if a.zako_guard == "all"
@@ -2653,7 +3226,20 @@ def main():
               + ("  DEMO" if a.perfect_demo else "") + ("  MENU" if a.perfect_menu else ""), file=sys.stderr)
     elif a.perfect_demo:
         print("[agent] --perfect-demo needs a plan file", file=sys.stderr)
+    global CHARGE
+    if not (a.no_charge_ex or a.practice_1p or a.perfect_demo):
+        from tss_charge import ChargeEX, CONFIG_PATH
+        cpath = a.charge_config or CONFIG_PATH
+        CHARGE = ChargeEX(cpath)
+        print(f"[agent] charge attacks: level {CHARGE.level} extra attacks for the opponent's formations "
+              f"{sorted(CHARGE.targets)} ({cpath})", file=sys.stderr)
     Agent.CHASE = not a.no_chase
+    global ZAKO_CLEAR
+    zp_path = os.path.join(script_dir, "perfect", "tss_zako_paths.json.gz")
+    if not a.no_zako_clear and os.path.exists(zp_path):
+        import tss_zako_paths as ZP
+        ZAKO_CLEAR = ZP.ZakoClear(ZP.ZakoPaths(ZP.load(zp_path)))
+        print(f"[agent] zako clearing: path table {os.path.basename(zp_path)} loaded", file=sys.stderr)
     Agent.BOSS_RUSH = not a.no_boss_rush
     Agent.BOSS_PREP = not a.no_boss_prep
     Agent.RISE_TRAP = not a.no_rise_trap
@@ -2673,6 +3259,10 @@ def main():
     MID_LOGIC_SKIP = not a.no_mid_logic_skip
     NEXT_HINT = not a.no_next_hint
     Agent.LURE = not a.no_lure
+    Agent.ATT_QUEUE = not a.no_attack_queue
+    Agent.FIRE_MATCH = not a.no_fire_match
+    Agent.FREEZE_LOOK = not a.no_freeze_look
+    Agent.ENGULF_COUNT = a.engulf_count
     Agent.DEATH_LOG = a.death_log
     global SEQ_PREDICT
     SEQ_PREDICT = not (a.no_seq or a.perfect_demo or a.perfect_menu or a.practice_1p)

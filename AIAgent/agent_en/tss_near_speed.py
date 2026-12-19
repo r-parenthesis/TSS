@@ -66,7 +66,7 @@ class Runner:
 
     def run(self, sc, d, sp, e, dx=0, dy=0):
         env, h = self.h.env, self.h
-        ram = env.start_script(h.base.ram, sc, d, px=e.get("px", 0xB400) + dx,
+        ram = env.start_script(h.base.ram, sc, d, px=h.P.start_x(sc, d, e.get("px", 0xB400), dx),
                                py=max(0x5000, e.get("py", 0x5800) + dy), speed=sp)
         ctl = self.PP.make_controller(e, h.sim, demo=False, robust=True)
         ok, n, c, t = env.run_to_end(ram, h.base.regs, max_frames=900, chunk=3, p2_input=ctl)
