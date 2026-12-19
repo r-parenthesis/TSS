@@ -27,6 +27,7 @@ Collecting match records (--record DIR; format and reading in tss_record.py):
         python3 tss_p2_agent.py --record rec            (no --rom needed)
     Records contain the RAM of every frame, so both inputs (1P $10FD96 / 2P $10FD9C), characters
     ($10C007 / $10D007), life ($10C014 / $10D014; 40 at round start, lose at 0), etc. can be extracted later.
+    With --record, the console log is also written to agent_log_<date>_<time>.txt in the same folder (turned off by --no-log-file).
 
 --workers N: run the lookahead of the 9 candidates in N processes in parallel. With one, one run takes 40-100 ms,
     which does not fit in one frame (about 17 ms). Use about the number of CPU cores - 1 (max 9).
@@ -2537,6 +2538,49 @@ def attach_perfect(agent, perfect):
         perfect.death_arrival = death_arrival
 
 
+class _Tee:
+    """Writes to both the original output (the console) and a file"""
+
+    def __init__(self, base, f):
+        self.base, self.f = base, f
+
+    def write(self, s):
+        n = self.base.write(s)
+        try:
+            self.f.write(s)
+            if s.endswith("\n"):
+                self.f.flush()
+        except Exception:
+            pass
+        return n
+
+    def flush(self):
+        self.base.flush()
+        try:
+            self.f.flush()
+        except Exception:
+            pass
+
+    def __getattr__(self, k):
+        return getattr(self.base, k)
+
+
+def tee_console(directory):
+    """Also writes the console log (standard output and standard error) to directory/agent_log_<date>_<time>.txt (with --record;
+    turned off by --no-log-file), so the log can be read with the record files and start_survey even after the console is closed"""
+    try:
+        os.makedirs(directory, exist_ok=True)
+        path = os.path.join(directory, f"agent_log_{time.strftime('%Y%m%d_%H%M%S')}.txt")
+        f = open(path, "a", encoding="utf-8", errors="replace")
+    except OSError as e:
+        print(f"[agent] cannot write the log file in {directory}: {e}", file=sys.stderr)
+        return None
+    sys.stdout = _Tee(sys.stdout, f)
+    sys.stderr = _Tee(sys.stderr, f)
+    print(f"[agent] writing the console log to {path} too", file=sys.stderr)
+    return path
+
+
 def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[str] = None,
           record_rotate: int = 36000, pipe: Optional[str] = None):
     """Wait for a connection from MAME and return input for each frame's state.
@@ -2834,6 +2878,8 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                 print(f"[agent] aim prefilter: {perfect.aim_pre_stats}", file=sys.stderr)
             print(f"[agent] dodges: {perfect.dodge_stats}, return check: {getattr(perfect, 'return_stats', {})}",
                   file=sys.stderr)
+            if getattr(perfect, "det_stats", None) is not None:
+                print(f"[agent] detonation check: gave up {perfect.det_stats['aborted']} plans", file=sys.stderr)
             print(f"[agent] boss check before plans: checked {getattr(perfect, 'boss_checks', 0)}, "
                   f"did not start {getattr(perfect, 'boss_skips', 0)}", file=sys.stderr)
             print(f"[agent] reaper check before plans: checked {perfect.death_checks}, did not start {perfect.death_skips}; "
@@ -2880,6 +2926,9 @@ def main():
                     help="number of processes looking ahead candidates in parallel (0 = none. About the number of CPU cores - 1; max 9 is enough. "
                          "1 cannot parallelize and is only slower due to handoff, so it is treated as 0)")
     ap.add_argument("--record", default=None, metavar="DIR", help="record all received states to DIR (tss_record.py)")
+    ap.add_argument("--no-log-file", action="store_true",
+                    help="with --record: do not also write the console log (standard output and standard error) to "
+                         "DIR/agent_log_<date>_<time>.txt")
     ap.add_argument("--value", default=None, metavar="FILE",
                     help="trained state evaluation (.npz made by tss_learn.py train). Used to measure how good the final lookahead state is (needs --rom)")
     ap.add_argument("--rotate", type=int, default=36000, help="split record files every this many frames (default 36000 = 10 minutes)")
@@ -2955,6 +3004,8 @@ def main():
                     help="stop firing once at the waiting position (if there are no zako on your field)")
     ap.add_argument("--no-bubble12", action="store_true",
                     help="formation 12: do not check for giving up the perfect when the red bubble remains")
+    ap.add_argument("--no-det-deadline", action="store_true",
+                    help="do not stop a plan when there is still no detonation past its planned detonation (the library's det_at; DET_DEADLINE)")
     ap.add_argument("--safe-spot", action="store_true",
                     help="turn on moving to a safer position (SAFE_SPOT; off by default): when no attack hits soon but continuing the current movement would come close to attacks, move to a safer nearby position")
     ap.add_argument("--no-death-run", action="store_true",
@@ -3053,6 +3104,8 @@ def main():
                     help="use plans even when the formation speed differs from when the plan was made (normally only at the same speed)")
     a = ap.parse_args()
     import os
+    if a.record and not a.no_log_file:
+        tee_console(a.record)
     script_dir = os.path.dirname(os.path.abspath(__file__))
     sys.path.insert(0, script_dir)          # tss_sim.py / tss_record.py go in the same folder
     global STOP_ON_HIT, SKIP_DISPLAY, C_SCORE, EVAL_BUDGET_MS
@@ -3152,6 +3205,7 @@ def main():
         PERFECT.DEATH_CHECK = not a.no_death_check
         PERFECT.DEATH_RUN = not a.no_death_run
         PERFECT.BUBBLE12 = not a.no_bubble12
+        PERFECT.DET_DEADLINE = not a.no_det_deadline
         PERFECT.GUARD_IN_DEMO = a.guard_in_demo
         PERFECT.SIDE_RULE = set() if a.side_rule in ("none", "") else {int(x) for x in a.side_rule.split(",")}
         PERFECT.ZAKO_GUARD = (set() if a.zako_guard in ("none", "") else set(range(40)) if a.zako_guard == "all"

@@ -15,9 +15,18 @@ from character 3's start state, another character may compare against the wrong 
 chars finds the shot targets from each character's start state (perfect/char_bases/base_c<number>.tssrec) and, only for plans where they
 differ from the same check with character 3, adds "shot_targets_by_char": {"<character>": [...]} (used first at run time).
 
+Detonation time (det. 2026-12-19): runs each plan in the simulator from each character's start state, and stores the plan frame at which
+the first zako disappeared (the detonation) as "det_at": {"<character>": frame, ...} (only for the characters that got the perfect).
+Runs as a same-HP formation go to "det_at_even", and runs of orb plans (orb_plans) as orb formations to "det_at_orb" (HP and orbs change
+the detonation time). As at run time, shots are held back by the target's life (_filter_fire).
+At run time (tss_perfect_play.PerfectPlayer.DET_DEADLINE), if there is still no detonation after this time plus a margin (DET_GRACE),
+the plan is taken as broken (e.g. a dodge kept it from firing the detonating shot), and the agent stops it and moves on to clearing the zako left.
+The "detonate by killing ... at N F" in the plan's note cannot be used: in plans made from human records it is sometimes counted from a different start.
+
 Usage:
     python3 tss_shot_targets.py build --rom twinspri.zip --bios neogeo.zip [--jobs 4] [--keys ...] [--redo]
     python3 tss_shot_targets.py chars --rom twinspri.zip --bios neogeo.zip [--jobs 4] [--chars 1,2,4]
+    python3 tss_shot_targets.py det --rom twinspri.zip --bios neogeo.zip [--jobs 4] [--chars 3,1] [--keys 3/1,5/0]
 """
 import argparse
 import json
@@ -217,6 +226,112 @@ def _chars_worker(args):
     return ch, res
 
 
+def det_trace(env, ram, regs, ctl, max_frames=900, fire_filter=None):
+    """Advances the plan one frame at a time. Returns (perfect or not, plan frame at which the first zako disappeared (None if none)).
+    The plan frame is the number of calls to the controller (a controller advances its own frame by 1 on each call).
+    fire_filter(bits, plan frame): holds back shots as at run time (none if not given)"""
+    import tss_perfect as P
+    calls = [0]
+
+    def inp(_t, _c=ctl):
+        calls[0] += 1
+        b = _c(_t)
+        return fire_filter(b, getattr(_c, "frame", calls[0])) if fire_filter is not None else b
+    r, g = ram, regs
+    det = None
+    for _ in range(max_frames):
+        r, g = env.step(r, g, 1, inp)
+        alive = sum(1 for i in range(30) if r[P2F + i * 0x100 + 0x28] and r[P2F + i * 0x100 + 0x7B] in ZAKO_KINDS)
+        n, c, st = P.Env.counts(r)
+        if det is None and n > alive:
+            det = calls[0]
+        if st != 0 and not alive and calls[0] > 5:
+            return (n > 0 and c + 1 == n), det
+    return False, det
+
+
+def _det_worker(args):
+    rom, bios, lib_path, ch, keys = args
+    from tss_human_ref import Sim
+    import tss_perfect as P
+    import tss_perfect_play as PP
+    lib = json.load(open(lib_path, encoding="utf-8"))
+    base = os.path.join(HERE, "perfect", "base_state.tssrec") if ch == 3 else \
+        os.path.join(HERE, "perfect", "char_bases", f"base_c{ch}.tssrec")
+    h = Sim(rom, bios, [base])
+    import types
+    res = {}
+    for where, key, K, ei, e in _det_entries(lib):
+        fc = e.get("for_chars")
+        if (fc and ch != 3 and ch not in fc) or (keys and key not in keys):
+            continue
+        sc, d, sp = PP.PerfectPlayer.parse_key(key, lib["speed"])
+        # (name, same-HP formation or not): orb plans as orb formations; normal plans as normal and same-HP formations (below 32)
+        runs = [("det_at_orb", False)] if K is not None else [("det_at", False)] + ([("det_at_even", True)] if sc < 32 else [])
+        for name, even in runs:
+            ram = h.env.start_script(h.base.ram, sc, d, px=P.start_x(sc, d, e.get("px", 0xB400), 0),
+                                     py=max(0x5000, e.get("py", 0x5800)), speed=sp, orb=None if K is None else int(K), even=even)
+            ctl = PP.make_controller(e, h.sim, demo=False, robust=True)
+            ns = types.SimpleNamespace(zorder=[], zorder_seen=set(), st_used=set(), SHOT_CHECK=True, agent_char=ch,
+                                       cur_even=even, cur_fever=False, cur_orb=K is not None and not even, log=lambda m: None)
+            sim = h.sim
+
+            def filt(b, f, _e=e, _ns=ns, _sim=sim):
+                return PP.PerfectPlayer._filter_fire(_ns, b, f, "", _e, bytes(_sim.u.mem_read(0x100000, 0x10000)))
+            ok, det = det_trace(h.env, ram, h.base.regs, ctl, fire_filter=filt)
+            hurt = bytes(h.sim.u.mem_read(0x10D014, 1))[0] < ram[0xD014]
+            if ok and not hurt and det is not None:
+                res[f"{name}|{where}|{key}|{K}|{ei}"] = det
+    return ch, res
+
+
+def _det_entries(lib):
+    """Plans whose detonation time is found (same form as _entries; also those without shot targets)"""
+    out = []
+    for key, pl in lib["plans"].items():
+        for ei, e in enumerate(pl):
+            if not e.get("hurt_at"):
+                out.append(("plans", key, None, ei, e))
+    for key, v in lib.get("orb_plans", {}).items():
+        for K, pl in v.items():
+            for ei, e in enumerate(pl):
+                if not e.get("hurt_at"):
+                    out.append(("orb_plans", key, K, ei, e))
+    return out
+
+
+def cmd_det(a):
+    from concurrent.futures import ProcessPoolExecutor
+    chars = [int(c) for c in a.chars.split(",")] if a.chars else [3] + list(CHARS)
+    keys = set(a.keys.split(",")) if a.keys else None
+    with ProcessPoolExecutor(max(1, a.jobs)) as ex:
+        out = dict(ex.map(_det_worker, [(a.rom, a.bios, a.lib, c, keys) for c in chars]))
+    lib = json.load(open(a.lib, encoding="utf-8"))
+    n_set = {}
+    for where, key, K, ei, e in _det_entries(lib):
+        if keys and key not in keys:
+            for name in ("det_at", "det_at_even", "det_at_orb"):
+                if name in e:
+                    n_set[name] = n_set.get(name, 0) + 1
+            continue
+        for name in ("det_at", "det_at_even", "det_at_orb"):
+            tag = f"{name}|{where}|{key}|{K}|{ei}"
+            by = {k: v for k, v in e.get(name, {}).items() if int(k) not in chars}
+            for c in chars:
+                if tag in out[c]:
+                    by[str(c)] = out[c][tag]
+            if by:
+                e[name] = dict(sorted(by.items(), key=lambda kv: int(kv[0])))
+                n_set[name] = n_set.get(name, 0) + 1
+            else:
+                e.pop(name, None)
+    with open(a.lib, "w", encoding="utf-8") as f:
+        json.dump(lib, f, ensure_ascii=False)
+    for c in chars:
+        print(f"character {c}: detonation time found in {len(out[c])} runs")
+    print(f"done: plans with a detonation time {n_set} (of {len(_det_entries(lib))}) -> {a.lib}")
+
+
 def cmd_chars(a):
     from concurrent.futures import ProcessPoolExecutor
     chars = [int(c) for c in a.chars.split(",")] if a.chars else list(CHARS)
@@ -264,8 +379,15 @@ def main():
     c.add_argument("--lib", default=LIB_PATH)
     c.add_argument("--chars", default=None, help="only these characters (default: all but 3)")
     c.add_argument("--jobs", type=int, default=1)
+    t = sub.add_parser("det", help="add each plan's detonation time (det_at) per character")
+    t.add_argument("--rom", required=True)
+    t.add_argument("--bios", required=True)
+    t.add_argument("--lib", default=LIB_PATH)
+    t.add_argument("--chars", default=None, help="only these characters (default: all. Character 0 is the same as 10)")
+    t.add_argument("--keys", default=None, help="only the plans of these formation keys (comma separated; default: all)")
+    t.add_argument("--jobs", type=int, default=1)
     a = ap.parse_args()
-    cmd_chars(a) if a.cmd == "chars" else cmd_build(a)
+    {"chars": cmd_chars, "det": cmd_det}.get(a.cmd, cmd_build)(a)
 
 
 if __name__ == "__main__":

@@ -732,6 +732,45 @@ Once judged, the plan is abandoned and normal movement resumes ("perfect impossi
 - Simulator: among 200 successful plans, 0 were wrongly given up. All 42 deliberately failed runs were detected (median 47 frames before the formation ended).
 - Actual matches in MAME (700 seconds): the judgement triggered in 17 of 99 plans and normal movement resumed. 0 errors.
 
+## Detonation deadline (2026-12-19)
+
+**Problem**
+- In the 2026-12-19 test play, a dodge sometimes kept the plan from firing its detonating shot, and the agent went on waiting for the
+  broken plan without firing.
+- It waited 120-300 frames past the planned detonation, and meanwhile the zako went below the player and escaped (formations 3/1@11, 5/0, 3/1@12).
+
+**Detonation times (the library's `det_at`, `det_at_even` and `det_at_orb`)**
+- Each plan is run in the simulator from each character's start state, and the plan frame at which the first zako disappeared is stored
+  per character, only for the characters that got the perfect.
+  - `det_at`: normal formations.
+  - `det_at_even`: run as a same-HP formation.
+  - `det_at_orb`: orb plans (`orb_plans`) run as orb formations.
+- As at run time, shots are held back by the target's life (`_filter_fire`).
+- The "detonate by killing ... at N F" in a plan's note is not used: plans made from human records sometimes count it from a different start.
+- To build (after adding plans, measure only those keys again):
+
+```
+python3 tss_shot_targets.py det --rom twinspri.zip --bios neogeo.zip --jobs 3 [--keys 3/1,5/0]
+```
+
+**At run time (`_det_late` in tss_perfect_play.py; turned off by `--no-det-deadline`)**
+- If there is still no detonation after "detonation time + 30 frames (`DET_GRACE`)", the plan is stopped and the agent moves on to
+  clearing ("detonation check ... no detonation by t=..." is shown).
+  - A detonation means $10D50F (destroyed by explosions) is above 0, or $10D50E (zako that appeared) is above the zako now present
+    (a zako has disappeared).
+- When a rescue delays shots, the deadline is delayed by the same amount.
+- Same-HP formations use `det_at_even`.
+- Orb formations use only `det_at_orb`. A normal plan used in an orb formation has no deadline (the orb changes the detonation time).
+- Not used in Fever formations.
+
+**Checks (replays of 3 records from 12/18 and 12/19, going back to the recorded state every frame)**
+- The deadline stopped a plan 16 times.
+- In 11 of them, the actual match did not get the perfect either.
+  - 3/1@11 stopped at t=103 (the actual agent gave up at t=202), 5/0 at t=226 (t=319), 3/1@12 at t=90 (t=361).
+- The other 5 were perfects in the actual match. But in all of them the actual agent also gave up the plan (zako contact predicted,
+  t=90-318), and the perfect came during clearing. The deadline never stopped a plan that went on to a perfect on its own.
+- The first version wrongly stopped 2 plans where a normal plan ran in an orb formation. Orb formations now use only `det_at_orb`.
+
 ## Checking whether the star coin was collected, and going to get it (formations 32-39, 2026-11-29)
 
 **Checking collection**

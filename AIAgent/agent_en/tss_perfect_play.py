@@ -425,6 +425,9 @@ class PerfectPlayer:
         self.prev_st = None      # 2P's formation state $10D50A in the previous frame
         self.prev_orb = (0, 0)   # 2P's orb preparation $10D240 and count $10D241 in the previous frame
         self.agent_char = None   # 2P's character ($10D007)
+        self.det_extra = 0       # detonation deadline (DET_DEADLINE): delay the deadline by as much as rescues delayed the shots
+        self.det_why = None
+        self.det_stats = {"aborted": 0}
         # dodge and return to the plan (--dodge; tss_dodge.py)
         self.dodge_table = None  # tss_dodge.DodgeTable (times and directions allowed for dodging, per plan)
         self.evaluator = None    # (state, [input sequences]) -> lookahead results (tss_p2_agent.Agent.evaluate_plans; with --rom)
@@ -736,6 +739,7 @@ class PerfectPlayer:
         self.dodging, self.n_dodges, self.safe_until, self.dodge_log = None, 0, -1, None
         self.aim_checked, self.pre_dodge = set(), None
         self.move_check_next = -1
+        self.det_extra = 0
         # formation 12: split by missed bubbles (tss_bubble12.Bubble12). Not used for same-HP formations, which have no bubbles
         self.bubble12 = None
         self.cur_even = self.EVEN_PLANS and bool(ram[S2 + 0x512])
@@ -884,6 +888,13 @@ class PerfectPlayer:
                 # The perfect can no longer be achieved (missed zako): abandon the plan. Leave it to normal movement (avoid dangerous things,
                 # and if safe move under remaining zako and fire; fire only when there is a target) to destroy or avoid the remaining zako
                 self._finish(False, f"perfect impossible at t={t}: {self.lost_why}, back to normal play")
+                self.prev_ptr = ptr
+                return None
+            elif not self.demo and self.DET_DEADLINE and self._det_late(ram, entry, t):
+                # no detonation past the planned time (e.g. a dodge kept it from firing the detonating shot): stop the plan and clear
+                self.det_stats["aborted"] += 1
+                self._finish(False, f"detonation check at t={t}: {self.det_why}, back to normal play"
+                                    + (f" (after {self.n_dodges} dodges)" if self.n_dodges else ""))
                 self.prev_ptr = ptr
                 return None
             elif t > self.MAX_T:
@@ -2867,6 +2878,8 @@ class PerfectPlayer:
         if ids:
             self.active[1] = shift_shot_targets(entry, ctl, t, self.st_used, ids, dl, shot_char(self))
             shift_shots(ctl, ids, dl, t)
+            if dl > 0:
+                self.det_extra += dl            # the detonation may be delayed too: delay the deadline (DET_DEADLINE)
         if eg is not False:
             what = (f"dodge {DIR_NAME.get(dk[0], dk[0])} for {dk[1]} frames, " if dk else "") + desc
         else:
@@ -2963,6 +2976,37 @@ class PerfectPlayer:
     FAIL_CHECK = True
     CHAIN_GAP = 45             # after detonation, if no zako is destroyed by the chain for this many frames, the chain is considered over
                                # (a blast appears 8 frames after destruction and lasts about 29 frames)
+
+    # Detonation deadline (DET_DEADLINE. Turned off by --no-det-deadline. 2026-12-19): if the first zako has still not disappeared
+    # DET_GRACE after the detonation time found by running the plan in the simulator (the library's "det_at". tss_shot_targets.py det),
+    # the plan is taken as broken: stop it and leave it to normal play (clearing the zako left). In the 2026-12-19 test play records,
+    # a dodge kept the plan from firing the detonating shot, the agent waited without firing 120-300 frames past the planned
+    # detonation, and meanwhile the zako went below the player and escaped (formations 3/1 and 5/0)
+    DET_DEADLINE = True
+    DET_GRACE = 30
+
+    def _det_late(self, ram, entry, t):
+        """True if the detonation deadline has passed with no detonation (the reason in self.det_why).
+        Same-HP formations use "det_at_even", and orb formations the orb plans' (orb_plans) "det_at_orb" (not used when a normal plan
+        runs in an orb formation, since the orb changes the detonation time). Not used in Fever formations"""
+        if getattr(self, "cur_fever", False):
+            return False
+        even, orb = getattr(self, "cur_even", False), getattr(self, "cur_orb", False)
+        d = entry.get("det_at_even" if even else "det_at_orb" if orb else "det_at")
+        if not d:
+            return False
+        ch = self.agent_char
+        det = d.get(str(self.CHAR_ALIAS.get(ch, ch))) if ch is not None else None
+        if det is None:
+            det = max(d.values())   # not measured for this character: the latest time among the characters
+        limit = det + self.det_extra + self.DET_GRACE
+        if t <= limit:
+            return False
+        if ram[S2 + 0x50F] or ram[S2 + 0x50E] > len(P.Env.zako(ram)):
+            return False            # detonated (a zako was destroyed by an explosion or disappeared)
+        self.det_why = (f"no detonation by t={limit} (planned at t={det}"
+                        + (f", shots delayed by {self.det_extra}" if self.det_extra else "") + ")")
+        return True
 
     def _perfect_lost(self, ram, t):
         """The perfect condition is "destroyed by explosions + 1 = appeared". If 2 or more zako disappeared other than by the chain (destroyed by shots, left the screen),

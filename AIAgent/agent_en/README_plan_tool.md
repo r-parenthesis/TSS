@@ -161,7 +161,9 @@ in README_start_survey.md). With `--side`, search looks for plans for this switc
 1. For each character, formation and side, the plan the agent now uses on that side (the main plan and
    `PerfectPlayer.side_pick`) is started with the player at the 3 spots on that side (`PerfectPlayer.SIDE_STARTS`) and the
    successes are counted. If all 3 succeed, nothing is searched. Pairs with fewer successes in the library (measured by
-   `sides`) are searched first.
+   `sides`) are searched first. So the later part is a run of pairs where all 3 succeed, which finish one after another
+   without a search (the log says "no search needed (side_ok)": they are not skipped; the check confirms that the current plan
+   is enough on that side).
 2. Candidates (`lib`, `human`, `sim` of `--method`) are tried from that side in the same way, and those that succeed more
    often are kept. They must also succeed at least twice from the normal starts (3 starts around the waiting position),
    finish the perfect no more than `--side-slack` frames (default 30) after the main plan, and, started right after contact,

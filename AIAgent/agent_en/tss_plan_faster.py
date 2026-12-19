@@ -726,6 +726,7 @@ def side_search_task(args):
         f"{cur_e.get('note', '')[:50]}")
     if n0 >= len(chk.PP.PerfectPlayer.SIDE_STARTS):
         res["status"] = "side_ok"
+        log(f"  -> the current plan succeeds {n0}/{len(chk.PP.PerfectPlayer.SIDE_STARTS)} from that side: no search needed (side_ok)")
         return ch, key, res, lines
     t_lim = (t_main or cur.get("t") or 600) + opt.get("side_slack", 30)
     best = [None]                    # (-n, t, -ok, -n6, e, m)

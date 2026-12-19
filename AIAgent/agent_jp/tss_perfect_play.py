@@ -423,6 +423,9 @@ class PerfectPlayer:
         self.prev_st = None      # 前のフレームの 2P の編隊の状態 $10D50A
         self.prev_orb = (0, 0)   # 前のフレームの 2P のオーブの準備 $10D240 と残り $10D241
         self.agent_char = None   # 2P のキャラクター（$10D007）
+        self.det_extra = 0       # 起爆の締め切り（DET_DEADLINE）: 救済でショットを遅らせた分だけ締め切りも遅らせる
+        self.det_why = None
+        self.det_stats = {"aborted": 0}
         # かわしてから手順に戻る（--dodge。tss_dodge.py）
         self.dodge_table = None  # tss_dodge.DodgeTable（手順ごとの、かわしてよい時刻と方向）
         self.evaluator = None    # (局面, [入力の並び]) -> 先読みの結果（tss_p2_agent.Agent.evaluate_plans。--rom のとき）
@@ -733,6 +736,7 @@ class PerfectPlayer:
         self.dodging, self.n_dodges, self.safe_until, self.dodge_log = None, 0, -1, None
         self.aim_checked, self.pre_dodge = set(), None
         self.move_check_next = -1
+        self.det_extra = 0
         # 編隊 12: 泡の外し漏らしで分ける（tss_bubble12.Bubble12）。体力がそろう編隊には泡がないので使わない
         self.bubble12 = None
         self.cur_even = self.EVEN_PLANS and bool(ram[S2 + 0x512])
@@ -880,6 +884,13 @@ class PerfectPlayer:
                 # パーフェクトがもう取れない（倒し漏らしがある）: 手順をやめる。ふだんの動き（危ないものを避け、
                 # 安全なら残ったザコの下へ寄って撃つ。撃つ目標があるときだけ撃つ）に任せて、残ったザコを倒すか避ける
                 self._finish(False, f"perfect impossible at t={t}: {self.lost_why}, back to normal play")
+                self.prev_ptr = ptr
+                return None
+            elif not self.demo and self.DET_DEADLINE and self._det_late(ram, entry, t):
+                # 起爆の予定を過ぎても起爆していない（かわして起爆のショットを撃てなかったなど）: 手順をやめて片付けに移る
+                self.det_stats["aborted"] += 1
+                self._finish(False, f"detonation check at t={t}: {self.det_why}, back to normal play"
+                                    + (f" (after {self.n_dodges} dodges)" if self.n_dodges else ""))
                 self.prev_ptr = ptr
                 return None
             elif t > self.MAX_T:
@@ -2838,6 +2849,8 @@ class PerfectPlayer:
         if ids:
             self.active[1] = shift_shot_targets(entry, ctl, t, self.st_used, ids, dl, shot_char(self))
             shift_shots(ctl, ids, dl, t)
+            if dl > 0:
+                self.det_extra += dl            # 起爆も遅れうる: 締め切り（DET_DEADLINE）も遅らせる
         if eg is not False:
             what = (f"dodge {DIR_NAME.get(dk[0], dk[0])} for {dk[1]} frames, " if dk else "") + desc
         else:
@@ -2933,6 +2946,36 @@ class PerfectPlayer:
     FAIL_CHECK = True
     CHAIN_GAP = 45             # 起爆の後、連鎖で倒れるザコがこのフレーム数出なければ、連鎖は終わったとみなす
                                # （爆風は倒れて 8 フレーム後に出て、約 29 フレーム続く）
+
+    # 起爆の締め切り（DET_DEADLINE。--no-det-deadline で止める。2026-12-19）: 手順をシミュレーターで実行したときの起爆の時刻
+    # （ライブラリの "det_at"。tss_shot_targets.py det）に DET_GRACE を足しても、最初のザコがまだ消えていなければ、手順は崩れている
+    # とみなしてやめ、ふだんの動き（残ったザコの片付け）に任せる。12/19 のテストプレイの記録では、かわしたことで起爆のショットを
+    # 撃てず、起爆の予定から 120〜300 フレームも撃たずに待ち続け、その間にザコが自機より下へ抜けて逃げた（編隊 3/1・5/0）
+    DET_DEADLINE = True
+    DET_GRACE = 30
+
+    def _det_late(self, ram, entry, t):
+        """起爆の締め切りを過ぎたのに起爆していなければ True（理由は self.det_why）。
+        体力がそろう編隊は "det_at_even"、オーブ入りの編隊はオーブ入りの手順（orb_plans）の "det_at_orb" を使う（ふつうの手順を
+        オーブ入りの編隊で使うときは、オーブで起爆の時刻が変わるので使わない）。フィーバーの編隊では使わない"""
+        if getattr(self, "cur_fever", False):
+            return False
+        even, orb = getattr(self, "cur_even", False), getattr(self, "cur_orb", False)
+        d = entry.get("det_at_even" if even else "det_at_orb" if orb else "det_at")
+        if not d:
+            return False
+        ch = self.agent_char
+        det = d.get(str(self.CHAR_ALIAS.get(ch, ch))) if ch is not None else None
+        if det is None:
+            det = max(d.values())   # このキャラクターで測れていなければ、いちばん遅いキャラクターの時刻
+        limit = det + self.det_extra + self.DET_GRACE
+        if t <= limit:
+            return False
+        if ram[S2 + 0x50F] or ram[S2 + 0x50E] > len(P.Env.zako(ram)):
+            return False            # 起爆した（爆発で倒れた・消えたザコがいる）
+        self.det_why = (f"no detonation by t={limit} (planned at t={det}"
+                        + (f", shots delayed by {self.det_extra}" if self.det_extra else "") + ")")
+        return True
 
     def _perfect_lost(self, ram, t):
         """パーフェクトの条件は「爆発で倒れた数 + 1 = 出た数」。連鎖以外で消えたザコ（ショットで倒した・画面の外へ出た）が

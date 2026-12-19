@@ -34,6 +34,9 @@ Frames holding A for a charge shot are also counted separately as `charge`.
 - To the log (stderr) as `[survey] {JSON}` lines.
 - With `--record folder`, also to `start_survey_<date>_<time>.jsonl` in that folder (one record per line).
   Please upload it together with the record files of test plays.
+- With `--record folder`, the whole console log is also written to `agent_log_<date>_<time>.txt` in the same folder
+  (2026-12-19; turned off by `--no-log-file`). Reasons such as why a plan was stopped can be checked even after the console is closed.
+  Please upload it together with the record files as well.
 
 ## Summary
 

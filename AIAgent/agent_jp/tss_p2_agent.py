@@ -27,6 +27,7 @@ decide() を書き換えて AI を作ります。
         python3 tss_p2_agent.py --record rec            （--rom はいらない）
     記録には毎フレームの RAM が入っているので、両方の入力（1P $10FD96 / 2P $10FD9C）、キャラクター
     （$10C007 / $10D007）、体力（$10C014 / $10D014。ラウンド開始時 40、0 になると負け）などを後から取り出せる。
+    --record のときは、コンソールに出すログも同じフォルダの agent_log_<日付>_<時刻>.txt に書く（--no-log-file で止める）。
 
 --workers N: 9 通りの候補の先読みを N 個のプロセスで並べて行う。1 つだと 1 回 40〜100 ミリ秒かかり、
     1 フレーム（約 17 ミリ秒）に間に合わない。CPU のコア数 - 1 くらい（最大 9）にする。
@@ -2502,6 +2503,49 @@ def attach_perfect(agent, perfect):
         perfect.death_arrival = death_arrival
 
 
+class _Tee:
+    """書いたものを、元の出力（コンソール）とファイルの両方へ書く"""
+
+    def __init__(self, base, f):
+        self.base, self.f = base, f
+
+    def write(self, s):
+        n = self.base.write(s)
+        try:
+            self.f.write(s)
+            if s.endswith("\n"):
+                self.f.flush()
+        except Exception:
+            pass
+        return n
+
+    def flush(self):
+        self.base.flush()
+        try:
+            self.f.flush()
+        except Exception:
+            pass
+
+    def __getattr__(self, k):
+        return getattr(self.base, k)
+
+
+def tee_console(directory):
+    """コンソールに出すログ（標準出力・標準エラー出力）を、directory/agent_log_<日付>_<時刻>.txt にも書く（--record のとき。
+    --no-log-file で止める）。コンソールを閉じた後でも、記録ファイル・start_survey と一緒にログを見られるように"""
+    try:
+        os.makedirs(directory, exist_ok=True)
+        path = os.path.join(directory, f"agent_log_{time.strftime('%Y%m%d_%H%M%S')}.txt")
+        f = open(path, "a", encoding="utf-8", errors="replace")
+    except OSError as e:
+        print(f"[agent] cannot write the log file in {directory}: {e}", file=sys.stderr)
+        return None
+    sys.stdout = _Tee(sys.stdout, f)
+    sys.stderr = _Tee(sys.stderr, f)
+    print(f"[agent] writing the console log to {path} too", file=sys.stderr)
+    return path
+
+
 def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[str] = None,
           record_rotate: int = 36000, pipe: Optional[str] = None):
     """MAME からの接続を待ち、毎フレームの状態に入力を返す。
@@ -2800,6 +2844,8 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                 print(f"[agent] aim prefilter: {perfect.aim_pre_stats}", file=sys.stderr)
             print(f"[agent] dodges: {perfect.dodge_stats}, return check: {getattr(perfect, 'return_stats', {})}",
                   file=sys.stderr)
+            if getattr(perfect, "det_stats", None) is not None:
+                print(f"[agent] detonation check: gave up {perfect.det_stats['aborted']} plans", file=sys.stderr)
             print(f"[agent] boss check before plans: checked {getattr(perfect, 'boss_checks', 0)}, "
                   f"did not start {getattr(perfect, 'boss_skips', 0)}", file=sys.stderr)
             print(f"[agent] reaper check before plans: checked {perfect.death_checks}, did not start {perfect.death_skips}; "
@@ -2846,6 +2892,9 @@ def main():
                     help="候補の先読みを並べて行うプロセスの数（0 = しない。CPU のコア数 - 1 くらいがよい。最大 9 で十分。"
                          "1 は並べられず受け渡しの分だけ遅いので、0 と同じに扱う）")
     ap.add_argument("--record", default=None, metavar="DIR", help="届いた状態をすべて DIR に記録する（tss_record.py）")
+    ap.add_argument("--no-log-file", action="store_true",
+                    help="--record のとき、コンソールに出すログ（標準出力・標準エラー出力）を DIR/agent_log_<日付>_<時刻>.txt にも"
+                         "書くのをやめる")
     ap.add_argument("--value", default=None, metavar="FILE",
                     help="学習済みの局面の評価（tss_learn.py train で作る .npz）。先読みの最後の局面の良さを測るのに使う（--rom が必要）")
     ap.add_argument("--rotate", type=int, default=36000, help="記録のファイルを何フレームごとに分けるか（既定 36000 = 10 分）")
@@ -2917,6 +2966,8 @@ def main():
                     help="待機位置に着いたら（自分のフィールドにザコがいなければ）撃つのをやめる")
     ap.add_argument("--no-bubble12", action="store_true",
                     help="編隊 12 で、赤の泡が残ったらパーフェクトをあきらめる確認をしない")
+    ap.add_argument("--no-det-deadline", action="store_true",
+                    help="手順の起爆の予定（ライブラリの det_at）を過ぎても起爆していなければ手順をやめる処理を止める（DET_DEADLINE）")
     ap.add_argument("--safe-spot", action="store_true",
                     help="安全な位置へ移る動き（SAFE_SPOT）を有効にする（既定では無効）。すぐに当たる攻撃がないとき、今の動きを続けると攻撃に近づくなら、近くのより安全な位置へ移る")
     ap.add_argument("--no-death-run", action="store_true",
@@ -3014,6 +3065,8 @@ def main():
                     help="編隊の速さが手順を作ったときと違っても手順を使う（通常は同じ速さのときだけ）")
     a = ap.parse_args()
     import os
+    if a.record and not a.no_log_file:
+        tee_console(a.record)
     script_dir = os.path.dirname(os.path.abspath(__file__))
     sys.path.insert(0, script_dir)          # tss_sim.py / tss_record.py は同じフォルダに置く
     global STOP_ON_HIT, SKIP_DISPLAY, C_SCORE, EVAL_BUDGET_MS
@@ -3113,6 +3166,7 @@ def main():
         PERFECT.DEATH_CHECK = not a.no_death_check
         PERFECT.DEATH_RUN = not a.no_death_run
         PERFECT.BUBBLE12 = not a.no_bubble12
+        PERFECT.DET_DEADLINE = not a.no_det_deadline
         PERFECT.GUARD_IN_DEMO = a.guard_in_demo
         PERFECT.SIDE_RULE = set() if a.side_rule in ("none", "") else {int(x) for x in a.side_rule.split(",")}
         PERFECT.ZAKO_GUARD = (set() if a.zako_guard in ("none", "") else set(range(40)) if a.zako_guard == "all"

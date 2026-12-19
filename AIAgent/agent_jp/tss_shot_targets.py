@@ -15,9 +15,18 @@ shot_targets のままでは、ほかのキャラクターで別のザコの体�
 chars は、キャラクターごとの始めの状態（perfect/char_bases/base_c<番号>.tssrec）で撃ち込み先を調べ、キャラクター 3 で
 同じように調べた結果と違う手順にだけ "shot_targets_by_char": {"<キャラクター>": [...]} を入れる（実行時はこちらが優先）。
 
+起爆の時刻（det。2026-12-19）: 手順をキャラクターごとの始めの状態でシミュレーターで実行し、最初のザコが消えた（起爆した）
+手順のフレームを "det_at": {"<キャラクター>": フレーム, ...} として入れる（パーフェクトになったキャラクターの分だけ）。
+体力がそろう編隊として実行した分は "det_at_even"、オーブ入りの手順（orb_plans）をオーブ入りの編隊として実行した分は
+"det_at_orb" に入れる（体力やオーブで起爆の時刻が変わるため）。実行時と同じく、撃ち込み先の体力でショットを省く（_filter_fire）。
+実行時（tss_perfect_play.PerfectPlayer.DET_DEADLINE）は、この時刻に余裕（DET_GRACE）を足しても起爆していなければ、
+手順が崩れた（かわして起爆のショットを撃てなかったなど）とみなして手順をやめ、残ったザコの片付けに移る。
+手順の説明（note）の「N F に倒して起爆」は、人の記録から作った手順では数え始めが違うことがあり、使えない。
+
 使い方:
     python3 tss_shot_targets.py build --rom twinspri.zip --bios neogeo.zip [--jobs 4] [--keys ...] [--redo]
     python3 tss_shot_targets.py chars --rom twinspri.zip --bios neogeo.zip [--jobs 4] [--chars 1,2,4]
+    python3 tss_shot_targets.py det --rom twinspri.zip --bios neogeo.zip [--jobs 4] [--chars 3,1] [--keys 3/1,5/0]
 """
 import argparse
 import json
@@ -217,6 +226,112 @@ def _chars_worker(args):
     return ch, res
 
 
+def det_trace(env, ram, regs, ctl, max_frames=900, fire_filter=None):
+    """手順を 1 フレームずつ進める。戻り値 (パーフェクトか, 最初のザコが消えた手順のフレーム（なければ None）)。
+    手順のフレームは、コントローラーを呼んだ回数（コントローラーは呼ばれるたびに自分のフレームを 1 進める）。
+    fire_filter(bits, 手順のフレーム): 実行時と同じショットの省き（なければ省かない）"""
+    import tss_perfect as P
+    calls = [0]
+
+    def inp(_t, _c=ctl):
+        calls[0] += 1
+        b = _c(_t)
+        return fire_filter(b, getattr(_c, "frame", calls[0])) if fire_filter is not None else b
+    r, g = ram, regs
+    det = None
+    for _ in range(max_frames):
+        r, g = env.step(r, g, 1, inp)
+        alive = sum(1 for i in range(30) if r[P2F + i * 0x100 + 0x28] and r[P2F + i * 0x100 + 0x7B] in ZAKO_KINDS)
+        n, c, st = P.Env.counts(r)
+        if det is None and n > alive:
+            det = calls[0]
+        if st != 0 and not alive and calls[0] > 5:
+            return (n > 0 and c + 1 == n), det
+    return False, det
+
+
+def _det_worker(args):
+    rom, bios, lib_path, ch, keys = args
+    from tss_human_ref import Sim
+    import tss_perfect as P
+    import tss_perfect_play as PP
+    lib = json.load(open(lib_path, encoding="utf-8"))
+    base = os.path.join(HERE, "perfect", "base_state.tssrec") if ch == 3 else \
+        os.path.join(HERE, "perfect", "char_bases", f"base_c{ch}.tssrec")
+    h = Sim(rom, bios, [base])
+    import types
+    res = {}
+    for where, key, K, ei, e in _det_entries(lib):
+        fc = e.get("for_chars")
+        if (fc and ch != 3 and ch not in fc) or (keys and key not in keys):
+            continue
+        sc, d, sp = PP.PerfectPlayer.parse_key(key, lib["speed"])
+        # (名前, 体力がそろう編隊か): オーブ入りの手順はオーブ入りの編隊として、ふつうの手順はふつうと体力がそろう編隊（32 未満）として
+        runs = [("det_at_orb", False)] if K is not None else [("det_at", False)] + ([("det_at_even", True)] if sc < 32 else [])
+        for name, even in runs:
+            ram = h.env.start_script(h.base.ram, sc, d, px=P.start_x(sc, d, e.get("px", 0xB400), 0),
+                                     py=max(0x5000, e.get("py", 0x5800)), speed=sp, orb=None if K is None else int(K), even=even)
+            ctl = PP.make_controller(e, h.sim, demo=False, robust=True)
+            ns = types.SimpleNamespace(zorder=[], zorder_seen=set(), st_used=set(), SHOT_CHECK=True, agent_char=ch,
+                                       cur_even=even, cur_fever=False, cur_orb=K is not None and not even, log=lambda m: None)
+            sim = h.sim
+
+            def filt(b, f, _e=e, _ns=ns, _sim=sim):
+                return PP.PerfectPlayer._filter_fire(_ns, b, f, "", _e, bytes(_sim.u.mem_read(0x100000, 0x10000)))
+            ok, det = det_trace(h.env, ram, h.base.regs, ctl, fire_filter=filt)
+            hurt = bytes(h.sim.u.mem_read(0x10D014, 1))[0] < ram[0xD014]
+            if ok and not hurt and det is not None:
+                res[f"{name}|{where}|{key}|{K}|{ei}"] = det
+    return ch, res
+
+
+def _det_entries(lib):
+    """起爆の時刻を調べる手順の一覧（_entries と同じ形。撃ち込み先がなくても調べる）"""
+    out = []
+    for key, pl in lib["plans"].items():
+        for ei, e in enumerate(pl):
+            if not e.get("hurt_at"):
+                out.append(("plans", key, None, ei, e))
+    for key, v in lib.get("orb_plans", {}).items():
+        for K, pl in v.items():
+            for ei, e in enumerate(pl):
+                if not e.get("hurt_at"):
+                    out.append(("orb_plans", key, K, ei, e))
+    return out
+
+
+def cmd_det(a):
+    from concurrent.futures import ProcessPoolExecutor
+    chars = [int(c) for c in a.chars.split(",")] if a.chars else [3] + list(CHARS)
+    keys = set(a.keys.split(",")) if a.keys else None
+    with ProcessPoolExecutor(max(1, a.jobs)) as ex:
+        out = dict(ex.map(_det_worker, [(a.rom, a.bios, a.lib, c, keys) for c in chars]))
+    lib = json.load(open(a.lib, encoding="utf-8"))
+    n_set = {}
+    for where, key, K, ei, e in _det_entries(lib):
+        if keys and key not in keys:
+            for name in ("det_at", "det_at_even", "det_at_orb"):
+                if name in e:
+                    n_set[name] = n_set.get(name, 0) + 1
+            continue
+        for name in ("det_at", "det_at_even", "det_at_orb"):
+            tag = f"{name}|{where}|{key}|{K}|{ei}"
+            by = {k: v for k, v in e.get(name, {}).items() if int(k) not in chars}
+            for c in chars:
+                if tag in out[c]:
+                    by[str(c)] = out[c][tag]
+            if by:
+                e[name] = dict(sorted(by.items(), key=lambda kv: int(kv[0])))
+                n_set[name] = n_set.get(name, 0) + 1
+            else:
+                e.pop(name, None)
+    with open(a.lib, "w", encoding="utf-8") as f:
+        json.dump(lib, f, ensure_ascii=False)
+    for c in chars:
+        print(f"キャラクター {c}: 起爆の時刻が分かった実行 {len(out[c])} 回")
+    print(f"完了: 起爆の時刻を持つ手順 {n_set}（全 {len(_det_entries(lib))} 個）→ {a.lib}")
+
+
 def cmd_chars(a):
     from concurrent.futures import ProcessPoolExecutor
     chars = [int(c) for c in a.chars.split(",")] if a.chars else list(CHARS)
@@ -264,8 +379,15 @@ def main():
     c.add_argument("--lib", default=LIB_PATH)
     c.add_argument("--chars", default=None, help="このキャラクターの分だけ（既定: 3 以外の全員）")
     c.add_argument("--jobs", type=int, default=1)
+    t = sub.add_parser("det", help="手順の起爆の時刻（det_at）を、キャラクターごとに入れる")
+    t.add_argument("--rom", required=True)
+    t.add_argument("--bios", required=True)
+    t.add_argument("--lib", default=LIB_PATH)
+    t.add_argument("--chars", default=None, help="このキャラクターの分だけ（既定: 全員。キャラクター 0 は 10 と同じ）")
+    t.add_argument("--keys", default=None, help="この編隊のキーの手順だけ（カンマ区切り。既定: すべて）")
+    t.add_argument("--jobs", type=int, default=1)
     a = ap.parse_args()
-    cmd_chars(a) if a.cmd == "chars" else cmd_build(a)
+    {"chars": cmd_chars, "det": cmd_det}.get(a.cmd, cmd_build)(a)
 
 
 if __name__ == "__main__":
