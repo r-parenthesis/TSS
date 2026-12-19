@@ -20,6 +20,7 @@ All plans are written in frames counted one at a time from the state where the f
 """
 import json
 import struct
+import time
 from typing import List, Optional, Tuple
 
 import tss_perfect as P
@@ -35,6 +36,7 @@ LIFE1 = 0xC014              # 1P's life (used to judge the end of a round)
 SPEED = S2 + 0x50B
 DOT = 128
 import tss_speeds as SPD
+import tss_attack_formula as AF
 from tss_start_survey import StartSurvey
 
 
@@ -446,7 +448,11 @@ class PerfectPlayer:
         self.soft_deadline = None    # this frame's soft deadline (FRAME_SOFT; used for work that can be put off)
         self.soft_on = False         # while True, _time_left returns the time left until the soft deadline
         self.rescue_resume = None    # when rescue candidates could not all be checked in time: (key, last t checked, candidate number, time used)
-        self.aim_stats = {"checked": 0, "danger": 0, "shift": 0, "no_shift": 0, "cancelled": 0, "deferred": 0}
+        self.aim_stats = {"checked": 0, "danger": 0, "shift": 0, "no_shift": 0, "cancelled": 0, "deferred": 0,
+                          "prefiltered": 0}
+        # Comparison for the formula filter (with AIM_PRE_DRY): (band of the formula's chance, whether the lookahead came within AIM_SAFE) -> count.
+        # Also sums the time in seconds ("formula_s": formula, "sim_s": lookahead)
+        self.aim_pre_stats = {"formula_s": 0.0, "sim_s": 0.0, "n_formula": 0, "n_sim": 0}
         self.move_stats = {"checked": 0, "stopped": 0}
         self.move_check_next = -1
         self.death_arrival = None  # tss_p2_agent.death_arrival (reaper arrival prediction)
@@ -2043,6 +2049,22 @@ class PerfectPlayer:
     AIM_SAFE = 20 * DOT        # divert the aim if the attack comes closer than this
     AIM_GAIN = 6 * DOT         # only use diversions that gain at least this much distance
     AIM_DIRS = (4, 8, 5, 9)    # left, right, up-left, up-right
+    # Formula filter (2026-12-18; --no-aim-prefilter disables it): before the lookahead, compute with formulas
+    # (tss_attack_formula.hit_chance) the chance that an attack before launch (kind 10 or 11) comes near the plan's path, and skip
+    # the lookahead when it is below AIM_PRE_P (no need to divert the aim). The formulas know the flight type, flight time and
+    # aiming rules, but not the random offset of the target X or whether the attack is destroyed on the way (the chance adds up
+    # that random offset). One formula call takes about 0.1 ms, one lookahead about 5 ms (checked with 7 records and the lookahead).
+    # The player's path is the plan's path (tss_plan_paths; as in _death_run, the player approaches it from the current position at its speed).
+    # To allow for drift from that path, the near distance is AIM_PRE_PAD wider than AIM_SAFE.
+    # AIM_PRE_DRY: for testing. Only counts the chance, never skips the lookahead, and compares with its result (--aim-pre-dry)
+    # AIM_PRE_DEV: when the player is farther than this from the plan's path now, use the lookahead instead of the formula
+    # (in the 2026-12-18 test (15 rounds), all 5 attacks the formula missed were in plans started 23-76 dots from the waiting
+    # position or in the middle of a plan after a dodge)
+    AIM_PREFILTER = True
+    AIM_PRE_P = 0.03
+    AIM_PRE_PAD = 6 * DOT
+    AIM_PRE_DEV = 8 * DOT
+    AIM_PRE_DRY = False
 
     # rechecking dodges / side-steps / waits while they run (every MOVE_RECHECK frames; 0 disables; --no-move-recheck):
     # look ahead the rest of the move + MOVE_RECHECK_TAIL frames from the current state, and if life drops, stop the move and
@@ -2112,6 +2134,22 @@ class PerfectPlayer:
         for slot, a in list(ag.att_track.items()):
             if slot in self.aim_checked or a["launch"] is not None or a["appear"] is None:
                 continue
+            pre = None
+            if self.AIM_PREFILTER:
+                lin = a["appear"] + ag.LAUNCH_WAIT - ag.logic_t
+                if lin >= 11:
+                    t0 = time.perf_counter()
+                    try:
+                        pre = self._aim_pre(s, key, t, slot, lin)
+                    except Exception as e:
+                        self.log(f"[perfect] aim prefilter failed ({e})")
+                    if pre is not None:
+                        self.aim_pre_stats["formula_s"] += time.perf_counter() - t0
+                        self.aim_pre_stats["n_formula"] += 1
+                    if pre is not None and pre < self.AIM_PRE_P and not self.AIM_PRE_DRY:
+                        self.aim_checked.add(slot)
+                        self.aim_stats["prefiltered"] += 1
+                        continue
             if self.AIM_PER_FRAME and n_checked >= self.AIM_PER_FRAME:
                 self.aim_stats["deferred"] += 1
                 return
@@ -2121,12 +2159,59 @@ class PerfectPlayer:
                 continue                                              # no time to side-step
             self.aim_stats["checked"] += 1
             n_checked += 1
+            self._aim_last_d0 = None
+            t0 = time.perf_counter()
             r = self._aim_plan(s, key, ctl, t, slot, lin)
+            self.aim_pre_stats["sim_s"] += time.perf_counter() - t0
+            self.aim_pre_stats["n_sim"] += 1
+            if pre is not None:
+                # Compare the formula's chance with the lookahead (attacks that did not come near or whose launch was not seen count as "far")
+                d0 = self._aim_last_d0
+                near = d0 is not None and d0 < self.AIM_SAFE
+                band = "p<0.03" if pre < 0.03 else ("p<0.1" if pre < 0.1 else ("p<0.3" if pre < 0.3 else "p>=0.3"))
+                k_ = f"{band} sim {'near' if near else 'far'}"
+                self.aim_pre_stats[k_] = self.aim_pre_stats.get(k_, 0) + 1
+                if near and pre < self.AIM_PRE_P:
+                    self.log(f"[perfect] formation {key}: t={t} aim prefilter would have missed attack (slot {slot}): "
+                             f"formula {pre:.3f}, prediction {d0 // DOT} dots; {self._aim_pre_dbg} / sim {self._aim_last_dbg}")
             if r is not None:
                 a["aim"] = "dry" if self.AIM_DRY else "shifted"
                 if not self.AIM_DRY:
                     self.pre_dodge = r
                     return
+
+    def _aim_pre(self, s, key, t, slot, lin):
+        """Formula filter: chance (0 to 1) that an attack before launch (slot slot; starts moving after lin logic runs) comes
+        closer than AIM_SAFE + AIM_PRE_PAD to the plan's path. None for attacks the formulas do not handle (kind 12, flight type 3
+        or more) or when the plan has no path"""
+        if s.ram is None or self.active is None or self.plan_paths is None:
+            return None
+        o = P.P2F + slot * 0x100
+        b = bytes(s.ram[o:o + 0x100])
+        if not b[0x28] or b[0x7B] not in (10, 11) or b[0xA1] > 2 or AF.s(b, 0x0C) or AF.s(b, 0x0E):
+            return None
+        pp = self.plan_paths.get(key, self.active[1], self.lib["plans"].get(key, []))
+        if pp is None:
+            return None
+        at = pp[1]
+        v = self.cur_speed(s.ram)
+        x0, y0 = s.x, s.y
+        px, py = at(t)
+        if max(abs(x0 - px), abs(y0 - py)) > self.AIM_PRE_DEV:
+            self.aim_pre_stats["off_path"] = self.aim_pre_stats.get("off_path", 0) + 1
+            return None
+        n = lin + self.AIM_AFTER
+        path = []
+        for u in range(n + 1):
+            tx, ty = at(t + u)
+            lim = v * u
+            path.append((x0 + max(-lim, min(lim, tx - x0)), y0 + max(-lim, min(lim, ty - y0))))
+        # The lookahead's "launch" is the frame it starts moving (lin). The formula's rem is one frame earlier, when the speed is set
+        p, _ = AF.hit_chance(b, path, near=self.AIM_SAFE + self.AIM_PRE_PAD, n=n, rem=max(1, lin - 1))
+        self._aim_pre_dbg = (f"type {b[0xA1]} kind {b[0x7B]} a3 {b[0xA3]} a8 {b[0xA8]} pos ({AF.w(b, 2):#06x},{AF.w(b, 0):#06x}) "
+                             f"lin {lin} me ({x0:#06x},{y0:#06x}) path@launch ({path[lin - 2][0]:#06x},{path[lin - 2][1]:#06x}) "
+                             f"path@end ({path[-1][0]:#06x},{path[-1][1]:#06x})")
+        return p
 
     def _aim_plan(self, s, key, ctl, t, slot, lin):
         from tss_dodge import clone_controller
@@ -2153,6 +2238,9 @@ class PerfectPlayer:
             return None
         dist = lambda i, ax, mx_: max(abs(ax - mx_), abs(att[i][1] - me[i][1]))
         d0 = min((dist(i, att[i][0], me[i][0]) for i in range(L, m)), default=1 << 30)
+        self._aim_last_d0 = d0
+        i0 = min(range(L, m), key=lambda i: dist(i, att[i][0], me[i][0]), default=L)
+        self._aim_last_dbg = (L, me[L - 1], i0, att[i0] if i0 < m else None, me[i0] if i0 < m else None)
         if d0 >= self.AIM_SAFE:
             return None
         self.aim_stats["danger"] += 1

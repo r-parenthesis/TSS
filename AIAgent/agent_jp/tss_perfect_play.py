@@ -20,6 +20,7 @@ tss_perfect.py で見つけた手順（perfect/tss_perfect_lib.json）を、tss_
 """
 import json
 import struct
+import time
 from typing import List, Optional, Tuple
 
 import tss_perfect as P
@@ -35,6 +36,7 @@ LIFE1 = 0xC014              # 1P の体力（ラウンドの終わりの判定�
 SPEED = S2 + 0x50B
 DOT = 128
 import tss_speeds as SPD
+import tss_attack_formula as AF
 from tss_start_survey import StartSurvey
 
 
@@ -443,7 +445,11 @@ class PerfectPlayer:
         self.soft_deadline = None    # このフレームの目安の締め切り（FRAME_SOFT。後回しにできる計算に使う）
         self.soft_on = False         # True の間は、_time_left が目安の締め切りまでの時間を返す
         self.rescue_resume = None    # 時間切れで救済の候補を調べ切れなかったとき: (キー, 最後に調べた t, 候補の番号, 使った時間)
-        self.aim_stats = {"checked": 0, "danger": 0, "shift": 0, "no_shift": 0, "cancelled": 0, "deferred": 0}
+        self.aim_stats = {"checked": 0, "danger": 0, "shift": 0, "no_shift": 0, "cancelled": 0, "deferred": 0,
+                          "prefiltered": 0}
+        # 式のふるいの見比べ（AIM_PRE_DRY のとき）: (式の見込みの区分, 先読みで AIM_SAFE より近づいたか) -> 回数。
+        # 時間（秒）の合計も数える（"formula_s": 式, "sim_s": 先読み）
+        self.aim_pre_stats = {"formula_s": 0.0, "sim_s": 0.0, "n_formula": 0, "n_sim": 0}
         self.move_stats = {"checked": 0, "stopped": 0}
         self.move_check_next = -1
         self.death_arrival = None  # tss_p2_agent.death_arrival（死神の到達の予測）
@@ -2024,6 +2030,20 @@ class PerfectPlayer:
     AIM_SAFE = 20 * DOT        # 攻撃との距離がこれより近づくなら、狙いをそらす
     AIM_GAIN = 6 * DOT         # そらしたときに、少なくともこれだけ離れるものだけ使う
     AIM_DIRS = (4, 8, 5, 9)    # 左・右・左上・右上
+    # 式のふるい（2026-12-18。--no-aim-prefilter で止める）: 飛び出す前の攻撃（kind 10・11）が手順の通り道に近づく見込みを、
+    # 先読みの前に式（tss_attack_formula.hit_chance）で出し、AIM_PRE_P より小さければ先読みしない（狙いをそらす必要がない）。
+    # 式が分かるのは飛び方・飛ぶ時間・狙う位置の決まりで、狙う X の乱数のずれと、途中で壊されることは分からない
+    # （見込みはその乱数を足し合わせたもの）。式 1 回は約 0.1 ms、先読み 1 回は約 5 ms（記録 7 本と先読みで確かめた）。
+    # 自機の通り道は手順の通り道（tss_plan_paths。_death_run と同じく、今の位置から自機の速さで近づいていくとみなす）。
+    # 通り道のずれの分、近づく距離は AIM_SAFE より AIM_PRE_PAD 広くとる。
+    # AIM_PRE_DRY: 試験用。見込みを数えるだけで先読みは省かず、先読みの結果と見比べる（--aim-pre-dry）
+    # AIM_PRE_DEV: 今の自機が手順の通り道からこれより離れているときは、式を使わず先読みする（2026-12-18 の試験（15 局）で、
+    # 式が見逃した 5 個は、どれも待機位置から 23〜76 ドット離れて始めた手順か、かわした後の手順の途中だった）
+    AIM_PREFILTER = True
+    AIM_PRE_P = 0.03
+    AIM_PRE_PAD = 6 * DOT
+    AIM_PRE_DEV = 8 * DOT
+    AIM_PRE_DRY = False
 
     # かわす・ずれる・待つ動きの最中の確かめ直し（MOVE_RECHECK フレームごと。0 で止める。--no-move-recheck）:
     # 今の局面から、残りの動き + MOVE_RECHECK_TAIL フレームを先読みし、体力が減るなら、その動きをやめて
@@ -2093,6 +2113,22 @@ class PerfectPlayer:
         for slot, a in list(ag.att_track.items()):
             if slot in self.aim_checked or a["launch"] is not None or a["appear"] is None:
                 continue
+            pre = None
+            if self.AIM_PREFILTER:
+                lin = a["appear"] + ag.LAUNCH_WAIT - ag.logic_t
+                if lin >= 11:
+                    t0 = time.perf_counter()
+                    try:
+                        pre = self._aim_pre(s, key, t, slot, lin)
+                    except Exception as e:
+                        self.log(f"[perfect] aim prefilter failed ({e})")
+                    if pre is not None:
+                        self.aim_pre_stats["formula_s"] += time.perf_counter() - t0
+                        self.aim_pre_stats["n_formula"] += 1
+                    if pre is not None and pre < self.AIM_PRE_P and not self.AIM_PRE_DRY:
+                        self.aim_checked.add(slot)
+                        self.aim_stats["prefiltered"] += 1
+                        continue
             if self.AIM_PER_FRAME and n_checked >= self.AIM_PER_FRAME:
                 self.aim_stats["deferred"] += 1
                 return
@@ -2102,12 +2138,58 @@ class PerfectPlayer:
                 continue                                              # ずれる時間がない
             self.aim_stats["checked"] += 1
             n_checked += 1
+            self._aim_last_d0 = None
+            t0 = time.perf_counter()
             r = self._aim_plan(s, key, ctl, t, slot, lin)
+            self.aim_pre_stats["sim_s"] += time.perf_counter() - t0
+            self.aim_pre_stats["n_sim"] += 1
+            if pre is not None:
+                # 式の見込みと先読みの結果を見比べる（先読みで近づかなかった・飛び出しが見えなかったものは「離れる」）
+                d0 = self._aim_last_d0
+                near = d0 is not None and d0 < self.AIM_SAFE
+                band = "p<0.03" if pre < 0.03 else ("p<0.1" if pre < 0.1 else ("p<0.3" if pre < 0.3 else "p>=0.3"))
+                k_ = f"{band} sim {'near' if near else 'far'}"
+                self.aim_pre_stats[k_] = self.aim_pre_stats.get(k_, 0) + 1
+                if near and pre < self.AIM_PRE_P:
+                    self.log(f"[perfect] formation {key}: t={t} aim prefilter would have missed attack (slot {slot}): "
+                             f"formula {pre:.3f}, prediction {d0 // DOT} dots; {self._aim_pre_dbg} / sim {self._aim_last_dbg}")
             if r is not None:
                 a["aim"] = "dry" if self.AIM_DRY else "shifted"
                 if not self.AIM_DRY:
                     self.pre_dodge = r
                     return
+
+    def _aim_pre(self, s, key, t, slot, lin):
+        """式のふるい: 飛び出す前の攻撃（枠 slot。lin 回後に動き出す）が、手順の通り道に AIM_SAFE + AIM_PRE_PAD より
+        近づく見込み（0〜1）。式で扱えない攻撃（kind 12・飛び方 3 以上）や、手順の通り道がないときは None"""
+        if s.ram is None or self.active is None or self.plan_paths is None:
+            return None
+        o = P.P2F + slot * 0x100
+        b = bytes(s.ram[o:o + 0x100])
+        if not b[0x28] or b[0x7B] not in (10, 11) or b[0xA1] > 2 or AF.s(b, 0x0C) or AF.s(b, 0x0E):
+            return None
+        pp = self.plan_paths.get(key, self.active[1], self.lib["plans"].get(key, []))
+        if pp is None:
+            return None
+        at = pp[1]
+        v = self.cur_speed(s.ram)
+        x0, y0 = s.x, s.y
+        px, py = at(t)
+        if max(abs(x0 - px), abs(y0 - py)) > self.AIM_PRE_DEV:
+            self.aim_pre_stats["off_path"] = self.aim_pre_stats.get("off_path", 0) + 1
+            return None
+        n = lin + self.AIM_AFTER
+        path = []
+        for u in range(n + 1):
+            tx, ty = at(t + u)
+            lim = v * u
+            path.append((x0 + max(-lim, min(lim, tx - x0)), y0 + max(-lim, min(lim, ty - y0))))
+        # 先読みの「飛び出した」は、動き出したフレーム（lin）。式の rem は速さが決まる 1 フレーム前
+        p, _ = AF.hit_chance(b, path, near=self.AIM_SAFE + self.AIM_PRE_PAD, n=n, rem=max(1, lin - 1))
+        self._aim_pre_dbg = (f"type {b[0xA1]} kind {b[0x7B]} a3 {b[0xA3]} a8 {b[0xA8]} pos ({AF.w(b, 2):#06x},{AF.w(b, 0):#06x}) "
+                             f"lin {lin} me ({x0:#06x},{y0:#06x}) path@launch ({path[lin - 2][0]:#06x},{path[lin - 2][1]:#06x}) "
+                             f"path@end ({path[-1][0]:#06x},{path[-1][1]:#06x})")
+        return p
 
     def _aim_plan(self, s, key, ctl, t, slot, lin):
         from tss_dodge import clone_controller
@@ -2134,6 +2216,9 @@ class PerfectPlayer:
             return None
         dist = lambda i, ax, mx_: max(abs(ax - mx_), abs(att[i][1] - me[i][1]))
         d0 = min((dist(i, att[i][0], me[i][0]) for i in range(L, m)), default=1 << 30)
+        self._aim_last_d0 = d0
+        i0 = min(range(L, m), key=lambda i: dist(i, att[i][0], me[i][0]), default=L)
+        self._aim_last_dbg = (L, me[L - 1], i0, att[i0] if i0 < m else None, me[i0] if i0 < m else None)
         if d0 >= self.AIM_SAFE:
             return None
         self.aim_stats["danger"] += 1

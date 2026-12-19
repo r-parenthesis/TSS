@@ -81,6 +81,7 @@ from tss_side import swap_ram, swap_regs, swap_addr
 import math
 import os
 import tss_speeds as SPD
+import tss_attack_formula as AF
 import socket
 import sys
 import time
@@ -822,6 +823,25 @@ class Agent:
     GOAL_GAP = 8 * DOT    # 待機位置へ向かう間、物体とのすき間がこれ以上あれば、すき間より行きたい方向を優先する
     GOAL_SAFE = 6 * DOT   # 待機位置へ向かう間の、ボムコインより優先するすき間（ふだんの COIN_GAP の代わり）
     GOAL_HOLD_FIRE = 6 * DOT   # 待機位置にこれ以内で、自分のフィールドにザコがいなければ撃たない
+    # 先読みの候補の A を、実際に送る A と同じ決め方にする（FIRE_MATCH。--no-fire-match で止める。2026-12-18）:
+    # 片付けている間（clear_fire）や待機位置で撃たない間は、実際の A をふだんの撃ち方（fire_at）から上書きする（fire_override）。
+    # 先読みもそれに合わせ、最初のフレームは実際に送る A、その後は撃たないものとする（撃たない分だけ慎重な見積もり）。
+    # 2026-12-18 の比較試験のラウンド 3・9: 片付け中、先読みはふだんの撃ち方で体力 1 のザコを消せるとみて「当たらない」としたが、
+    # 実際は A を押しておらず、当たる 1 フレーム前まで避けもボムもしなかった。被弾ののけぞり（状態 5）の間はボムが出ず、
+    # 近くの死神に当たって K.O.（ボムを 2 個・3 個残していた）
+    FIRE_MATCH = True
+    # フィーバー開始の停止を見込む（FREEZE_LOOK。--no-freeze-look で止める。2026-12-18）:
+    # どちらかのフィーバーが始まると、$10BB42 が 0 でない間（36〜48 フレーム）フィールド全体が止まり、その間はボムが出ない
+    # （押しても押し続けても）。先読み（H フレーム）が停止に食われて、停止の直後の被弾が見えない。
+    # 箱が H フレーム以内に当たり、本当の被弾が DANGER_BOMB より先と見えるときに、選んだ動きを FREEZE_PROBE フレーム進めて
+    # 停止が始まるかを調べる。始まるなら、停止しているフレームを除いて FREEZE_ACT フレームまで数えて、体力が減るかを見る。
+    # 減るなら、よい方から FREEZE_CANDS 個の候補も同じように調べ、減らない（遅い）ものに替える。どれも DANGER_BOMB 以内なら、
+    # 停止の前にボムを使う。2026-12-18 の動作確認のラウンド 2: 停止の 1 フレーム後に死神に当たり、ボムを 1 個残して K.O.
+    # （停止中に押したボムは出なかった。シミュレーターでは停止の前に押せば出て、被弾しない）
+    FREEZE_LOOK = True
+    FREEZE_PROBE = 11
+    FREEZE_ACT = 16
+    FREEZE_CANDS = 12
                                # （手順は「編隊が始まったときにショットが出ていない」状態で作ってある）
 
     # 撃つ目標があるときだけ撃つ（編隊の合間などに撃ったショットが、次の編隊に当たってしまうのを防ぐ）
@@ -1198,8 +1218,9 @@ class Agent:
             self.clear_plan = None
         return goal
 
-    def clear_fire(self, s: State) -> int:
-        """片付けている間の A: 今撃ったショットが撃つ相手に当たると分かり、前のフレームに押しておらず、ショットの物体に空きがあれば押す"""
+    def clear_fire(self, s: State, count=True) -> int:
+        """片付けている間の A: 今撃ったショットが撃つ相手に当たると分かり、前のフレームに押しておらず、ショットの物体に空きがあれば押す。
+        count: 撃った数（clear_stats）に数える（先読みの候補の入力を作るときは数えない）"""
         zc = ZAKO_CLEAR
         if zc is None or s.ram is None or self.clear_hold:
             return 0
@@ -1209,14 +1230,41 @@ class Agent:
         if all(s.ram[a + 0x28] for a in SHOT_OBJS):
             return 0
         if zc.fire_now(s.x, s.y, self.shot_vy or self.SHOT_VY):
-            self.clear_stats["shots"] += 1
+            if count:
+                self.clear_stats["shots"] += 1
             return FIRE
         return 0
+
+    def fire_override(self, s: State):
+        """実際に送る A を、ふだんの撃ち方（fire_at）から上書きする場面なら、その A（0 か FIRE）。上書きしないなら None。
+        片付けている間（自機より上に送られた攻撃がなければ clear_fire）と、待機位置で撃たない間（GOAL_HOLD_FIRE）"""
+        if self.goal is None or self.charge_fire is not None:
+            return None
+        if self.goal[2] == "clear" and not any(o.kind in self.ATTACK_KINDS and o.y > s.y for o in s.objects):
+            return self.clear_fire(s, count=False)
+        if (self.goal[2] == "wait" and max(abs(s.x - self.goal[0]), abs(s.y - self.goal[1])) <= self.GOAL_HOLD_FIRE
+                and not any(o.kind in (1, 2, 3) for o in s.objects)):
+            return 0
+        return None
 
     # 送られた攻撃（放物線で飛ぶもの）を画面の端へ誘導する（手順を実行していないとき。lure_goal を参照）
     LURE = True
     LURE_IN = 10 * DOT        # 端からこれだけ内側で待つ（端にぴったり付くと、避ける余裕がない）
     LURE_LOW = 0x1800         # 待つ高さの上限（下端からこれだけ上まで）
+    # 出る前の攻撃も見る（ATT_QUEUE。--no-attack-queue で止める。2026-12-18）: 1P の連爆から送られる攻撃は、待ち行列
+    # （tss_attack_formula.queued）に積まれ、9 回おきに 1 個ずつ出る。待ち行列の攻撃の飛び出す時刻（出る回 + LAUNCH_WAIT）も
+    # 端へ寄り始める判断（lure_goal）に入れる（出たのを見てからでは、遠い端まで間に合わないことがある）
+    ATT_QUEUE = True
+    # 相手の連爆にこちらのノーマルアタックが巻き込まれるかの判定（ENGULF_COUNT。--engulf-count で有効。2026-12-18。数えるだけ）:
+    # こちらが送ったノーマルアタック（相手のフィールドの kind 10）が飛び出した後、ENGULF_EVERY 回ごとに、その局面から
+    # ENGULF_LOOK 回先までシミュレーターで進め（相手・自分の入力は今の入力を続けるとみなす）、爆発（kind 0）に変われば
+    # 「巻き込まれる」とする。巻き込まれたノーマルアタックは、リバースアタックになって送り返される。
+    # 返事を送った後、次の局面がまだ届いていないときに、1 フレームに 1 回だけ先読みする（考える処理を遅らせない）。
+    # 記録 2 本の試作: 巻き込まれた 248 個中 247 個を、多くは 20〜50 回前に当てた。空振り 21 個。1 回約 1.9 ms
+    ENGULF_COUNT = False
+    ENGULF_EVERY = 5
+    ENGULF_LOOK = 60
+    ENGULF_SLOTS = range(2, 18)   # 送られた攻撃が入る、相手のフィールドの枠
     ATTACK_KINDS = (9, 10, 11, 12)
     DEATH_LOOK = DEATH_LOOK   # 死神の到達を何フレーム先まで調べるか（death_arrival）
     DEATH_LOG = False         # --death-log: 死神の到達の予測を表示する
@@ -1382,6 +1430,10 @@ class Agent:
         else:
             self.logic_t += 1
         now = self.logic_t
+        if self.ATT_QUEUE and s.ram is not None:
+            self._observe_queue(s, now)
+        if self.ENGULF_COUNT and s.ram is not None:
+            self._engulf_track(s, now)
         zc = ZAKO_CLEAR
         if (zc is not None and s.ram is not None
                 and not (s.regs is not None and s.ram[0x5928] and not (FRAME_WAIT_PC[0] <= s.regs[17] <= FRAME_WAIT_PC[1]))):
@@ -1402,6 +1454,8 @@ class Agent:
                 a = self.att_track[o.slot] = {"appear": None if moving else now, "launch": None, "land_x": None}
                 if moving:
                     a["launch"] = -1                      # 飛び出した後で初めて見えた（狙いの X は分からない）
+                elif self.ATT_QUEUE:
+                    self._queue_check(o.kind, now)
             if moving and a["launch"] is None:
                 a["launch"] = now
                 a["land_x"] = self.prev_x if self.prev_x is not None else s.x   # 飛び出したフレームの直前の自機の X
@@ -1452,6 +1506,99 @@ class Agent:
                              + (f", leaves the field at +{r['exit_t']}" if r["exit_t"] else "") + ")"),
                           file=sys.stderr)
 
+    def _engulf_track(self, s: State, now: int):
+        """毎フレーム（observe から）: 相手のフィールドのこちらのノーマルアタックの飛び出しと行方を見て、判定（engulf_judge）と見比べる"""
+        ram = s.ram
+        st = self.stats
+        for i in self.ENGULF_SLOTS:
+            o = i * 0x100
+            k = ram[o + 0x7B] if ram[o + 0x28] else None
+            e = self.engulf.get(i)
+            if e is not None and k != 10:
+                del self.engulf[i]
+                true = k == 0
+                pred = e["first"] is not None
+                key = f"engulf_{'yes' if pred else 'no'}_{'yes' if true else 'no'}"   # 判定_本当
+                st[key] = st.get(key, 0) + 1
+                if pred and true:
+                    h = st.setdefault("engulf_lead", {})          # 初めて当てたのが、巻き込まれる何回前か（10 回ずつ）
+                    b = (now - e["first"]) // 10 * 10
+                    h[b] = h.get(b, 0) + 1
+                    h = st.setdefault("engulf_when", {})          # 予測した巻き込まれる回と本当の回の差
+                    d = max(-9, min(9, now - e["at"]))
+                    h[d] = h.get(d, 0) + 1
+                e = None
+            if k == 10 and e is None and any(ram[o + 0x0C:o + 0x10]):
+                self.engulf[i] = {"first": None, "at": None, "next": now}
+
+    def engulf_judge(self, s: State, sim) -> bool:
+        """返事を送った後に呼ぶ: 判定の時刻が来たノーマルアタックを 1 つだけ先読みする。先読みしたら True"""
+        if s.ram is None or s.regs is None or not self.engulf:
+            return False
+        now = self.logic_t
+        due = [(e["next"], i) for i, e in self.engulf.items() if e["first"] is None and e["next"] <= now]
+        if not due:
+            return False
+        _, i = min(due)
+        e = self.engulf[i]
+        e["next"] = now + self.ENGULF_EVERY
+        ram, o = s.ram, i * 0x100
+        res = {}
+
+        class _Stop(Exception):
+            pass
+
+        def p1(j):
+            m = bytes(sim.u.mem_read(0x100000 + o, 0x100))
+            if j > 1 and (not m[0x28] or m[0x7B] != 10):
+                if m[0x28] and m[0x7B] == 0:
+                    res["at"] = j
+                raise _Stop()
+            return ram[0xFD96]
+        t0 = time.perf_counter()
+        try:
+            sim.predict_run(ram, s.regs, self.ENGULF_LOOK, p2_input=lambda j: ram[0xFD9C], p1_input=p1)
+        except _Stop:
+            pass
+        st = self.stats
+        st["engulf_runs"] = st.get("engulf_runs", 0) + 1
+        st["engulf_ms"] = round(st.get("engulf_ms", 0) + 1000 * (time.perf_counter() - t0), 1)
+        if "at" in res:
+            e["first"], e["at"] = now, now + res["at"] - 1
+        return True
+
+    def _observe_queue(self, s: State, now: int):
+        """待ち行列（tss_attack_formula.queued）を読む。前のゲームの処理の分は、出た攻撃と照らし合わせる（_queue_check）ために残す"""
+        if now != self.q_t:
+            self.q_prev, self.q_prev_t, self.q_first_prev = self.att_queue, self.q_t, self.q_first
+            self.q_t = now
+        self.att_queue = AF.queued(s.ram)
+        first = {}
+        for q in self.att_queue:
+            k = (q["idx"], q["x"], q["y"])
+            first[k] = self.q_first.get(k, now)
+        self.q_first = first
+
+    def _queue_check(self, kind: int, now: int):
+        """攻撃（kind 10〜12）が止まった状態で出た: 1 回前の待ち行列の先頭の予測と比べる（集計だけ）"""
+        st = self.stats
+        q = self.q_prev[0] if self.q_prev and self.q_prev_t is not None else None
+        if q is None:
+            st["queue_unseen"] = st.get("queue_unseen", 0) + 1         # 積んだ回にそのまま出た（前もって分からない）
+            return
+        d = now - (self.q_prev_t + q["eta"])
+        k_ = "queue_eta_exact" if d == 0 else ("queue_eta_late" if d > 0 else "queue_eta_early")
+        if q["blocked"]:
+            k_ = "queue_eta_blocked"
+        st[k_] = st.get(k_, 0) + 1
+        if q["kind"] != kind:
+            st["queue_kind_diff"] = st.get("queue_kind_diff", 0) + 1
+        f = self.q_first_prev.get((q["idx"], q["x"], q["y"]))
+        if f is not None:
+            h = st.setdefault("queue_lead", {})          # 待ち行列で最初に見てから出るまで（9 回ずつにまとめる）
+            b = (now - f) // 9 * 9
+            h[b] = h.get(b, 0) + 1
+
     def lure_goal(self, s: State):
         """(x, y, "lure" / "away", None) か None
 
@@ -1468,6 +1615,12 @@ class Agent:
                 if a["launch"] is None and a["appear"] is not None]
         pend = [t for t in pend if t >= -2]
         need = abs(s.x - lx) // speed + self.LURE_LEAD
+        # 出せる枠に空きがない間（blocked）は、いつ出るか分からないので数えない
+        qpend = ([q["eta"] + self.LAUNCH_WAIT for q in self.att_queue if q["kind"] in (10, 11) and not q["blocked"]]
+                 if self.ATT_QUEUE else [])
+        if qpend and min(qpend) <= need and not (pend and min(pend) <= need):
+            self.stats["lure_queue"] = self.stats.get("lure_queue", 0) + 1    # 待ち行列を見たので端へ寄り始めたフレーム
+        pend += qpend
         if pend and min(pend) <= need:
             self.lure_side = side
             y = max(FIELD_Y[0], min(s.y, FIELD_Y[0] + self.LURE_LOW))
@@ -1585,6 +1738,10 @@ class Agent:
     def __init__(self):
         self.safe_cache = None    # (調べたフレーム, safe_spot の結果)
         self.att_track = {}
+        self.att_queue = []       # 出る前の攻撃（tss_attack_formula.queued。ATT_QUEUE のとき毎フレーム読む）
+        self.q_prev, self.q_prev_t, self.q_t = [], None, None
+        self.q_first, self.q_first_prev = {}, {}
+        self.engulf = {}          # 相手のフィールドの枠 → こちらのノーマルアタックの判定（ENGULF_COUNT）
         self.death_info = []      # 死神ごとの到達の予測（death_arrival の戻り値。s.deaths と同じ順）
         self.death_logged = {}
         self.freeze_start = None
@@ -1688,12 +1845,24 @@ class Agent:
         return STAY
 
     # --- 1 つの候補を評価: (最初に当たるフレーム, 最小のすき間) ------------------------
+    def _cand_fires(self, s: State, fire=True):
+        """先読みの候補に足す A（t = 1..H の並び）。fire = False なら撃たない。実際に送る A と同じ決め方（fire_ok・fire_override）"""
+        if not fire:
+            return [0] * self.H
+        if self.FIRE_MATCH:
+            ov = self.fire_override(s)
+            if ov is not None:
+                return [ov] + [0] * (self.H - 1)
+        if not self.fire_ok(s):
+            return [0] * self.H
+        return [self.fire_at(t) for t in range(1, self.H + 1)]
+
     def _cand_args(self, s: State, plan, fire=True):
         """plan: 方向（全フレーム同じ）か、フレームごとの方向の並び（長さ H）。
         fire: ふだんの撃ち方（押して離す）を足す（False: plan の入力そのまま。手順の続きの先読み用）"""
         seq = plan if isinstance(plan, (list, tuple)) else [plan] * self.H
-        fire = fire and self.fire_ok(s)     # 実際に撃つときと同じ条件（fire_ok）
-        inputs = [seq[t - 1] | (self.fire_at(t) if fire else 0) for t in range(1, self.H + 1)]
+        fires = self._cand_fires(s, fire)
+        inputs = [seq[t - 1] | fires[t - 1] for t in range(1, self.H + 1)]
         return (s.ram, s.regs, inputs, DODGE_KINDS, self.MARGIN, self.SAFE_GAP, self.ME_BOX, self.OBJ_BOX,
                 self.round_t + self.H)
 
@@ -1704,17 +1873,96 @@ class Agent:
         return (C_SCORE and EVAL_POOL is None and VALUE_NET is None and s.regs is not None and s.ram is not None
                 and getattr(GAME_SIM, "FAST_SCORE", False))
 
+    def freeze_hit(self, s: State, plan, look: int, frames=None):
+        """plan の動き（候補と同じ A）で進め、(フィーバー開始の停止（$10BB42 が 0 でない）が始まるフレーム, 停止しているフレームを
+        除いて数えて体力が減るフレーム) を返す。FREEZE_PROBE フレーム以内に停止が始まらなければ、停止は None で打ち切る。
+        体力が減らなければ look + 1。H フレームより先は、最後の方向を押し続ける"""
+        sim = GAME_SIM
+        seq = list(plan) if isinstance(plan, (list, tuple)) else [plan] * self.H
+        fires = self._cand_fires(s, True)
+        inputs = [seq[t] | fires[t] for t in range(self.H)]
+        last = seq[-1]
+        ram = s.ram
+        life = ram[0xD014]
+        res = {"fz": None, "act": 0, "hit": look + 1}
+
+        class _Stop(Exception):
+            pass
+
+        def p2(t):
+            if t > 1:
+                b = bytes(sim.u.mem_read(0x10BB42, 2))
+                if b[0] | b[1]:
+                    if res["fz"] is None:
+                        res["fz"] = t - 1
+                else:
+                    res["act"] += 1
+                if bytes(sim.u.mem_read(0x10D014, 1))[0] < life:
+                    res["hit"] = res["act"]
+                    raise _Stop()
+                if res["act"] > look or (res["fz"] is None and t - 1 >= self.FREEZE_PROBE):
+                    raise _Stop()
+            return inputs[t - 1] if t <= self.H else last
+        try:
+            sim.predict_run(ram, s.regs, frames or self.FREEZE_PROBE + look + 64, p2_input=p2, p1_input=ram[0xFD96])
+        except _Stop:
+            pass
+        return res["fz"], res["hit"]
+
+    def freeze_check(self, s: State, scored, plan, ev):
+        """停止を見込んだ確認（FREEZE_LOOK を参照）。戻り値は (使う動き, その評価, 停止の前にボムを使うか)"""
+        st = self.stats
+        t0 = time.perf_counter()
+        st["freeze_probe"] = st.get("freeze_probe", 0) + 1
+        out = (plan, ev, False)
+        # まず FREEZE_PROBE フレームだけ進めて、停止が始まるかを見る（ほとんどの場面はここで終わる。最初のフレームの区切りまで
+        # 進まない局面でも、空回りがこのフレーム数の分で済む）
+        fz, act = self.freeze_hit(s, plan, self.FREEZE_ACT, self.FREEZE_PROBE + 1)
+        if fz is not None and act > self.FREEZE_ACT:
+            fz, act = self.freeze_hit(s, plan, self.FREEZE_ACT)
+        if fz is not None:
+            st["freeze_seen"] = st.get("freeze_seen", 0) + 1
+            if act <= self.FREEZE_ACT:
+                st["freeze_danger"] = st.get("freeze_danger", 0) + 1
+                best = (act, plan, ev)
+                tried = 0
+                for _, m, e in scored:
+                    if tried >= self.FREEZE_CANDS:
+                        break
+                    if m is plan or m == plan:
+                        continue
+                    tried += 1
+                    _, a = self.freeze_hit(s, m, self.FREEZE_ACT)
+                    if a > best[0]:
+                        best = (a, m, e)
+                        if a > self.FREEZE_ACT:
+                            break
+                bomb = best[0] <= self.DANGER_BOMB
+                fmt = lambda p: str(p) if not isinstance(p, (list, tuple)) else f"{p[0]}..{p[-1]}"
+                msg = (f"[freeze] f{s.frame}: the field stops in {fz} frames (a Fever starts); the chosen move {fmt(plan)} is hit "
+                       f"after {act} moving frames")
+                if best[1] is not plan:
+                    st["freeze_switch"] = st.get("freeze_switch", 0) + 1
+                    msg += (f"; switch to {fmt(best[1])} ("
+                            + ("not hit" if best[0] > self.FREEZE_ACT else f"hit after {best[0]}") + ")")
+                if bomb:
+                    msg += f"; bomb before the freeze (bombs {s.bombs})"
+                print(msg, file=sys.stderr, flush=True)
+                out = (best[1], best[2], bomb)
+        st["freeze_ms"] = round(st.get("freeze_ms", 0) + 1000 * (time.perf_counter() - t0), 1)
+        return out
+
     def evaluate_plans(self, s: State, plans, fire=True, share=0, deadline=None):
         """plans の各候補（方向、またはフレームごとの方向の並び）を評価する。score_candidate と同じ形の結果の並び。
         share: 最初の share フレームが同じ候補は、そこまでを 1 回だけ先読みする（C の評価のとき。結果は同じ）。
         deadline: time.perf_counter() の値。これを過ぎたら残りの候補は評価せず、結果は None（C の評価のとき。
         最初の候補は必ず評価する）"""
         if self._c_score_ok(s):
-            fire = fire and self.fire_ok(s)
+            fires = self._cand_fires(s, fire)
             inputs = []
             for plan in plans:
                 seq = plan if isinstance(plan, (list, tuple)) else [plan] * self.H
-                inputs.append([seq[t - 1] | (self.fire_at(t) if fire else 0) for t in range(1, self.H + 1)])
+                inputs.append([seq[t - 1] | fires[t - 1] for t in range(1, self.H + 1)])
             st_hit = HIT_STATES_REAL and s.ram[0x5940] not in HIT_STATES
             params = (self.MARGIN, self.SAFE_GAP, tuple(self.ME_BOX), tuple(self.OBJ_BOX), tuple(HIT_STATES), st_hit,
                       (FIELD_X[0], FIELD_X[1], FIELD_Y[0], FIELD_Y[1]), 24 * DOT)
@@ -2049,6 +2297,11 @@ class Agent:
                     scored.insert(0, ce)
                     self.center_holds += 1
             _, plan, ev = scored[0]
+            # フィーバー開始の停止が近いとき: 停止を除いて数えて被弾するなら、動きを替えるか、停止の前にボムを使う（FREEZE_LOOK）
+            fz_bomb = False
+            if (self.FREEZE_LOOK and use_sim and s.regs is not None and ev[0] <= self.H and ev[6] > self.DANGER_BOMB
+                    and not (s.ram[0xBB42] | s.ram[0xBB43])):
+                plan, ev, fz_bomb = self.freeze_check(s, scored, plan, ev)
             if is_center(plan):
                 if lock is None and self.CENTER_HOLD and calias != STAY:
                     self.center_lock = (center[0], center[1], s.frame + self.CENTER_HOLD)
@@ -2074,8 +2327,10 @@ class Agent:
             # ボム: どの候補でも DANGER_BOMB フレーム以内に本当に体力が減るときだけ使う（ボムは避けられない被弾のために残す）。
             # --rom がないときは箱の判定（余裕を持たせた判定）で決める
             danger = ev[6] if (use_sim and self.BOMB_REAL) else ev[0]
-            if danger <= self.DANGER_BOMB and s.bombs > 0 and not s.bomb_lock and not s.bombing:
+            if (danger <= self.DANGER_BOMB or fz_bomb) and s.bombs > 0 and not s.bomb_lock and not s.bombing:
                 bits |= BOMB
+                if fz_bomb:
+                    self.stats["freeze_bomb"] = self.stats.get("freeze_bomb", 0) + 1
         # 選んだ動きの並びを、ゲームの処理が進んだ回数だけ進める（このフレームに選び直したなら、その最初から）
         n_pop = 1 if self.plan_age == 0 else ticks
         for _ in range(n_pop):
@@ -2084,16 +2339,14 @@ class Agent:
             self.plan_age += 1
         self.fire_on = self.fire_ok(s)
         fire = self.fire_at(1) if self.fire_on else 0
-        if (self.goal is not None and self.goal[2] == "clear" and self.charge_fire is None
-                and not any(o.kind in self.ATTACK_KINDS and o.y > s.y for o in s.objects)):
-            # 片付けている間: 撃つ相手に当たると分かるときだけ押して放す（自機より上に送られた攻撃があるときは、ふだんの撃ち方）
-            fire = self.clear_fire(s)
+        if self.fire_override(s) is not None:
+            if self.goal[2] == "clear":
+                # 片付けている間: 撃つ相手に当たると分かるときだけ押して放す（自機より上に送られた攻撃があるときは、ふだんの撃ち方）
+                fire = self.clear_fire(s)
+            else:
+                # 待機位置で撃たない
+                fire = 0
             self.fire_on = False              # 次のフレームの見込みの入力（next_hint）には A を入れない
-        if (self.goal is not None and self.goal[2] == "wait" and self.charge_fire is None
-                and max(abs(s.x - self.goal[0]), abs(s.y - self.goal[1])) <= self.GOAL_HOLD_FIRE
-                and not any(o.kind in (1, 2, 3) for o in s.objects)):
-            fire = 0
-            self.fire_on = False
         bits |= self.plan | fire
         if self.HURT_LOG:
             near = sorted(s.objects, key=lambda o: max(abs(o.x - s.x), abs(o.y - s.y)))[:4]
@@ -2515,6 +2768,12 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                         rec.write(st.frame, bits, st.regs, st.ram, st.ticks)
                         if rec.frames >= record_rotate:
                             rec.close(); rec = open_rec()
+                    if (Agent.ENGULF_COUNT and GAME_SIM is not None and mode != "record"
+                            and not (conn.pending() if pipe else select.select([conn], [], [], 0)[0])):
+                        try:
+                            agent.engulf_judge(st, GAME_SIM)      # 返事の後の空き時間に（数えるだけ）
+                        except Exception:
+                            pass
                     if log and st.frame % 60 == 0:
                         log.write(f"f={st.frame} x={st.x:04x} y={st.y:04x} gauge={st.gauge:04x}/{st.gauge_max:04x} "
                                   f"charging={int(st.charging)} bombs={st.bombs} bombing={int(st.bombing)} "
@@ -2537,6 +2796,8 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
             print(f"[agent] charge attacks: {charge.summary()}", file=sys.stderr)
         if perfect is not None and hasattr(perfect, "aim_stats"):
             print(f"[agent] aim shift: {perfect.aim_stats}, move recheck: {getattr(perfect, 'move_stats', {})}", file=sys.stderr)
+            if getattr(perfect, "aim_pre_stats", None):
+                print(f"[agent] aim prefilter: {perfect.aim_pre_stats}", file=sys.stderr)
             print(f"[agent] dodges: {perfect.dodge_stats}, return check: {getattr(perfect, 'return_stats', {})}",
                   file=sys.stderr)
             print(f"[agent] boss check before plans: checked {getattr(perfect, 'boss_checks', 0)}, "
@@ -2629,6 +2890,18 @@ def main():
                          "（デモ・練習メニュー・練習 1P では、編隊を書き込んで出すので自動で止める）")
     ap.add_argument("--no-lure", action="store_true",
                     help="送られた攻撃（放物線で飛ぶもの）が飛び出すときに端へ寄って、落ちる位置を端へそらす動きを止める")
+    ap.add_argument("--engulf-count", action="store_true",
+                    help="こちらが送ったノーマルアタックが相手の連爆に巻き込まれるかを先読みで判定し、当たったかを数える"
+                         "（数えるだけ。動きは変わらない。返事を送った後の空き時間に、1 フレームに 1 回だけ先読みする）")
+    ap.add_argument("--no-fire-match", action="store_true",
+                    help="先読みの候補の A を、ふだんの撃ち方のままにする（片付け中・待機位置で実際の A を上書きしても、先読みは撃つものとする。"
+                         "2026-12-18 より前の動き）")
+    ap.add_argument("--no-freeze-look", action="store_true",
+                    help="フィーバー開始の停止を見込まない（停止の直後の被弾が先読みに見えなくても、動きを替えず、停止の前にボムを使わない。"
+                         "2026-12-18 より前の動き）")
+    ap.add_argument("--no-attack-queue", action="store_true",
+                    help="相手の連爆から送られる攻撃の待ち行列（出る前の攻撃）を見ない。見る場合は、その飛び出す時刻も、"
+                         "端へ寄り始める判断に入れる")
     ap.add_argument("--no-chase", action="store_true",
                     help="手順を実行していないとき、残った編隊ザコを追いかけて撃つ動きを止める（前の版: 上にいるザコの真下へ寄るだけ）")
     ap.add_argument("--no-zako-clear", action="store_true",
@@ -2653,6 +2926,10 @@ def main():
     ap.add_argument("--death-log", action="store_true",
                     help="死神ごとに、今の位置にとどまったら届くか・届くなら何フレーム後かの予測を表示する（[death] ...）")
     ap.add_argument("--aim-dry", action="store_true", help=argparse.SUPPRESS)   # 試験用: 予測だけして、ずれない
+    ap.add_argument("--no-aim-prefilter", action="store_true",
+                    help="手順の途中で飛び出す攻撃の先読みの前に、式（tss_attack_formula）で手順の通り道に近づく見込みを出し、"
+                         "見込みが小さければ先読みを省くのをやめる")
+    ap.add_argument("--aim-pre-dry", action="store_true", help=argparse.SUPPRESS)   # 試験用: 式の見込みを数えるだけで、先読みは省かない
     ap.add_argument("--no-aim-dodge", action="store_true",
                     help="手順の途中で飛び出す攻撃が手順の位置を狙うとき、飛び出す直前に横へずれて狙いをそらす動きを止める")
     ap.add_argument("--no-move-recheck", action="store_true",
@@ -2831,6 +3108,8 @@ def main():
         if a.no_move_recheck:
             PERFECT.MOVE_RECHECK = 0
         PERFECT.AIM_DRY = a.aim_dry
+        PERFECT.AIM_PREFILTER = not a.no_aim_prefilter
+        PERFECT.AIM_PRE_DRY = a.aim_pre_dry
         PERFECT.DEATH_CHECK = not a.no_death_check
         PERFECT.DEATH_RUN = not a.no_death_run
         PERFECT.BUBBLE12 = not a.no_bubble12
@@ -2887,6 +3166,10 @@ def main():
     MID_LOGIC_SKIP = not a.no_mid_logic_skip
     NEXT_HINT = not a.no_next_hint
     Agent.LURE = not a.no_lure
+    Agent.ATT_QUEUE = not a.no_attack_queue
+    Agent.FIRE_MATCH = not a.no_fire_match
+    Agent.FREEZE_LOOK = not a.no_freeze_look
+    Agent.ENGULF_COUNT = a.engulf_count
     Agent.DEATH_LOG = a.death_log
     global SEQ_PREDICT
     SEQ_PREDICT = not (a.no_seq or a.perfect_demo or a.perfect_menu or a.practice_1p)
