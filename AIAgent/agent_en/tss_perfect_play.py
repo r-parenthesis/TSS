@@ -1445,6 +1445,27 @@ class PerfectPlayer:
     CHAR_SPEED = {c: v[0] for c, v in SPD.MOVE.items()}
     BASE_CHAR_SPEED = SPD.MOVE[SPD.BASE_CHAR][0]   # speed of 2P (character 3) in the simulator starting state used to make plans
 
+    def plan_fire_done(self):
+        """Whether the running plan has no shots left to fire (tss_orb_charge.OrbCharge checks this to see if it may hold A
+        and charge after the plan's last shot). False if the kind of controller is unknown (do not hold)"""
+        if not self.active:
+            return False
+        ctl = self.active[2]
+        t = getattr(ctl, "frame", None)
+        if t is None:
+            return False
+        if isinstance(ctl, (OneShotController, SpawnShotController)):
+            return bool(ctl.done)
+        if isinstance(ctl, (P.TimedController, P.PathController)):
+            if len(ctl.done) < len(ctl.shots):
+                return False
+            return not any(len(a) > 3 and a[3] and a[0] >= t for a in ctl.actions)
+        if isinstance(ctl, RobustPlanController):
+            return not any(a[3] and a[0] not in ctl.fired and a[0] + 2 >= t for a in ctl.actions)
+        if type(ctl) is P.PlanController:
+            return not any(a[3] and a[0] >= t for a in ctl.actions)
+        return False
+
     def cur_speed(self, ram=None):
         """2P's current player speed (the slower one after touching a formation; P ROM table)"""
         slowed = bool(ram[0x5978]) if ram is not None else False

@@ -502,6 +502,7 @@ HIT_STATES_REAL = True
 
 PERFECT = None           # 編隊のパーフェクトの手順（tss_perfect_play.PerfectPlayer）。main() の --perfect で読み込む
 CHARGE = None            # 溜め撃ちのエキストラアタック（tss_charge.ChargeEX）。main() で作る（--no-charge-ex で止める）
+ORB_CHARGE = None        # オーブの編隊で溜め撃ち（段階 1）を溜めておき、オーブを起爆する（tss_orb_charge.OrbCharge）。main() で作る（--no-orb-charge で止める）
 ZAKO_CLEAR = None        # 残ったザコを撃って片付ける（tss_zako_paths.ZakoClear）。main() で経路の表を読み込む（--no-zako-clear で止める）
 
 
@@ -1210,11 +1211,18 @@ class Agent:
                                   + (f", hit in {p[3]} frames, formation over in ~{p[4]} frames ({p[5]} by the chain)" if p[2] is not None
                                      else " (cannot reach it in time yet)"), file=sys.stderr, flush=True)
                     self.clear_stats["frames"] += 1
+                    if getattr(zc, "orb_aim", False) and not self.clear_orb:
+                        self.clear_orb = True
+                        self.clear_stats["orb_aims"] += 1
+                        if self.CLEAR_LOG:
+                            print(f"[clear] f{s.frame}: aim at slot {p[0]} at X {p[1]:#06x}: its chain also takes the orb "
+                                  f"(the fever starts)", file=sys.stderr, flush=True)
             if not alive and self.clear_since is not None:
                 if self.CLEAR_LOG:
                     print(f"[clear] f{s.frame}: formation over {self.logic_t - self.clear_since} frames after starting to clear",
                           file=sys.stderr, flush=True)
                 self.clear_since = None
+                self.clear_orb = False
         if goal is None:
             self.clear_plan = None
         return goal
@@ -1775,7 +1783,9 @@ class Agent:
         self.clear_since = None   # 片付け始めた時刻（ゲームの処理の回数）
         self.clear_hold = False   # 起爆の後の連鎖を待っている（撃たない）
         self.clear_errors = 0
-        self.clear_stats = {"episodes": 0, "frames": 0, "shots": 0}
+        self.clear_stats = {"episodes": 0, "frames": 0, "shots": 0, "orb_aims": 0}
+        self.clear_orb = False    # 片付けで、連爆でオーブも倒れる相手を選んだか（記録に 1 回だけ出す）
+        self.fire_hold = False    # オーブの溜め撃ち（tss_orb_charge）が、手順の実行中に A を押し続けている（手順の続きの先読みも押し続ける）
         if ZAKO_CLEAR is not None:
             ZAKO_CLEAR.zp.reset()
         self.stats = {"zako_frames": 0, "zako_still": 0, "zako_fire": 0, "hurt": 0,   # 手順を実行していないときの集計
@@ -1847,9 +1857,10 @@ class Agent:
 
     # --- 1 つの候補を評価: (最初に当たるフレーム, 最小のすき間) ------------------------
     def _cand_fires(self, s: State, fire=True):
-        """先読みの候補に足す A（t = 1..H の並び）。fire = False なら撃たない。実際に送る A と同じ決め方（fire_ok・fire_override）"""
+        """先読みの候補に足す A（t = 1..H の並び）。fire = False なら撃たない。実際に送る A と同じ決め方（fire_ok・fire_override）。
+        fire_hold（オーブの溜め撃ちが、手順の実行中に A を押し続けている間）なら、fire = False でも押し続ける"""
         if not fire:
-            return [0] * self.H
+            return [FIRE if self.fire_hold else 0] * self.H
         if self.FIRE_MATCH:
             ov = self.fire_override(s)
             if ov is not None:
@@ -2560,6 +2571,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
     agent = Agent()
     perfect = PERFECT
     charge = CHARGE
+    orbc = ORB_CHARGE
     attach_perfect(agent, perfect)
     seq = None
     if SEQ_PREDICT:
@@ -2595,7 +2607,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
         side = 2                  # Lua が操作する側（M の行の 5 つ目）。1 なら RAM とレジスタの 1P と 2P を入れ替えて見る
         rec = None
         bits = 0
-        skipped = decided = errors = bad = mid_skips = 0
+        skipped = decided = errors = bad = mid_skips = orbc_err = 0
         last_lc = None
         still = last_bits = 0
         nodecide = False
@@ -2748,6 +2760,18 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                                               file=sys.stderr, flush=True)
                                 if perfect is not None:
                                     perfect.charge_hold = charge.busy()
+                            if orbc is not None:
+                                # オーブの編隊: 溜め撃ち（段階 1）を溜めておき、オーブを起爆できる時刻に放す（ChargeEX の後、手順より先）
+                                try:
+                                    orbc.update(st, agent, perfect, charge)
+                                except Exception:
+                                    orbc.want = None
+                                    agent.charge_fire = None if charge is None or not charge.busy() else agent.charge_fire
+                                    orbc_err += 1
+                                    if orbc_err == 1 or orbc_err % 100 == 0:
+                                        import traceback
+                                        print(f"[orb-charge] ERROR at frame {st.frame} (#{orbc_err}):\n{traceback.format_exc()}",
+                                              file=sys.stderr, flush=True)
                             pb = perfect.step(st) if perfect is not None else None
                             # ゲームが止まっている（練習メニューを開いている間など。$10BB0A のゲームの処理の回数が増えない）ときは、
                             # 先読みをせずにすぐ返す（止まった局面の先読みは遅く、返事が遅れて MAME 側の送り待ちがあふれるのを防ぐ）
@@ -2761,6 +2785,11 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                                 _survey_note(perfect, st, "plan" if getattr(perfect, "active", None) else "perfect", agent)
                                 if NEXT_HINT and hasattr(perfect, "next_hint"):
                                     hint = _next_hint(perfect, bits)
+                                if orbc is not None:
+                                    # 手順の最後のショットの後は、A を押し続けて溜める（手順が撃つ番になったら放す）
+                                    bits = orbc.filter(bits, True)
+                                    if hint is not None and orbc.want is not None:
+                                        hint = (hint & ~FIRE) | (bits & FIRE)
                             elif still >= 3:              # 処理落ち（1〜2 フレーム）ではなく、止まっている（メニューを開いているなど）
                                 bits = 0                  # 何も押さない（練習メニューは 2P のボタンでも動くので、押したままにしない）
                             else:
@@ -2769,6 +2798,10 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                                     cg = agent.clear_goal(st, perfect)   # 残ったザコを片付ける（次の編隊の待つ位置より先）
                                     if cg is not None:
                                         agent.goal = cg
+                                if orbc is not None:
+                                    og = orbc.goal_for(st)      # 溜め撃ちでオーブを起爆できる位置（片付け・待つ位置より先）
+                                    if og is not None:
+                                        agent.goal = og
                                 g0 = agent.goal
                                 bits = agent.decide(st)
                                 if getattr(perfect, "survey", None) is not None:
@@ -2780,6 +2813,10 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                                     bits = (bits & ~FIRE) | agent.fire_at(1)
                                     if hint is not None:
                                         hint = (hint & ~FIRE) | (FIRE if agent.charge_fire == "hold" else 0)
+                                if orbc is not None:
+                                    bits = orbc.filter(bits, False)   # 手順がこのフレームで終わった: 手順の間の押し続けを続ける
+                                    if hint is not None and orbc.want is not None:
+                                        hint = (hint & ~FIRE) | (bits & FIRE)
                             last_bits = bits
                         except Exception:
                             errors += 1
@@ -2838,6 +2875,8 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
         print(f"[agent] normal play: {agent.stats}", file=sys.stderr)
         if charge is not None:
             print(f"[agent] charge attacks: {charge.summary()}", file=sys.stderr)
+        if orbc is not None:
+            print(f"[agent] orb charge: {orbc.summary()}", file=sys.stderr)
         if perfect is not None and hasattr(perfect, "aim_stats"):
             print(f"[agent] aim shift: {perfect.aim_stats}, move recheck: {getattr(perfect, 'move_stats', {})}", file=sys.stderr)
             if getattr(perfect, "aim_pre_stats", None):
@@ -2863,7 +2902,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
         if ZAKO_CLEAR is not None:
             zs_ = ZAKO_CLEAR.zp.stats
             print(f"[agent] zako clearing: {agent.clear_stats['episodes']} times, {agent.clear_stats['frames']} frames, "
-                  f"{agent.clear_stats['shots']} shots; path table: {zs_['matched']} of {zs_['seen']} zako matched, "
+                  f"{agent.clear_stats['shots']} shots, aimed at the orb {agent.clear_stats['orb_aims']} times; path table: {zs_['matched']} of {zs_['seen']} zako matched, "
                   f"{zs_['lost']} lost the match", file=sys.stderr)
         conn.close()
 
@@ -2963,6 +3002,8 @@ def main():
     ap.add_argument("--no-zako-clear", action="store_true",
                     help="パーフェクトを逃したとき・編隊が欠けているときなどに、ザコの組の経路の表（perfect/tss_zako_paths.json.gz）で"
                          "残ったザコの先の位置を引き、撃てる位置へ動いて撃って片付ける（次の編隊を早く出す）処理を止める")
+    ap.add_argument("--no-orb-first", action="store_true",
+                    help="片付けで、連爆でオーブも倒れる相手を先に選ぶのをやめる（前の版: 編隊が終わる見込みを 60 フレーム早く見るだけ）")
     ap.add_argument("--prep", dest="prep", action="store_true", default=True,
                     help="次の編隊の手順の待機位置（手順の始まりの自機の位置）へ先に動く（tss_formation_seq の予測を使う）。既定で有効。"
                          "2026-12-02 の MAME の試験（相手は CPU、3 回ずつ）: 手順の始まりの待機位置からの距離が中央値 48 → 21 ドット、"
@@ -3066,6 +3107,11 @@ def main():
     ap.add_argument("--no-charge-ex", action="store_true",
                     help="溜め撃ち（段階 2）のエキストラアタックを送らない（既定では、相手に perfect/charge_ex.json の編隊"
                          "（今は編隊 12 と泡の編隊 32〜39）が出るときに送る。README_charge.md）")
+    ap.add_argument("--no-orb-charge", action="store_true",
+                    help="オーブの編隊で、溜め撃ち（段階 1）を溜めておき、オーブの近くのザコを撃ってオーブを起爆するしくみを止める"
+                         "（tss_orb_charge.py）")
+    ap.add_argument("--no-orb-plan-hold", action="store_true",
+                    help="オーブの編隊で、手順の実行中（最後のショットの後）は押し続けない（ふだんの動きの間だけ溜める）")
     ap.add_argument("--charge-config", default=None, metavar="JSON",
                     help="溜め撃ちの設定のファイル（既定 perfect/charge_ex.json。狙うフレーム・キャラクターごとの届くまでのフレーム数・調整）")
     ap.add_argument("--no-stun-mash", action="store_true",
@@ -3211,12 +3257,20 @@ def main():
         CHARGE = ChargeEX(cpath)
         print(f"[agent] charge attacks: level {CHARGE.level} extra attacks for the opponent's formations "
               f"{sorted(CHARGE.targets)} ({cpath})", file=sys.stderr)
+    global ORB_CHARGE
+    if not (a.no_orb_charge or a.practice_1p or a.perfect_demo) and GAME_SIM is not None:
+        from tss_orb_charge import OrbCharge
+        OrbCharge.PLAN_HOLD = not a.no_orb_plan_hold
+        ORB_CHARGE = OrbCharge(GAME_SIM, log=lambda m: print(m, file=sys.stderr, flush=True))
+        print(f"[agent] orb charge: hold a level-1 charge in orb formations"
+              + (" (also after the plan's last shot)" if OrbCharge.PLAN_HOLD else ""), file=sys.stderr)
     Agent.CHASE = not a.no_chase
     global ZAKO_CLEAR
     zp_path = os.path.join(script_dir, "perfect", "tss_zako_paths.json.gz")
     if not a.no_zako_clear and os.path.exists(zp_path):
         import tss_zako_paths as ZP
         ZAKO_CLEAR = ZP.ZakoClear(ZP.ZakoPaths(ZP.load(zp_path)))
+        ZP.ZakoClear.ORB_FIRST = not a.no_orb_first
         print(f"[agent] zako clearing: path table {os.path.basename(zp_path)} loaded", file=sys.stderr)
     Agent.BOSS_RUSH = not a.no_boss_rush
     Agent.BOSS_PREP = not a.no_boss_prep

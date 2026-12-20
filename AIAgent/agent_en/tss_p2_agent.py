@@ -505,6 +505,7 @@ HIT_STATES_REAL = True
 
 PERFECT = None           # formation perfect plans (tss_perfect_play.PerfectPlayer). Loaded with --perfect in main()
 CHARGE = None            # extra attacks with a charged shot (tss_charge.ChargeEX). Made in main() (off with --no-charge-ex)
+ORB_CHARGE = None        # hold a level-1 charge in orb formations and detonate the orb with it (tss_orb_charge.OrbCharge). Made in main() (off with --no-orb-charge)
 ZAKO_CLEAR = None        # shooting down the remaining zako (tss_zako_paths.ZakoClear). main() loads the path table (off with --no-zako-clear)
 
 
@@ -1224,11 +1225,18 @@ class Agent:
                                   + (f", hit in {p[3]} frames, formation over in ~{p[4]} frames ({p[5]} by the chain)" if p[2] is not None
                                      else " (cannot reach it in time yet)"), file=sys.stderr, flush=True)
                     self.clear_stats["frames"] += 1
+                    if getattr(zc, "orb_aim", False) and not self.clear_orb:
+                        self.clear_orb = True
+                        self.clear_stats["orb_aims"] += 1
+                        if self.CLEAR_LOG:
+                            print(f"[clear] f{s.frame}: aim at slot {p[0]} at X {p[1]:#06x}: its chain also takes the orb "
+                                  f"(the fever starts)", file=sys.stderr, flush=True)
             if not alive and self.clear_since is not None:
                 if self.CLEAR_LOG:
                     print(f"[clear] f{s.frame}: formation over {self.logic_t - self.clear_since} frames after starting to clear",
                           file=sys.stderr, flush=True)
                 self.clear_since = None
+                self.clear_orb = False
         if goal is None:
             self.clear_plan = None
         return goal
@@ -1806,7 +1814,9 @@ class Agent:
         self.clear_since = None   # time clearing started (game logic runs)
         self.clear_hold = False   # waiting for the chain after the trigger (no firing)
         self.clear_errors = 0
-        self.clear_stats = {"episodes": 0, "frames": 0, "shots": 0}
+        self.clear_stats = {"episodes": 0, "frames": 0, "shots": 0, "orb_aims": 0}
+        self.clear_orb = False    # clearing picked a target whose chain also destroys the orb (logged once)
+        self.fire_hold = False    # the orb charge (tss_orb_charge) holds A during a plan (the lookahead of the rest of the plan holds it too)
         if ZAKO_CLEAR is not None:
             ZAKO_CLEAR.zp.reset()
         self.stats = {"zako_frames": 0, "zako_still": 0, "zako_fire": 0, "hurt": 0,   # statistics while not running a plan
@@ -1881,7 +1891,7 @@ class Agent:
         """A added to a lookahead candidate (sequence for t = 1..H). fire = False: no firing. Decided the same way as the A
         actually sent (fire_ok, fire_override)"""
         if not fire:
-            return [0] * self.H
+            return [FIRE if self.fire_hold else 0] * self.H
         if self.FIRE_MATCH:
             ov = self.fire_override(s)
             if ov is not None:
@@ -2594,6 +2604,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
     agent = Agent()
     perfect = PERFECT
     charge = CHARGE
+    orbc = ORB_CHARGE
     attach_perfect(agent, perfect)
     seq = None
     if SEQ_PREDICT:
@@ -2629,7 +2640,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
         side = 2                  # side driven by the Lua (5th field of the M line). With 1, 1P and 2P of RAM and registers are swapped
         rec = None
         bits = 0
-        skipped = decided = errors = bad = mid_skips = 0
+        skipped = decided = errors = bad = mid_skips = orbc_err = 0
         last_lc = None
         still = last_bits = 0
         nodecide = False
@@ -2782,6 +2793,18 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                                               file=sys.stderr, flush=True)
                                 if perfect is not None:
                                     perfect.charge_hold = charge.busy()
+                            if orbc is not None:
+                                # orb formation: hold a level-1 charge and release it when it can detonate the orb (after ChargeEX, before the plan)
+                                try:
+                                    orbc.update(st, agent, perfect, charge)
+                                except Exception:
+                                    orbc.want = None
+                                    agent.charge_fire = None if charge is None or not charge.busy() else agent.charge_fire
+                                    orbc_err += 1
+                                    if orbc_err == 1 or orbc_err % 100 == 0:
+                                        import traceback
+                                        print(f"[orb-charge] ERROR at frame {st.frame} (#{orbc_err}):\n{traceback.format_exc()}",
+                                              file=sys.stderr, flush=True)
                             pb = perfect.step(st) if perfect is not None else None
                             # when the game is stopped (e.g. the practice menu is open; the game logic count $10BB0A does not increase),
                             # return at once without lookahead (lookahead in a stopped state is slow, and late replies would overflow MAME's send queue)
@@ -2795,6 +2818,11 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                                 _survey_note(perfect, st, "plan" if getattr(perfect, "active", None) else "perfect", agent)
                                 if NEXT_HINT and hasattr(perfect, "next_hint"):
                                     hint = _next_hint(perfect, bits)
+                                if orbc is not None:
+                                    # after the plan's last shot, hold A and charge (release when the plan fires next)
+                                    bits = orbc.filter(bits, True)
+                                    if hint is not None and orbc.want is not None:
+                                        hint = (hint & ~FIRE) | (bits & FIRE)
                             elif still >= 3:              # not slowdown (1-2 frames) but stopped (e.g. menu open)
                                 bits = 0                  # press nothing (the practice menu also responds to 2P's buttons, so do not keep them pressed)
                             else:
@@ -2803,6 +2831,10 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                                     cg = agent.clear_goal(st, perfect)   # clear the remaining zako (before the next formation's waiting position)
                                     if cg is not None:
                                         agent.goal = cg
+                                if orbc is not None:
+                                    og = orbc.goal_for(st)      # a position where the charged shot detonates the orb (before clearing / waiting positions)
+                                    if og is not None:
+                                        agent.goal = og
                                 g0 = agent.goal
                                 bits = agent.decide(st)
                                 if getattr(perfect, "survey", None) is not None:
@@ -2814,6 +2846,10 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                                     bits = (bits & ~FIRE) | agent.fire_at(1)
                                     if hint is not None:
                                         hint = (hint & ~FIRE) | (FIRE if agent.charge_fire == "hold" else 0)
+                                if orbc is not None:
+                                    bits = orbc.filter(bits, False)   # the plan ended this frame: keep the hold from the plan
+                                    if hint is not None and orbc.want is not None:
+                                        hint = (hint & ~FIRE) | (bits & FIRE)
                             last_bits = bits
                         except Exception:
                             errors += 1
@@ -2872,6 +2908,8 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
         print(f"[agent] normal play: {agent.stats}", file=sys.stderr)
         if charge is not None:
             print(f"[agent] charge attacks: {charge.summary()}", file=sys.stderr)
+        if orbc is not None:
+            print(f"[agent] orb charge: {orbc.summary()}", file=sys.stderr)
         if perfect is not None and hasattr(perfect, "aim_stats"):
             print(f"[agent] aim shift: {perfect.aim_stats}, move recheck: {getattr(perfect, 'move_stats', {})}", file=sys.stderr)
             if getattr(perfect, "aim_pre_stats", None):
@@ -2897,7 +2935,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
         if ZAKO_CLEAR is not None:
             zs_ = ZAKO_CLEAR.zp.stats
             print(f"[agent] zako clearing: {agent.clear_stats['episodes']} times, {agent.clear_stats['frames']} frames, "
-                  f"{agent.clear_stats['shots']} shots; path table: {zs_['matched']} of {zs_['seen']} zako matched, "
+                  f"{agent.clear_stats['shots']} shots, aimed at the orb {agent.clear_stats['orb_aims']} times; path table: {zs_['matched']} of {zs_['seen']} zako matched, "
                   f"{zs_['lost']} lost the match", file=sys.stderr)
         conn.close()
 
@@ -3001,6 +3039,9 @@ def main():
                     help="disable clearing the remaining zako after missing a perfect, when a formation is broken, etc.: looking up their "
                          "future positions in the path table of the zako groups (perfect/tss_zako_paths.json.gz), moving to where they "
                          "can be shot and shooting them (to bring the next formation sooner)")
+    ap.add_argument("--no-orb-first", action="store_true",
+                    help="when clearing zako, stop picking a target whose chain also destroys the orb first "
+                         "(the earlier version: only sees the formation end 60 frames sooner)")
     ap.add_argument("--prep", dest="prep", action="store_true", default=True,
                     help="move ahead to the waiting position of the next formation's plan (player position at plan start) (uses tss_formation_seq predictions). On by default. "
                          "MAME test 2026-12-02 (vs CPU, 3 runs each): median distance from the plan's starting waiting position 48 -> 21 dots, "
@@ -3105,6 +3146,11 @@ def main():
     ap.add_argument("--no-charge-ex", action="store_true",
                     help="do not send extra attacks with a level-2 charged shot (by default, they are sent when the opponent "
                          "gets a formation in perfect/charge_ex.json (now formation 12 and the bubble formations 32-39). README_charge.md)")
+    ap.add_argument("--no-orb-charge", action="store_true",
+                    help="stop holding a level-1 charge in orb formations to shoot a zako near the orb and detonate it"
+                         " (tss_orb_charge.py)")
+    ap.add_argument("--no-orb-plan-hold", action="store_true",
+                    help="in orb formations, do not hold during a plan (after its last shot); charge only in normal play")
     ap.add_argument("--charge-config", default=None, metavar="JSON",
                     help="settings file for the charged shot (default perfect/charge_ex.json: aimed frames, frames to reach per character, adjustment)")
     ap.add_argument("--no-stun-mash", action="store_true",
@@ -3250,12 +3296,20 @@ def main():
         CHARGE = ChargeEX(cpath)
         print(f"[agent] charge attacks: level {CHARGE.level} extra attacks for the opponent's formations "
               f"{sorted(CHARGE.targets)} ({cpath})", file=sys.stderr)
+    global ORB_CHARGE
+    if not (a.no_orb_charge or a.practice_1p or a.perfect_demo) and GAME_SIM is not None:
+        from tss_orb_charge import OrbCharge
+        OrbCharge.PLAN_HOLD = not a.no_orb_plan_hold
+        ORB_CHARGE = OrbCharge(GAME_SIM, log=lambda m: print(m, file=sys.stderr, flush=True))
+        print(f"[agent] orb charge: hold a level-1 charge in orb formations"
+              + (" (also after the plan's last shot)" if OrbCharge.PLAN_HOLD else ""), file=sys.stderr)
     Agent.CHASE = not a.no_chase
     global ZAKO_CLEAR
     zp_path = os.path.join(script_dir, "perfect", "tss_zako_paths.json.gz")
     if not a.no_zako_clear and os.path.exists(zp_path):
         import tss_zako_paths as ZP
         ZAKO_CLEAR = ZP.ZakoClear(ZP.ZakoPaths(ZP.load(zp_path)))
+        ZP.ZakoClear.ORB_FIRST = not a.no_orb_first
         print(f"[agent] zako clearing: path table {os.path.basename(zp_path)} loaded", file=sys.stderr)
     Agent.BOSS_RUSH = not a.no_boss_rush
     Agent.BOSS_PREP = not a.no_boss_prep

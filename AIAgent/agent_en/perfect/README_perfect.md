@@ -2375,3 +2375,33 @@ At the end of a match, the `[agent] one-shot check: …` line shows how often ea
 - Tests that run the agent freely in the simulator from record scenes with it have no attacks from 1P. Chains also get shorter than real, since they cannot catch sent attacks.
 - The tests of the spawn shot into the next formation used `QUIET_P1 = False`. The earlier tests of one-shot, chain bridge and the spawn shot within a formation were made with attacks removed.
 - The agent itself does not use `Env.step`, so real matches are not affected.
+
+## Detonating the orb to get the Fever (aim at the orb first when clearing, `ORB_FIRST`; detonate with a charged shot, `tss_orb_charge.py`, 2026-12-20)
+
+The orb is not destroyed by shots, only by blasts or bombs. Of the 40 orbs on 2P's side in 7 records, the 7 missed were all cases where the plan was stopped for danger or the reaper and the remaining time was not enough to reach the orb. Bombs are used only in danger, as before (never just to destroy the orb).
+
+**Aiming first at a zako whose chain also takes the orb when clearing (`tss_zako_paths.ZakoClear.ORB_FIRST`, `--no-orb-first`)**
+- When clearing the remaining zako, a zako whose chain takes the orb is chosen before any other candidate (before, its chain end was only treated as 60 frames earlier).
+- In a test running freely from the frame the orb came (40 orbs), both on and off destroyed 33 and let 6 escape; only 2 scenes differed (both destroyed it a little earlier). No harm, but the misses did not decrease.
+
+**Shooting a zako near the orb with a level-1 charged shot and detonating the orb with its blast (`tss_orb_charge.py`, `--no-orb-charge`)**
+- A level-1 charged shot counts as a shot, and a zako it hits gives a blast. Released at level 1, it sends no extra attack and does not lower the gauge's maximum.
+- In an orb formation (at the start of the warning, the orb preparation $10D240 = 1 is set and an orb comes in this formation), after the formation's zako come, A is held to keep a level-1 charge ready.
+  - During a plan, A is held when the plan has no shots left (`PerfectPlayer.plan_fire_done`). The lookahead of the rest of the plan holds A too (`FastSim.p2_or`, `GameSim.p2_or`, `Agent.fire_hold`). Without this, a charged shot came out only in the lookahead and removed sent attacks, and the plan missed a danger.
+  - In normal play, A is held without firing shots (dodging stays as it is). While zako clearing aims at a zako whose chain takes the orb, that takes over.
+- While the orb is there, "release now" is looked ahead every 3 frames, and A is released if the orb goes within 100 frames with no hit for 60 frames after that. While waiting, the goal position is the one that destroys it soonest in a coarse X/Y grid of candidates.
+- If the orb is expected to go anyway (the plan's chain etc.) when holding and staying, A is not released (an early release detonates it with fewer hits and the Fever is shorter).
+- With no chance before just below level 2 ($1F80), A is released at level 1 and charged again. During a plan, it waits until the lookahead shows a release loses no zako outside the plan.
+- `--no-orb-plan-hold` stops holding during a plan.
+
+**Test** (40 orbs on 2P's side in 7 records. Free play from the start of the warning to 1600 frames after the orb's outcome. 1P uses the recorded input; sent attacks are kept)
+
+| | Orbs destroyed / escaped | Fever frames | Perfects | Hits on 2P | 1P's K.O. (compared with no orb charge) |
+|---|---|---|---|---|---|
+| No orb charge (`--no-orb-charge`) | 30 / 10 | 31826 | 55 | 0 | — |
+| Default (also holds during a plan) | 33 / 7 | 36918 | 50 | 0 | earlier in 12 scenes, later in 5, 2440 frames earlier in total, one more K.O. |
+| `--no-orb-plan-hold` | 31 / 9 | 35527 | 54 | 0 | earlier in 8 scenes, later in 2, 780 frames earlier in total |
+
+- No normal shots are fired while holding, so the total hits went down (1238 -> 1058). Still, with the extra Fever, 1P was K.O.'d sooner.
+- Waiting until the expected escape before releasing (to detonate after more hits) did not raise the hits and let more orbs escape, so it is not used (31 destroyed).
+- **Remaining issue**: when a level-1 charge that is no longer needed (after the orb went by the plan's chain or escaped) is released, Yan's charged shot comes out about 44 frames after the release and stays for 100 frames or more, rising slowly. It destroyed zako of the next formation and broke the perfect twice (of the 40, 3 releases were at level 1 or more). Choosing the release position and time by lookahead was also tried, but it did not work, because the next formation is not decided yet and the later moves differ from the lookahead.

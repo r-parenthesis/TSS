@@ -1432,6 +1432,27 @@ class PerfectPlayer:
     CHAR_SPEED = {c: v[0] for c, v in SPD.MOVE.items()}
     BASE_CHAR_SPEED = SPD.MOVE[SPD.BASE_CHAR][0]   # 手順を作ったシミュレーターの始めの状態の 2P（キャラクター 3）の速さ
 
+    def plan_fire_done(self):
+        """実行中の手順に、これから撃つショットが残っていないか（tss_orb_charge.OrbCharge が、手順の最後のショットの後に
+        A を押し続けて溜めてよいかを見る）。操作の種類が分からなければ False（押し続けない）"""
+        if not self.active:
+            return False
+        ctl = self.active[2]
+        t = getattr(ctl, "frame", None)
+        if t is None:
+            return False
+        if isinstance(ctl, (OneShotController, SpawnShotController)):
+            return bool(ctl.done)
+        if isinstance(ctl, (P.TimedController, P.PathController)):
+            if len(ctl.done) < len(ctl.shots):
+                return False
+            return not any(len(a) > 3 and a[3] and a[0] >= t for a in ctl.actions)
+        if isinstance(ctl, RobustPlanController):
+            return not any(a[3] and a[0] not in ctl.fired and a[0] + 2 >= t for a in ctl.actions)
+        if type(ctl) is P.PlanController:
+            return not any(a[3] and a[0] >= t for a in ctl.actions)
+        return False
+
     def cur_speed(self, ram=None):
         """2P の今の自機の速さ（編隊に触れた後は遅い方。P ROM の表）"""
         slowed = bool(ram[0x5978]) if ram is not None else False
