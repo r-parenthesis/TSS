@@ -2846,6 +2846,13 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                   file=sys.stderr)
             if getattr(perfect, "det_stats", None) is not None:
                 print(f"[agent] detonation check: gave up {perfect.det_stats['aborted']} plans", file=sys.stderr)
+            if getattr(perfect, "os_stats", None) is not None:
+                o_ = perfect.os_stats
+                print(f"[agent] one-shot check: checked {o_['checked']}, kept the plan {o_['kept']}, switched {o_['switched']}; "
+                      f"fever chain bridge: checked {o_['bridge_checked']}, bridged {o_['bridged']}, spawn shots {o_['spawned']}; "
+                      f"spawn shot into the next formation: checked {o_['next_checked']}, used {o_['next_spawned']} "
+                      f"({o_['sims']} look-aheads)",
+                      file=sys.stderr)
             print(f"[agent] boss check before plans: checked {getattr(perfect, 'boss_checks', 0)}, "
                   f"did not start {getattr(perfect, 'boss_skips', 0)}", file=sys.stderr)
             print(f"[agent] reaper check before plans: checked {perfect.death_checks}, did not start {perfect.death_skips}; "
@@ -2968,6 +2975,13 @@ def main():
                     help="編隊 12 で、赤の泡が残ったらパーフェクトをあきらめる確認をしない")
     ap.add_argument("--no-det-deadline", action="store_true",
                     help="手順の起爆の予定（ライブラリの det_at）を過ぎても起爆していなければ手順をやめる処理を止める（DET_DEADLINE）")
+    ap.add_argument("--no-one-shot", action="store_true",
+                    help="手順の起爆の前に、残っていた連鎖・爆風が編隊を丸ごと倒しそうなとき、ザコを 1 匹だけ撃つ処理（1 匹撃ち。ONE_SHOT）を止める")
+    ap.add_argument("--no-fever-bridge", action="store_true",
+                    help="フィーバー中、2P の連爆が続いている間に編隊のザコを 1 匹撃ち足して連爆をつなぐ処理（FEVER_BRIDGE）を止める")
+    ap.add_argument("--no-fever-spawn", action="store_true",
+                    help="フィーバー中、連爆つなぎの候補がないとき、パーフェクトをあきらめて組の出口から出てきたザコを撃ち、連爆を伸ばす処理"
+                         "（FEVER_SPAWN）を止める")
     ap.add_argument("--safe-spot", action="store_true",
                     help="安全な位置へ移る動き（SAFE_SPOT）を有効にする（既定では無効）。すぐに当たる攻撃がないとき、今の動きを続けると攻撃に近づくなら、近くのより安全な位置へ移る")
     ap.add_argument("--no-death-run", action="store_true",
@@ -3167,6 +3181,9 @@ def main():
         PERFECT.DEATH_RUN = not a.no_death_run
         PERFECT.BUBBLE12 = not a.no_bubble12
         PERFECT.DET_DEADLINE = not a.no_det_deadline
+        PERFECT.ONE_SHOT = not a.no_one_shot
+        PERFECT.FEVER_BRIDGE = not a.no_fever_bridge
+        PERFECT.FEVER_SPAWN = not a.no_fever_spawn
         PERFECT.GUARD_IN_DEMO = a.guard_in_demo
         PERFECT.SIDE_RULE = set() if a.side_rule in ("none", "") else {int(x) for x in a.side_rule.split(",")}
         PERFECT.ZAKO_GUARD = (set() if a.zako_guard in ("none", "") else set(range(40)) if a.zako_guard == "all"

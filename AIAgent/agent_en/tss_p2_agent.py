@@ -2880,6 +2880,13 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                   file=sys.stderr)
             if getattr(perfect, "det_stats", None) is not None:
                 print(f"[agent] detonation check: gave up {perfect.det_stats['aborted']} plans", file=sys.stderr)
+            if getattr(perfect, "os_stats", None) is not None:
+                o_ = perfect.os_stats
+                print(f"[agent] one-shot check: checked {o_['checked']}, kept the plan {o_['kept']}, switched {o_['switched']}; "
+                      f"fever chain bridge: checked {o_['bridge_checked']}, bridged {o_['bridged']}, spawn shots {o_['spawned']}; "
+                      f"spawn shot into the next formation: checked {o_['next_checked']}, used {o_['next_spawned']} "
+                      f"({o_['sims']} look-aheads)",
+                      file=sys.stderr)
             print(f"[agent] boss check before plans: checked {getattr(perfect, 'boss_checks', 0)}, "
                   f"did not start {getattr(perfect, 'boss_skips', 0)}", file=sys.stderr)
             print(f"[agent] reaper check before plans: checked {perfect.death_checks}, did not start {perfect.death_skips}; "
@@ -3006,6 +3013,13 @@ def main():
                     help="formation 12: do not check for giving up the perfect when the red bubble remains")
     ap.add_argument("--no-det-deadline", action="store_true",
                     help="do not stop a plan when there is still no detonation past its planned detonation (the library's det_at; DET_DEADLINE)")
+    ap.add_argument("--no-one-shot", action="store_true",
+                    help="turn off the one-shot move (ONE_SHOT): when a chain or blast left on the field would take the whole formation before the plan's detonation, shoot just one zako")
+    ap.add_argument("--no-fever-bridge", action="store_true",
+                    help="turn off the fever chain bridge (FEVER_BRIDGE): in a fever, shoot one more zako of the formation into the 2P chain while it goes on")
+    ap.add_argument("--no-fever-spawn", action="store_true",
+                    help="turn off the spawn shot (FEVER_SPAWN): in a fever, when the chain bridge has no candidate, give up the perfect "
+                         "and shoot zako coming out of a group's spawn point to extend the chain")
     ap.add_argument("--safe-spot", action="store_true",
                     help="turn on moving to a safer position (SAFE_SPOT; off by default): when no attack hits soon but continuing the current movement would come close to attacks, move to a safer nearby position")
     ap.add_argument("--no-death-run", action="store_true",
@@ -3206,6 +3220,9 @@ def main():
         PERFECT.DEATH_RUN = not a.no_death_run
         PERFECT.BUBBLE12 = not a.no_bubble12
         PERFECT.DET_DEADLINE = not a.no_det_deadline
+        PERFECT.ONE_SHOT = not a.no_one_shot
+        PERFECT.FEVER_BRIDGE = not a.no_fever_bridge
+        PERFECT.FEVER_SPAWN = not a.no_fever_spawn
         PERFECT.GUARD_IN_DEMO = a.guard_in_demo
         PERFECT.SIDE_RULE = set() if a.side_rule in ("none", "") else {int(x) for x in a.side_rule.split(",")}
         PERFECT.ZAKO_GUARD = (set() if a.zako_guard in ("none", "") else set(range(40)) if a.zako_guard == "all"

@@ -40,6 +40,11 @@ import tss_attack_formula as AF
 from tss_start_survey import StartSurvey
 
 
+def attack_level(hits):
+    """連爆で送る攻撃のレベル（docs/zako_and_blasts.md。Hit数 2〜5: 1、6〜10: 2、11〜15: 3、16 以上: 4）。体力はレベル + 1"""
+    return 1 if hits <= 5 else (2 if hits <= 10 else (3 if hits <= 15 else 4))
+
+
 class RamShim:
     """コントローラーは sim.u.mem_read / mem_write でメモリを読み書きする。それを MAME から届いた RAM で置き換える"""
 
@@ -89,6 +94,120 @@ class LureController:
 
 class _LureStop(Exception):
     pass
+
+
+class OneShotController(P.PlanController):
+    """1 匹撃ち（ONE_SHOT）の操作。編隊のザコを 1 匹だけショットで倒す。狙うザコを 1 匹決め（体力が少なく、今撃つと
+    届くまでのフレーム数から求めた位置が近いもの）、倒れるか消えるまで変えない。その下へ動き、空中のショットが
+    そのザコの体力より少ない（最大 2 発）ときだけ撃つ。体力 1 なら空中に 1 発までなので、2 匹目をショットで倒すことはない。
+    連鎖の外で消えたザコ（出た数 - 爆発で倒れた数 - 残っている数）が増えたら（done）、もう撃たず、ザコに近づかない向きで
+    その場にとどまる。column を与えると、狙うザコを決めずに、その X へ動いてとどまり、今撃つと当たるザコがいれば撃つ
+    （斜めに速く入ってくるザコは追いつけないので、通り道で待つ）。
+    sim.u.mem_read で読む（実際の対戦では RamShim、先読みではシミュレーター）"""
+    AIM_TOL = 0x180
+
+    def __init__(self, sim, column=None, lost0=0):
+        super().__init__(sim, [], None, avoid=True)
+        self.column, self.lost0, self.done, self.fired, self.target = column, lost0, False, 0, None
+
+    def __call__(self, _t):
+        self.frame += 1
+        t = self.frame
+        came, chain = bytes(self.sim.u.mem_read(0x100000 + S2 + 0x50E, 2))
+        blk = bytes(self.sim.u.mem_read(0x100000 + P.P2F, 30 * 0x100))
+        zs = {}
+        for k in range(30):
+            o = k * 0x100
+            if blk[o + 0x28] and blk[o + 0x7B] in P.ZAKO_KINDS:
+                y, x = struct.unpack(">HH", blk[o:o + 4])
+                vx, vy = struct.unpack(">hh", blk[o + 0x68:o + 0x6C])
+                zs[k] = (x, y, vx, vy, blk[o + 0x90])
+        if came - chain - len(zs) > self.lost0:
+            self.done = True
+        py, px = struct.unpack(">HH", bytes(self.sim.u.mem_read(0x105900, 4)))
+        if self.done or not zs:
+            self.prev_fire = False
+            return self._move_bits(t, px, py, px, py)
+        aim = {}
+        for k, (zx, zy, vx, vy, hp) in zs.items():
+            kf = P.TimedController._flight(None, py, zy, vy)
+            if kf is not None:
+                aim[k] = zx + vx * kf
+        fly = sum(1 for a in P.SHOT_OBJS if self.sim.u.mem_read(a + 0x28, 1)[0])
+        if self.column is not None:
+            bits = self._move_bits(t, px, py, self.column, None)
+            if not self.prev_fire and any(abs(gx - px) <= self.AIM_TOL and fly < min(2, max(1, zs[k][4]))
+                                          for k, gx in aim.items()):
+                bits |= 16
+                self.fired += 1
+            self.prev_fire = bool(bits & 16)
+            return bits
+        if self.target not in aim:
+            self.target = min(aim, key=lambda k: (max(1, zs[k][4]), abs(aim[k] - px))) if aim else None
+        if self.target is None:
+            zx, zy = min(((z[0], z[1]) for z in zs.values()), key=lambda z: abs(z[0] - px))
+            self.prev_fire = False
+            return self._move_bits(t, px, py, zx, max(0x5000, zy - 0x1000))
+        gx = aim[self.target]
+        bits = self._move_bits(t, px, py, gx, None)
+        if abs(gx - px) <= self.AIM_TOL and fly < min(2, max(1, zs[self.target][4])) and not self.prev_fire:
+            bits |= 16
+            self.fired += 1
+        self.prev_fire = bool(bits & 16)
+        return bits
+
+
+class SpawnShotController(P.PlanController):
+    """出口撃ち（FEVER_SPAWN）の操作。編隊の組のザコは、組の全員が出口（画面の上の外）に重なって作られ、1 匹ずつ経路へ
+    出ていく。出ていったザコを出口のすぐ近くで倒すと、その爆風が出口に重なって待っている残りのザコを巻き込む。
+    targets = [(撃ち始めるフレーム, 撃つ X, 撃つ数, 撃つ Y or None), ...]（フレームは手順の始まりから + PLAN_LEAD。
+    plan_bits と同じ数え方。Y が None なら上下には動かない）。
+    順に、撃つ位置へ動き、撃ち始めるフレームから、X がそろっていて空中のショットが 2 発未満なら、撃つ数だけ撃つ
+    （LATE フレーム過ぎても撃てなければあきらめる）。全部終わったら（done）、撃たず、ザコに近づかない向きでその場にとどまる。
+    killed: 連鎖の外で消えたザコ（出た数 - 爆発で倒れた数 - 残っている数）が増えた（ショットで倒した）。lost0 が None なら
+    最初の局面の値を基準にする。次の編隊が始まったら 0 を基準にする。
+    sim.u.mem_read で読む（実際の対戦では RamShim、先読みではシミュレーター）"""
+    AIM_TOL = 0x180
+    LATE = 4
+
+    def __init__(self, sim, targets, frame0=0, lost0=0):
+        super().__init__(sim, [], None, frame0=frame0, avoid=True)
+        self.targets, self.lost0 = [tuple(g) for g in targets], lost0
+        self.k, self.n, self.done, self.killed, self.fired, self.came_last = 0, 0, False, False, 0, 0
+
+    def __call__(self, _t):
+        self.frame += 1
+        t = self.frame
+        came, chain = bytes(self.sim.u.mem_read(0x100000 + S2 + 0x50E, 2))
+        blk = bytes(self.sim.u.mem_read(0x100000 + P.P2F, 30 * 0x100))
+        alive = sum(1 for o in range(0, 30 * 0x100, 0x100) if blk[o + 0x28] and blk[o + 0x7B] in P.ZAKO_KINDS)
+        if self.lost0 is None:
+            self.lost0 = came - chain - alive       # 最初の局面の値を基準にする
+        elif came < self.came_last:
+            self.lost0 = 0              # 次の編隊が始まった（出た数・爆発で倒れた数が 0 に戻った）
+        self.came_last = came
+        if came - chain - alive > self.lost0:
+            self.killed = True
+        py, px = struct.unpack(">HH", bytes(self.sim.u.mem_read(0x105900, 4)))
+        while self.k < len(self.targets):
+            tf, _x, hp, _y = self.targets[self.k]
+            if self.n >= hp or t > tf + self.LATE + 2 * (hp - 1):
+                self.k, self.n = self.k + 1, 0
+                continue
+            break
+        if self.k >= len(self.targets):
+            self.done = True
+            self.prev_fire = False
+            return self._move_bits(t, px, py, px, py)
+        tf, gx, hp, gy = self.targets[self.k]
+        bits = self._move_bits(t, px, py, gx, gy)
+        fly = sum(1 for a in P.SHOT_OBJS if self.sim.u.mem_read(a + 0x28, 1)[0])
+        if t >= tf and abs(gx - px) <= self.AIM_TOL and fly < 2 and not self.prev_fire:
+            bits |= 16
+            self.n += 1
+            self.fired += 1
+        self.prev_fire = bool(bits & 16)
+        return bits
 
 
 class EvadeController(P.PlanController):
@@ -426,6 +545,9 @@ class PerfectPlayer:
         self.det_extra = 0       # 起爆の締め切り（DET_DEADLINE）: 救済でショットを遅らせた分だけ締め切りも遅らせる
         self.det_why = None
         self.det_stats = {"aborted": 0}
+        self.os_stats = {"checked": 0, "switched": 0, "kept": 0, "sims": 0, "bridge_checked": 0, "bridged": 0, "spawned": 0,
+                         "next_checked": 0, "next_spawned": 0}
+        self.xs, self.xs_job, self.xs_ctx, self.xs_ctx0, self.xs_tried = None, None, None, None, False
         # かわしてから手順に戻る（--dodge。tss_dodge.py）
         self.dodge_table = None  # tss_dodge.DodgeTable（手順ごとの、かわしてよい時刻と方向）
         self.evaluator = None    # (局面, [入力の並び]) -> 先読みの結果（tss_p2_agent.Agent.evaluate_plans。--rom のとき）
@@ -732,6 +854,8 @@ class PerfectPlayer:
         self.last_lives = (ram[LIFE1], ram[LIFE])
         self.lure, self.lure_next, self.lure_tries = None, 0, 0
         self.lure_job, self.lure_ctx = None, None
+        self.oneshot, self.os_next, self.os_tries, self.os_job, self.os_ctx = None, 0, 0, None, None
+        self.br_tries, self.os_mode, self.os_lost0 = 0, None, 0
         self.lure_wait, self.lure_wait_plan = None, None
         self.dodging, self.n_dodges, self.safe_until, self.dodge_log = None, 0, -1, None
         self.aim_checked, self.pre_dodge = set(), None
@@ -911,7 +1035,51 @@ class PerfectPlayer:
                     # 終わりの待ち（数百フレーム）を縮めて、ゲームがすぐ次の編隊を選ぶ（= パーフェクトの判定と加点をする）ようにする
                     self.shim.u.mem_write(0x100000 + S2 + 0x502, b"\0\x08")
             else:
-                if (self.lure is None and self.lure_job is None and self.LURE and not self.demo and self.plan_sim is not None
+                # 1 匹撃ち・フィーバーの連爆つなぎを確かめる（先読み 1 回ごとに区切り、目安の時間（FRAME_SOFT）を過ぎたら
+                # 次のフレームで続きから）。
+                #   連爆つなぎ: フィーバー中、2P の連爆（Hit数 $D8F1）が続いている間に、この編隊のザコを 1 匹撃って
+                #     連爆に加える（前の編隊の連爆が残っているうちに起爆する・止まりそうな連爆を伸ばす）
+                #   1 匹撃ち: 起爆の前に、爆風が残っているか、残っていた連鎖・爆風がこの編隊のザコを倒し始めた（連鎖の外で
+                #     消えたザコはまだない）: 編隊が丸ごと爆発で倒れるとパーフェクトにならない
+                lost_now = ram[S2 + 0x50E] - ram[S2 + 0x50F] - len(P.Env.zako(ram))
+                if (self.oneshot is None and self.lure is None and self.lure_job is None and self.os_job is None
+                        and not self.demo and self.plan_sim is not None and s.regs is not None and t >= self.os_next
+                        and self.parse_key(key, self.lib["speed"])[0] not in self.STAR_FORMS):
+                    mode = None
+                    if (self.FEVER_BRIDGE and ram[S2 + 0x251] and ram[S2 + 0x8F1] and lost_now <= 1
+                            and self.br_tries < self.BRIDGE_TRIES and not self._shots_up(ram)):
+                        mode = "bridge"
+                        self.br_tries += 1
+                        self.os_stats["bridge_checked"] += 1
+                    elif (self.ONE_SHOT and lost_now == 0 and self.os_tries < self.ONE_SHOT_TRIES
+                            and (ram[S2 + 0x50F] > 0 or self._blasts(ram))):
+                        mode = "perfect"
+                        self.os_tries += 1
+                        self.os_stats["checked"] += 1
+                    if mode is not None:
+                        self.os_mode, self.os_lost0 = mode, lost_now
+                        self.os_ctx = (s, t, ctl)
+                        self.os_job = self._bridge_job() if mode == "bridge" else self._one_shot_job()
+                if self.os_job is not None and lost_now != self.os_lost0:
+                    self.os_job = None              # 確かめている間に、連鎖の外でザコが消えた（手順の起爆など）
+                if self.os_job is not None:
+                    self.os_ctx = (s, t, ctl)
+                    g, done = self._run_os_job()
+                    if done:
+                        self.os_job = None
+                        self.os_next = t + (self.BRIDGE_EVERY if self.os_mode == "bridge" else self.ONE_SHOT_EVERY)
+                    if g and self.os_mode == "bridge" and self._shots_up(ram):
+                        g = None            # 確かめている間に手順がショットを撃った（2 匹目をショットで倒しうる）: 切り替えない
+                    if g:
+                        if isinstance(g[0], list):
+                            self.oneshot = SpawnShotController(self.shim, g[0], t, self.os_lost0)
+                            self.os_stats["spawned"] += 1
+                        else:
+                            self.oneshot = OneShotController(self.shim, g[0], self.os_lost0)
+                            self.os_stats["bridged" if self.os_mode == "bridge" else "switched"] += 1
+                        self.log(f"[perfect] formation {key}: t={t} {g[1]}")
+                if ((self.oneshot is None or self.oneshot.done) and self.os_job is None and self.lure is None
+                        and self.lure_job is None and self.LURE and not self.demo and self.plan_sim is not None
                         and s.regs is not None and t >= self.lure_next and self.lure_tries < self.LURE_TRIES
                         and ram[S2 + 0x50F] > 0 and ram[S2 + 0x50A] != 0):
                     # 連爆が始まり、ザコが出そろった: 撃たずに端へ動いてもパーフェクトになるか、先読みで確かめる。
@@ -934,6 +1102,8 @@ class PerfectPlayer:
                                  f"({goal[0]:#06x},{goal[1]:#06x}) to lure the attacks to the edge"
                                  + (f"; leave at t={leave} for the next formation {nw[2]} waiting position ({nw[0]:#06x},{nw[1]:#06x})"
                                     if nw else ""))
+                if self.oneshot is not None:
+                    ctl = self.oneshot
                 if self.lure is not None:
                     ctl = self.lure             # ここから先は端へ動く操作を手順の続きとして扱う（危険の確認・かわす処理もこれで）
                 if (self.dodging is not None and self.MOVE_RECHECK and not self.demo
@@ -1046,7 +1216,11 @@ class PerfectPlayer:
                 if self.LOGIC_TIME and t == self.prev_t and self.prev_bits is not None:
                     return self.prev_bits    # 処理落ちでゲームが進まなかった: 手順を進めず、前の入力のまま
                 b_, u_ = plan_bits(ctl, t)    # フレームを飛ばしても、編隊の始まりからのフレームに合わせる
-                bits = self._filter_fire(b_, u_, key, entry, ram)
+                if ctl is self.oneshot:
+                    # 1 匹撃ち・出口撃ちのショットは手順の撃ち込み先と関係ない: 取りやめない（先読みと同じ）
+                    bits = self._filter_fire(b_ & ~16, u_, key, entry, ram) | (b_ & 16)
+                else:
+                    bits = self._filter_fire(b_, u_, key, entry, ram)
                 self.prev_t, self.prev_bits = t, bits
                 return bits
             if self.demo:
@@ -1138,6 +1312,8 @@ class PerfectPlayer:
             # 編隊が出る 1 フレーム目に効く。0 を返すと 1 フレーム目の入力が抜け、自機が 1 フレーム分遅れる（2026-12-04）
             return self._pre_start(entry)
 
+        # 次の編隊の出口撃ち（FEVER_SPAWN。SPAWN_NEXT の説明）
+        xb = self._xs_step(s, ram, in_round) if self.FEVER_SPAWN and not self.demo else None
         # 通常: 編隊の始まりを見つける。ゲームは次の編隊を選ぶと状態 2 にし（$02AE98）、次のフレームで台本を読み込んで
         # 状態 0 にする（$02AF42）。最初の待ちが 0 の台本（全体の 7 割）は、読み込んだフレームのうちに 1 組目も出すので、
         # 台本の位置が「最初 + 2」の局面は見えない。そこで「状態 2 が終わったフレーム」を始まりとし、
@@ -1148,8 +1324,22 @@ class PerfectPlayer:
         # ままなので、台本の最初の待ちで決める（2026-12-04）
         started = (in_round and prev_st == 2 and self.prev_st != 2 and sc < len(self.ptrs))
         self.prev_ptr = ptr
+        if started:
+            self.xs_tried = False
+            if self.xs_job is not None:
+                self.xs_job = None          # 確かめ終わる前に次の編隊が始まった: 使わない
+            if self.xs is not None:
+                # 出口撃ちの最中: この編隊の手順は始めない（パーフェクトは求めない）
+                self.xs["started"] = True
+                self.survey.start(s.frame, sc, d, ram[SPEED], s.x, s.y)
+                self.log(f"[perfect] formation {sc}/{d}: spawn shot from the previous formation's end in progress (no plan)")
+                self.survey.end("skip", "spawn shot")
+                if self.seq is not None:
+                    self.started_n = len(self.seq.spawns[1])
+                self.prep_last = None
+                return xb
         if not started:
-            return None
+            return xb
         self.survey.start(s.frame, sc, d, ram[SPEED], s.x, s.y)
         if getattr(self, "charge_hold", False):
             # 溜め撃ち（tss_charge.ChargeEX）で A を押し続けている間（と、溜め始める少し前）は、手順を始めない
@@ -1852,7 +2042,8 @@ class PerfectPlayer:
         if self.pre_dodge is not None and tn >= self.pre_dodge[0]:
             return self.pre_dodge[1]
         from tss_dodge import clone_controller
-        c = clone_controller(self.lure if self.lure is not None else self.active[2])
+        c = clone_controller(self.lure if self.lure is not None else
+                             self.oneshot if getattr(self, "oneshot", None) is not None else self.active[2])
         ram0 = self.shim.ram
         if bits and bits & 0x0F and ram0 is not None and len(ram0) >= 0x10000:
             v = self.cur_speed(ram0)
@@ -2672,11 +2863,7 @@ class PerfectPlayer:
             e2 = shift_shot_targets(entry, c, t, self.st_used, ids, delta, shot_char(self))
             if not shift_shots(c, ids, delta, t):
                 return None
-        fp = types.SimpleNamespace(zorder=list(self.zorder), zorder_seen=set(self.zorder_seen), st_used=set(self.st_used),
-                                   SHOT_CHECK=self.SHOT_CHECK, agent_char=self.agent_char,
-                                   cur_even=getattr(self, "cur_even", False), cur_fever=getattr(self, "cur_fever", False),
-                                   cur_orb=getattr(self, "cur_orb", False),
-                                   log=lambda *a: None)
+        fp = self._fire_ns()
         life0 = s.ram[LIFE]
         st = {"res": None, "prev": None, "chain": None, "lost": 0}
         out = []
@@ -2946,6 +3133,646 @@ class PerfectPlayer:
     FAIL_CHECK = True
     CHAIN_GAP = 45             # 起爆の後、連鎖で倒れるザコがこのフレーム数出なければ、連鎖は終わったとみなす
                                # （爆風は倒れて 8 フレーム後に出て、約 29 フレーム続く）
+
+    # 1 匹撃ち（ONE_SHOT。--no-one-shot で止める。2026-12-19）: パーフェクトの条件は「爆発で倒れた数 + 1 = 出た数」なので、
+    # 前の編隊の連鎖・爆風が残っていて、この編隊を丸ごと爆発で倒すと、パーフェクトにならない（12/19 の記録 5 本で 11 回。
+    # 夜の 6 回はどれも手順の実行中）。手順の実行中、起爆の前に、爆風がフィールドにあるか爆発で倒れた数が増えたら、
+    # ONE_SHOT_EVERY フレームごとに（最大 ONE_SHOT_TRIES 回）、1 匹撃ち（OneShotController）で編隊が終わるまで先読みし、
+    # パーフェクトになり、手順を続けるとパーフェクトにならないなら、1 匹撃ちに切り替える（撃った後は、端へ動く処理（LURE）も使える）
+    ONE_SHOT = True
+    ONE_SHOT_EVERY = 4
+    ONE_SHOT_TRIES = 6
+
+    @staticmethod
+    def _shots_up(ram):
+        """2P のショットが空中にあるか"""
+        return any(ram[a - 0x100000 + 0x28] for a in P.SHOT_OBJS)
+
+    @staticmethod
+    def _blasts(ram):
+        """2P のフィールドに爆風（種類 0 の物体）があるか"""
+        return any(ram[P.P2F + k * 0x100 + 0x28] and ram[P.P2F + k * 0x100 + 0x7B] == 0 for k in range(30))
+
+    ONE_SHOT_CANDS = 6
+
+    def _one_shot_job(self):
+        """1 匹撃ちに切り替えるかを確かめる（generator。先読み 1 回ごとに yield）。局面・時刻・手順の操作は、そのつど
+        self.os_ctx の (s, t, ctl) を使う。まず 1 匹撃ちの候補（ザコを追う動き、ザコの通り道の X で待つ動き。最大
+        ONE_SHOT_CANDS 個）を先読みし、パーフェクトになるものがあれば、手順を続けた場合も先読みする。
+        切り替えるなら (column, 説明)、切り替えないなら None"""
+        ok = lambda r: r[0] is not None and not r[1] and r[2][0] > 0 and r[2][1] + 1 == r[2][0]
+        s, t, _ = self.os_ctx
+        found = None
+        for col in ([None] + self._os_columns(s))[:self.ONE_SHOT_CANDS]:
+            s, t, _ = self.os_ctx
+            r = self._lure_sim(s, t, OneShotController(self.plan_sim, col))
+            self.os_stats["sims"] += 1
+            yield
+            if ok(r):
+                found = (col, r)
+                break
+        if found is None:
+            return None
+        from tss_dodge import clone_controller
+        s, t, ctl = self.os_ctx
+        c = clone_controller(ctl)
+        c.sim = self.plan_sim
+        ra = self._lure_sim(s, t, lambda tt: plan_bits(c, tt)[0])
+        self.os_stats["sims"] += 1
+        if ok(ra):
+            self.os_stats["kept"] += 1
+            return None
+        col, rb = found
+        pa = (f"{ra[2][1]} of {ra[2][0]} by explosion" if ra[2] else "not over") + (", hit" if ra[1] else "")
+        how = "chase a zako" if col is None else f"wait at X {col:#06x}"
+        return col, (f"a chain or blast left on the field is taking this formation before the detonation; the plan would "
+                     f"end with {pa}: shoot just one zako instead ({how}; perfect predicted, "
+                     f"{rb[2][1]} of {rb[2][0]} by explosion)")
+
+    # フィーバーの連爆つなぎ（FEVER_BRIDGE。--no-fever-bridge で止める。2026-12-19）: 連爆の最中にショットで倒したザコは
+    # Hit数に数えないが、その爆風は連爆の一部になり、巻き込んだザコで Hit数が増える（docs/zako_and_blasts.md 3章）。
+    # フィーバー中は 2Hit目から毎Hit、速い攻撃（印付きのノーマル・リバースアタック）を送り、Hit数が大きいほど攻撃のレベル
+    # （体力）が上がる（docs/attacks.md）。12/19 夜の記録では、フィーバー中に前の連爆が続いているうちに次の編隊が出ていた
+    # （3 つの編隊にまたがって 35 Hit になった連爆もあった）。フィーバー中、手順の実行中に 2P の連爆が続いていれば、
+    # BRIDGE_EVERY フレームごとに（最大 BRIDGE_TRIES 回）、手順を続けた場合と、1 匹撃ち（OneShotController。この編隊の
+    # ザコを 1 匹だけ撃ち足す）の候補を、編隊が終わるまで先読みし、Hit数の最大が BRIDGE_MIN 以上増え、被弾せず、
+    # 手順がパーフェクトになるならパーフェクトのままの候補があれば、いちばん Hit数が大きいものに切り替える。
+    # 手順を続けた場合の先読みは、実際と同じくショットの取りやめを入れ、被弾するならその BRIDGE_DODGE_LEAD フレーム前にかわす
+    # （かわす表の候補。最大 BRIDGE_DODGE_HITS 回）。それでも当たるなら比べない（かわさない先読みは手順が実際より悪く見え、
+    # 試験で 2 回パーフェクトを失った）。選んだ候補は、1P が何もしない場合でも同じ条件を満たすかを確かめる（BRIDGE_VERIFY）
+    FEVER_BRIDGE = True
+    BRIDGE_EVERY = 6
+    BRIDGE_TRIES = 10
+    BRIDGE_MIN = 3
+    BRIDGE_MIN_PERFECT = 5     # 手順がパーフェクトになる見込みのときの、Hit数の最大の増え方の下限（先読みが外れるとパーフェクトを失う）
+    BRIDGE_VERIFY = 2          # 1P が何もしない場合でも確かめる候補の数の上限
+    BRIDGE_DODGE_HITS = 2      # 手順を続けた場合の先読みで、かわして避ける被弾の数の上限
+    BRIDGE_DODGE_LEAD = 12     # 被弾するフレームの何フレーム前からかわすか
+    BRIDGE_DODGE_DEFAULT = [(d, k) for k in (8, 16) for d in (4, 8, 2, 1, 6, 10, 5, 9)]
+    BRIDGE_DODGE_CANDS = 8     # 1 つの被弾について試すかわし方の数の上限
+    # 出口撃ち（FEVER_SPAWN。--no-fever-spawn で止める。2026-12-19）: 連爆つなぎ（1 匹撃ち）の候補がないとき、フィーバー中は
+    # パーフェクトをあきらめて、組の出口から出てきたザコをショットで倒す。編隊の組のザコは、組の全員が出口（画面の上の外。
+    # 例: X $D000, Y $B800）に重なって作られ、1 匹ずつ経路へ出ていく（docs/zako_and_blasts.md 付録の「待ち」）。出口そのものは
+    # ショットが届かない（ショットは Y $B250 あたりで消え、自機は X $CFA0 までしか動けない）が、出ていったザコを出口の近くで
+    # 倒すと、爆風が出口に重なっている残りのザコを巻き込み、組が丸ごと連爆に加わる（シミュレーターで確かめた: 20261219_230746 の
+    # 2137 フレーム目からの組（黄 3 匹）を、出てすぐに 2 発で倒すと 3 Hit）。
+    # 自機が動かず撃たない先読みで組のザコの動きと連爆が終わるフレームを調べ（_spawn_tracks）、出ていってショットの届く高さに
+    # 来たところに、連爆が終わる前に当たるように撃つ候補（_spawn_cands。今の高さか、上へ動いて SPAWN_UP_Y で撃つ）を
+    # SPAWN_CANDS 個まで先読みし、続いている連爆に撃ち足し（最初の的）、被弾せず、送る攻撃が
+    # SPAWN_MIN_SENT 以上増え、Hit数の最大が減らないもののうち、送る攻撃がいちばん多いものを選ぶ。続けて次の組も撃つと増えるなら
+    # 加える（的は最大 SPAWN_MAX_TARGETS 個）。1P が何もしない場合でも増えるか、確かめ終わった今の局面からも増えるかを確かめる
+    FEVER_SPAWN = True
+    SPAWN_TOP = 0xB400         # ショットが届く高さの上限（ザコの Y）
+    SPAWN_UP_Y = 0x9000        # 上へ動いて撃つ候補の高さ（ショットが早く届く）
+    SPAWN_MAX_HP = 2           # 体力がこれ以下のザコだけ狙う（空中のショットは 2 発まで）
+    SPAWN_LATER = 4            # 届く高さに来た最初のフレームのほか、その何フレーム後に当てる候補も試すか
+    SPAWN_SLACK = 8            # 先読みした局面から何フレーム後より後に撃ち始めるか（確かめる時間の分。先読み 1 回は数 ms で、
+                               # 1 フレームに 1〜2 回。確かめ終わったときにもう過ぎていれば使わない）
+    SPAWN_CANDS = 6            # 最初の的の候補の数の上限
+    SPAWN_MORE = 3             # 次の的の候補の数の上限
+    SPAWN_MAX_TARGETS = 2      # 的の数の上限
+    SPAWN_GAP = 12             # 次の的は、前の的を撃ち始めてから何フレームより後に撃ち始めるか
+    SPAWN_MIN_SENT = 2         # 送る攻撃の数の増え方の下限
+    # 次の編隊の出口撃ち（FEVER_SPAWN で一緒に止まる。2026-12-20）: フィーバー中に、2P の連爆が続いたまま編隊が終わったら、
+    # 次の編隊の組の出口から出てくるザコを撃ち、前の連爆に次の編隊をつなぐ。編隊が終わってから次の編隊が選ばれてザコが
+    # 出口に作られるまでは約 20 処理（$x502 の終わりの待ち）、連爆は最後の爆風の長さ（約 33 処理）で終わる。ショットが届くまで
+    # 7〜20 処理かかるので、次の編隊が出る前から、その出口の下で撃ち始める必要がある。次の編隊は、その時点でシミュレーターの
+    # 先読みで分かる（乱数を含めて同じに進む。記録 231840 で 22 か所すべて、台本・向き・ザコの出る位置が実際と一致した。
+    # tss_formation_seq の予測も同じ時点で 45 か所すべて当たった）。
+    # 編隊が終わった局面から、自機が動かず撃たない先読みで、次の編隊のザコの動きと連爆が終わるフレームを調べ（_spawn_tracks）、
+    # 連爆が終わる前に当たる候補（_spawn_cands）を先読みし（_chain_sim。1P は何もしない）、続いている連爆に撃ち足し、
+    # 被弾せず、送る攻撃の体力の合計（レベル + 1。レベルは積んだときの Hit数で決まる: attack_level）が、「次の編隊の手順が
+    # パーフェクトになった場合」の見込み（今の連爆から送る分 + 新しい連爆の 2〜n Hit目で送る分。n は次の編隊のザコの数）より
+    # SPAWN_NEXT_MIN_HP 以上大きいもののうち、いちばん大きいものを選ぶ（先読みの終わりまでに倒れなかったザコの分は数えない）。
+    # 次の編隊のザコが出てから SPAWN_NEXT_FEVER_AT 処理後にフィーバーが終わっているなら、使わない（次の編隊のパーフェクトの
+    # 加点の方を取る。記録 232940 の f=81091: 送る攻撃は 3 増えたが、パーフェクトを崩し、ザコを 5 匹逃がした）。
+    # シミュレーターの 1P の動きでも被弾しないか、確かめ終わった今の局面からも同じ条件を満たすかを確かめる。
+    # 選んだら、次の編隊の手順は始めず、的を撃ち終わった後は、撃ったザコが倒れるか、連爆が終わるか、次の編隊が終わるか、
+    # SPAWN_NEXT_HOLD 処理たつまでその場にとどまり（ザコに近づかない向き）、その後はふだんの動きに任せる（とどまったままだと、
+    # 残りのザコを逃がした。2026-12-20 のテスト）。危ないもの（_danger）が近づいたら、このまま DODGE_H フレーム続けても
+    # 当たらないと先読みで分かるときだけ続け（_xs_safe）、そうでなければ、すぐにやめて、ふだんの動きに任せる
+    SPAWN_NEXT_SLACK = 8       # 先読みした局面から何処理後より後に撃ち始めるか（確かめる時間の分）
+    SPAWN_NEXT_FEVER_AT = 60   # 次の編隊のザコが出てからこの処理の数の後もフィーバーが続くときだけ使う
+    SPAWN_NEXT_HOLD = 200      # 的を撃ち終わった後、その場にとどまる処理の数の上限
+    SPAWN_NEXT_MIN_HP = 3      # 送る攻撃の体力の合計が、見込みより少なくともいくつ増えるか
+
+    def _chain_sim(self, s, t, ctl, p1=None, after_over=False):
+        """ctl の操作で動いたときの先読み。dict(over=編隊が終わったフレーム or None, hurt=被弾したか, came, chain=出た数・
+        爆発で倒れた数, peak=2P の連爆の Hit数の最大, sent=送る攻撃の待ち行列に積んだ数, hp=送る攻撃の体力の合計（積んだときの
+        Hit数から attack_level で求める）, shot=1 匹撃ちで倒した時刻)。
+        p1: 1P の入力（None ならシミュレーターの決まり）。after_over: 編隊が終わった局面から、次の編隊が終わるまで先読みする
+        （ザコが一度出るまでは終わりとみなさない）"""
+        ram = s.ram
+        sim = self.plan_sim
+        seen = [not after_over]
+        life0 = ram[LIFE]
+        st = dict(over=None, hurt=False, came=0, chain=0, peak=ram[S2 + 0x8F1], sent=0, wr=ram[S2 + 0xAF1], shot=None,
+                  bridge=0, hist=[ram[S2 + 0x8F1]] * 3, hp=0)
+
+        def inp(i):
+            m = bytes(sim.u.mem_read(0x100000 + S2, 0xAF2))
+            st["peak"] = max(st["peak"], m[0x8F1])
+            k = (m[0xAF1] - st["wr"]) & 31
+            st["sent"] += k
+            st["hp"] += k * (attack_level(m[0x8F1]) + 1)
+            st["wr"] = m[0xAF1]
+            st["came"], st["chain"] = m[0x50E], m[0x50F]
+            if m[0x14] < life0:
+                st["hurt"] = True
+                raise _LureStop()
+            st["hist"].append(m[0x8F1])
+            if st["shot"] is None and getattr(ctl, "killed", getattr(ctl, "done", False)):
+                # ctl は前のフレームの局面で倒れたのを見た。その 1 つ前の局面（倒れる前）の Hit数が 0 でなければ、
+                # 続いている連爆に撃ち足した（連爆がなければ、ショットで倒すと 1 Hit で始まる）
+                st["bridge"] = st["hist"][-3]
+                st["shot"] = t + i - 2            # 1 匹撃ちで撃ったザコが倒れた手順の時刻
+            if m[0x50A] != 0 or not seen[0]:
+                blk = bytes(sim.u.mem_read(0x100000 + P.P2F, 30 * 0x100))
+                live = any(blk[o + 0x28] and blk[o + 0x7B] in (1, 2, 3) for o in range(0, 30 * 0x100, 0x100))
+                if live:
+                    seen[0] = True
+                elif m[0x50A] != 0 and seen[0]:
+                    st["over"] = i - 1
+                    raise _LureStop()
+            return ctl(t + i - 1)
+        try:
+            sim.predict_run(ram, s.regs, self.LURE_CHECK_MAX, p2_input=inp, p1_input=p1)
+        except _LureStop:
+            pass
+        return st
+
+    def _fire_ns(self):
+        """_filter_fire に渡す、今の手順の状態の写し（先読みの中で書き換えても、実際の状態は変わらない）"""
+        import types
+        return types.SimpleNamespace(zorder=list(self.zorder), zorder_seen=set(self.zorder_seen), st_used=set(self.st_used),
+                                     SHOT_CHECK=self.SHOT_CHECK, agent_char=self.agent_char,
+                                     cur_even=getattr(self, "cur_even", False), cur_fever=getattr(self, "cur_fever", False),
+                                     cur_orb=getattr(self, "cur_orb", False),
+                                     log=lambda *a: None)
+
+    def _plan_chain_sim(self, s, key, ctl, entry, t, dodges=(), p1=None):
+        """手順を続けた場合の先読み（_full_check と同じく、ショットの取りやめを入れる）。dodges = [(時刻, 方向, k), ...]:
+        その時刻から k フレーム、その方向へ動く（撃たない）。_chain_sim と同じ dict に、hit_t（被弾した手順の時刻）を足す"""
+        from tss_dodge import clone_controller
+        sim = self.plan_sim
+        c = clone_controller(ctl)
+        c.sim = sim
+        fp = self._fire_ns()
+        ram0 = s.ram
+        life0 = ram0[LIFE]
+        st = dict(over=None, hurt=False, hit_t=None, came=0, chain=0, peak=ram0[S2 + 0x8F1], sent=0, wr=ram0[S2 + 0xAF1])
+
+        def inp(i):
+            tt = t + i - 1
+            m = bytes(sim.u.mem_read(0x100000 + S2, 0xAF2))
+            st["peak"] = max(st["peak"], m[0x8F1])
+            st["sent"] += (m[0xAF1] - st["wr"]) & 31
+            st["wr"] = m[0xAF1]
+            st["came"], st["chain"] = m[0x50E], m[0x50F]
+            if m[0x14] < life0:
+                st["hurt"], st["hit_t"] = True, tt
+                raise _LureStop()
+            ram = bytes(sim.u.mem_read(0x100000, 0x6000))
+            if m[0x50A] != 0 and not any(ram[P.P2F + o + 0x28] and ram[P.P2F + o + 0x7B] in P.ZAKO_KINDS
+                                         for o in range(0, 30 * 0x100, 0x100)):
+                st["over"] = i - 1
+                raise _LureStop()
+            for td, d, k in dodges:
+                if td <= tt < td + k:
+                    return d
+            b_, u_ = plan_bits(c, tt)
+            return PerfectPlayer._filter_fire(fp, b_, u_, key, entry, ram)
+        try:
+            sim.predict_run(ram0, s.regs, self.LURE_CHECK_MAX, p2_input=inp, p1_input=p1)
+        except _LureStop:
+            pass
+        return st
+
+    def _bridge_job(self):
+        """フィーバーの連爆つなぎを確かめる（generator。先読み 1 回ごとに yield）。(column, 説明) か None"""
+        perfect = lambda r: r["over"] is not None and r["came"] > 0 and r["chain"] + 1 == r["came"]
+        # 手順を続けた場合: 実際と同じくショットの取りやめ（_filter_fire）を入れ、被弾するなら、その少し前に
+        # かわす（かわす表の候補。手順の実行中にかわすのと同じ）。かわしても当たるなら比べない
+        s, t, ctl = self.os_ctx
+        key, entry = self.active[0], self.active[1]
+        dodges = []
+        rp = self._plan_chain_sim(s, key, ctl, entry, t)
+        self.os_stats["sims"] += 1
+        yield
+        for _ in range(self.BRIDGE_DODGE_HITS):
+            if not rp["hurt"]:
+                break
+            th = rp["hit_t"]
+            td = max(t, th - self.BRIDGE_DODGE_LEAD)
+            cands = (self.dodge_table.allowed(key, td, entry) if self.dodge_table else []) or self.BRIDGE_DODGE_DEFAULT
+            nxt = None
+            for d, k in cands[:self.BRIDGE_DODGE_CANDS]:
+                r = self._plan_chain_sim(s, key, ctl, entry, t, dodges + [(td, d, k)])
+                self.os_stats["sims"] += 1
+                yield
+                if not r["hurt"] or r["hit_t"] > th + self.BRIDGE_DODGE_LEAD:
+                    nxt = (td, d, k, r)
+                    break
+            if nxt is None:
+                break
+            dodges.append(nxt[:3])
+            rp = nxt[3]
+        if rp["hurt"]:
+            return None      # かわしても当たる: 比べられない
+        need = self.BRIDGE_MIN_PERFECT if perfect(rp) else self.BRIDGE_MIN
+        good = []
+        for col in ([None] + self._os_columns(s))[:self.ONE_SHOT_CANDS]:
+            r = self._chain_sim(s, t, OneShotController(self.plan_sim, col, self.os_lost0))
+            self.os_stats["sims"] += 1
+            yield
+            # 続いている連爆に撃ち足したものだけ（連爆が終わってから撃つ候補は、新しい連爆が送られた攻撃を巻き込む
+            # 見込みで Hit数が大きく見えることがあるが、送られた攻撃の狙いは乱数で決まるので外れやすい）
+            if (r["hurt"] or r["over"] is None or not r["bridge"] or (perfect(rp) and not perfect(r))
+                    or r["peak"] < rp["peak"] + need):
+                continue
+            good.append((r["peak"], r["sent"], col is None, col, r))
+        if not good:
+            if self.FEVER_SPAWN:
+                res = yield from self._spawn_search(s, t, ctl, dodges, rp)
+                if res is not None:
+                    return res
+            return None
+        # 1P が何もしない場合でも確かめる（1P の連爆から送られてくる攻撃は先読みで分からず、それを巻き込んで連爆が続く
+        # 見込みは外れうる。試験で、前の連爆が続く見込みで撃ったが、実際は先に終わり、パーフェクトを失った）
+        idle = lambda _i: 0
+        rq = self._plan_chain_sim(s, key, ctl, entry, t, dodges, p1=idle)
+        self.os_stats["sims"] += 1
+        yield
+        best = None
+        for _pk, _sn, _ch, col, r in sorted(good, key=lambda g: g[:3], reverse=True)[:self.BRIDGE_VERIFY]:
+            r2 = self._chain_sim(s, t, OneShotController(self.plan_sim, col, self.os_lost0), p1=idle)
+            self.os_stats["sims"] += 1
+            yield
+            if (r2["hurt"] or r2["over"] is None or not r2["bridge"] or ((perfect(rp) or perfect(rq)) and not perfect(r2))
+                    or (not rq["hurt"] and r2["peak"] < rq["peak"] + need)):
+                continue
+            best = (col, r)
+            break
+        if best is None:
+            return None
+        col, r = best
+        how = "chase a zako" if col is None else f"wait at X {col:#06x}"
+        return col, (f"fever chain bridge: shoot one zako of this formation into the chain ({how}): top hit count "
+                     f"{rp['peak']} -> {r['peak']}, attacks sent {rp['sent']} -> {r['sent']}"
+                     + (f", shot at t={r['shot']} into the chain at {r['bridge']} hits" if r["shot"] is not None else "")
+                     + (f" (the plan with {len(dodges)} dodges)" if dodges else "")
+                     + (" (still a perfect)" if perfect(r) else ""))
+
+    def _spawn_tracks(self, s, after_over=False):
+        """自機が動かず撃たない場合の先読みで、編隊ザコの動きと、2P の連爆が終わるフレーム（終わらなければ None）。
+        ([[枠, 種類, 体力, 出ていくフレーム, [(フレーム, X, Y), ...]], ...], 連爆が終わるフレーム)。
+        フレームは先読みの入力の番号（1 から）。出ていくフレームは、作られた位置から初めて動いたフレーム。
+        after_over: 編隊が終わった局面から、次の編隊が終わるまで先読みする（ザコが一度出るまでは終わりとみなさない）。
+        3 つ目に dict(made=ザコが初めて出たフレーム, sent=送る攻撃の待ち行列に積んだ数, hp=その体力の合計（attack_level）,
+        peak=Hit数の最大, fever=[各フレームのフィーバー中か]) も返す"""
+        sim = self.plan_sim
+        tr, out, end = {}, [], [None]
+        info = dict(made=None, sent=0, hp=0, peak=s.ram[S2 + 0x8F1], fever=[], wr=s.ram[S2 + 0xAF1])
+
+        def inp(i):
+            m = bytes(sim.u.mem_read(0x100000 + P.P2F, 30 * 0x100))
+            live = set()
+            for k in range(30):
+                o = k * 0x100
+                if m[o + 0x28] and m[o + 0x7B] in P.ZAKO_KINDS:
+                    live.add(k)
+                    y, x = struct.unpack(">HH", m[o:o + 4])
+                    if k not in tr:
+                        tr[k] = [k, m[o + 0x7B], m[o + 0x90], None, []]
+                        out.append(tr[k])
+                    g = tr[k]
+                    if g[3] is None and g[4] and (x, y) != g[4][-1][1:]:
+                        g[3] = i
+                    g[4].append((i, x, y))
+            for k in [k for k in tr if k not in live]:
+                del tr[k]
+            w = bytes(sim.u.mem_read(0x100000 + S2, 0xAF2))
+            if end[0] is None and not w[0x8F1]:
+                end[0] = i
+            info["peak"] = max(info["peak"], w[0x8F1])
+            k = (w[0xAF1] - info["wr"]) & 31
+            info["sent"] += k
+            info["hp"] += k * (attack_level(w[0x8F1]) + 1)
+            info["wr"] = w[0xAF1]
+            info["fever"].append(bool(w[0x251]))
+            if live and info["made"] is None:
+                info["made"] = i
+            if w[0x50A] != 0 and not live and (info["made"] is not None or not after_over):
+                raise _LureStop()
+            return 0
+        try:
+            sim.predict_run(s.ram, s.regs, self.LURE_CHECK_MAX, p2_input=inp, p1_input=lambda _i: 0)
+        except _LureStop:
+            pass
+        return out, end[0], info
+
+    def _spawn_cands(self, tracks, px, py, after, end=None):
+        """出口撃ちの的の候補 [(撃ち始めるフレーム, X, 撃つ数, 撃つ Y or None, 当たるフレーム), ...]（撃ち始めるフレームの早い順）。
+        after: これより後に撃ち始める（自機が今の位置から動く時間も足す）。end: 当たるフレームをこれより前にする（None: 決めない）。
+        体力 SPAWN_MAX_HP 以下の普通の編隊ザコ（泡ザコ・オーブは除く）が、出ていってから、ショットの届く高さ（SPAWN_TOP 以下）に
+        来た最初のフレームと、その SPAWN_LATER フレーム後に当たるように撃つ。X は当たるフレームのザコの X。撃つ高さは、今の高さと、
+        SPAWN_UP_Y（今より上なら。上で撃つとショットが早く届く）"""
+        out = []
+        for gy in (None, self.SPAWN_UP_Y):
+            fy = py if gy is None else gy
+            if gy is not None and gy <= py:
+                continue
+            for _k, kind, hp, leave, pts in tracks:
+                if kind != 1 or hp > self.SPAWN_MAX_HP or leave is None:
+                    continue
+                first = None
+                for i, x, y in pts:
+                    if i < leave or y > self.SPAWN_TOP:
+                        continue
+                    if y < fy + 0x1000 or (end is not None and i > end - 2):
+                        break                   # 自機に近い（もう出口の近くではない）・連爆が終わる
+                    if first is not None and i < first + self.SPAWN_LATER:
+                        continue
+                    f = max(1, -(-(y - 0x300 - fy) // P.SHOT_VY))      # ショットが届くまでのフレーム数（見込み）
+                    tf = i - f
+                    if tf < after + max(abs(x - px), abs(fy - py)) // P.PlanController.SPEED + 1:
+                        continue
+                    if all(abs(tf - c[0]) > 1 or abs(x - c[1]) >= 0x200 or c[3] != gy for c in out):
+                        out.append((tf, x, hp, gy, i))
+                    if first is not None:
+                        break
+                    first = i
+        out.sort(key=lambda c: c[0])
+        return out
+
+    def _spawn_search(self, s, t, ctl, dodges, rp):
+        """出口撃ち（FEVER_SPAWN）の候補を先読みで選ぶ（generator。先読み 1 回ごとに yield）。(的の並び, 説明) か None。
+        的の並びは [(撃ち始めるフレーム, X, 撃つ数, 撃つ Y or None), ...]（フレームは手順の始まりから + PLAN_LEAD）。
+        パーフェクトは求めない。最初の的は、続いている連爆に撃ち足す（bridge）ものに限る"""
+        tracks, end, _info = self._spawn_tracks(s)
+        self.os_stats["sims"] += 1
+        first = self._spawn_cands(tracks, s.x, s.y, self.SPAWN_SLACK, end)[:self.SPAWN_CANDS]
+        if not first:
+            return None             # 連爆が終わる前に当たる候補がない
+        yield
+        px, py = s.x, s.y
+        lost0 = self.os_lost0
+        key = lambda r: (r["sent"], r["peak"])
+
+        def run(tg, s_=s, t_=t, p1=None):
+            return self._chain_sim(s_, t_, SpawnShotController(self.plan_sim, [(t + g[0],) + g[1:] for g in tg], t_, lost0),
+                                   p1=p1)
+
+        def gain(r, base):
+            return (not r["hurt"] and r["over"] is not None and r["sent"] >= base["sent"] + self.SPAWN_MIN_SENT
+                    and r["peak"] >= base["peak"])
+        best = None
+        for c in first:
+            r = run([c[:4]])
+            self.os_stats["sims"] += 1
+            yield
+            if r["bridge"] and gain(r, rp) and (best is None or key(r) > key(best[1])):
+                best = ([c[:4]], r)
+        if best is None:
+            return None
+        # 次の組も撃つ（前の的を撃ち始めてから SPAWN_GAP フレームより後）。送る攻撃・Hit数が増えるなら加える
+        for _ in range(self.SPAWN_MAX_TARGETS - 1):
+            last = best[0][-1]
+            add = None
+            ly = py if last[3] is None else last[3]
+            for c in self._spawn_cands(tracks, last[1], ly, last[0] + self.SPAWN_GAP)[:self.SPAWN_MORE]:
+                tg = best[0] + [c[:4]]
+                r = run(tg)
+                self.os_stats["sims"] += 1
+                yield
+                if (not r["hurt"] and r["over"] is not None and r["bridge"] and key(r) > key(best[1])
+                        and (add is None or key(r) > key(add[1]))):
+                    add = (tg, r)
+            if add is None:
+                break
+            best = add
+        tg, r = best
+        # 1P が何もしない場合でも、送る攻撃が増えるか（1P から送られてくる攻撃を巻き込む見込みに頼らない）
+        idle = lambda _i: 0
+        rq = self._plan_chain_sim(s, self.active[0], ctl, self.active[1], t, dodges, p1=idle)
+        self.os_stats["sims"] += 1
+        yield
+        r2 = run(tg, p1=idle)
+        self.os_stats["sims"] += 1
+        yield
+        if not r2["bridge"] or not gain(r2, rq if not rq["hurt"] else dict(sent=0, peak=0)):
+            return None
+        # 確かめている間にゲームは進んだ: 今の局面からもう一度先読みし、最初の的にまだ間に合い、被弾せず、送る攻撃が増えるか
+        s2, t2, _c = self.os_ctx
+        if t2 + 2 > t + tg[0][0]:
+            return None
+        k0 = (s2.ram[S2 + 0xAF1] - s.ram[S2 + 0xAF1]) & 31      # 確かめている間に送った攻撃
+        r3 = run(tg, s2, t2)
+        self.os_stats["sims"] += 1
+        if r3["hurt"] or r3["over"] is None or r3["sent"] + k0 < rp["sent"] + self.SPAWN_MIN_SENT:
+            return None
+        where = ", ".join(f"X {x:#06x}" + (f" Y {y:#06x}" if y is not None else "") + f" from t={t + a}"
+                          + (f" ({h} shots)" if h > 1 else "") for a, x, h, y in tg)
+        return ([(t + g[0],) + g[1:] for g in tg],
+                f"fever spawn shot (gives up the perfect): shoot {len(tg)} zako just out of the spawn point ({where}): "
+                f"top hit count {rp['peak']} -> {r['peak']}, attacks sent {rp['sent']} -> {r['sent']}"
+                + (f", first kill at t={r['shot']} into the chain at {r['bridge']} hits" if r["shot"] is not None else ""))
+
+    def _xs_job(self):
+        """次の編隊の出口撃ちの候補を先読みで選ぶ（generator。先読み 1 回ごとに yield）。(的の並び, 説明) か None。
+        的の並びのフレームは、編隊が終わった局面（xs_ctx0）からの処理の数 + 1"""
+        s, _L0 = self.xs_ctx0
+        tracks, end, info = self._spawn_tracks(s, after_over=True)
+        self.os_stats["sims"] += 1
+        made = info["made"]
+        if made is None:
+            return None
+        cands = self._spawn_cands(tracks, s.x, s.y, self.SPAWN_NEXT_SLACK, end)[:self.SPAWN_CANDS]
+        if not cands:
+            return None                     # 連爆が終わる前に当たる候補がない
+        yield
+        n = len(tracks)
+        fv = info["fever"]
+        k = made + self.SPAWN_NEXT_FEVER_AT
+        fever_later = fv[min(k, len(fv)) - 1] if fv else False
+        if not fever_later:
+            return None                     # フィーバーがすぐ終わる: 次の編隊はパーフェクト（攻撃の加速）を取る
+        # 次の編隊の手順がパーフェクトになった場合の見込み: 新しい連爆が 1〜n Hit になり、2 Hit目から送る
+        base_sent = info["sent"] + n - 1
+        base_hp = info["hp"] + sum(attack_level(h) + 1 for h in range(2, n + 1))
+        base_peak = max(info["peak"], n)
+        idle = lambda _i: 0
+        key = lambda r: (r["hp"], r["peak"])
+
+        def run(tg, s_=s, t_=0, p1=idle):
+            return self._chain_sim(s_, t_, SpawnShotController(self.plan_sim, tg, t_, None), p1=p1, after_over=True)
+
+        def ok(r, k0=0):
+            return not r["hurt"] and r["bridge"] and r["hp"] + k0 >= base_hp + self.SPAWN_NEXT_MIN_HP
+        best = None
+        for c in cands:
+            r = run([c[:4]])
+            self.os_stats["sims"] += 1
+            yield
+            if ok(r) and (best is None or key(r) > key(best[1])):
+                best = ([c[:4]], r)
+        if best is None:
+            return None
+        for _ in range(self.SPAWN_MAX_TARGETS - 1):
+            last = best[0][-1]
+            ly = s.y if last[3] is None else last[3]
+            add = None
+            for c in self._spawn_cands(tracks, last[1], ly, last[0] + self.SPAWN_GAP)[:self.SPAWN_MORE]:
+                tg = best[0] + [c[:4]]
+                r = run(tg)
+                self.os_stats["sims"] += 1
+                yield
+                if ok(r) and key(r) > key(best[1]) and (add is None or key(r) > key(add[1])):
+                    add = (tg, r)
+            if add is None:
+                break
+            best = add
+        tg, r = best
+        # シミュレーターの 1P の動き（送られてくる攻撃）でも被弾しないか
+        r2 = run(tg, p1=None)
+        self.os_stats["sims"] += 1
+        yield
+        if r2["hurt"]:
+            return None
+        # 確かめている間にゲームは進んだ: 今の局面からもう一度先読みし、最初の的にまだ間に合い、同じ条件を満たすか
+        s2, L2 = self.xs_ctx
+        t2 = (L2 - _L0) & 0xFFFF
+        if t2 + 2 > tg[0][0]:
+            return None
+        k0 = ((s2.ram[S2 + 0xAF1] - s.ram[S2 + 0xAF1]) & 31) * (attack_level(s2.ram[S2 + 0x8F1]) + 1)  # 確かめている間に送った分
+        r3 = run(tg, s2, t2)
+        self.os_stats["sims"] += 1
+        if not ok(r3, k0):
+            return None
+        where = ", ".join(f"X {x:#06x}" + (f" Y {y:#06x}" if y is not None else "") + f" from t={a}"
+                          + (f" ({h} shots)" if h > 1 else "") for a, x, h, y in tg)
+        perf = r["over"] is not None and r["came"] > 0 and r["chain"] + 1 == r["came"]
+        return tg, (f"fever spawn shot into the next formation (the chain is still going at {s.ram[S2 + 0x8F1]} hits; "
+                    f"the next formation comes at t={made}): shoot {len(tg)} zako just out of the spawn point ({where}): "
+                    f"top hit count {base_peak} -> {r['peak']}, attacks sent {base_sent} -> {r['sent']}, their health "
+                    f"{base_hp} -> {r['hp']} (vs. a perfect plan)"
+                    + (f", first kill at t={r['shot']} into the chain at {r['bridge']} hits" if r["shot"] is not None else "")
+                    + (" (the next formation is still a perfect)" if perf else ""))
+
+    def _xs_step(self, s, ram, in_round):
+        """手順を実行していないときに毎フレーム呼ぶ。次の編隊の出口撃ちを確かめ始め・続け、撃っている最中なら入力を返す
+        （それ以外は None）"""
+        L = self._logic(ram, s.frame) if self.LOGIC_TIME else s.frame
+        if self.xs is None and self.xs_job is None:
+            if (not self.xs_tried and in_round and self.plan_sim is not None and s.regs is not None
+                    and ram[S2 + 0x251] and ram[S2 + 0x8F1] and ram[S2 + 0x50A] != 0 and not P.Env.zako(ram)):
+                # フィーバー中に、連爆が続いたまま編隊が終わった
+                self.xs_tried = True
+                self.xs_ctx0 = self.xs_ctx = (s, L)
+                self.xs_life = ram[LIFE]
+                self.xs_job = self._xs_job()
+                self.os_stats["next_checked"] += 1
+            return None
+        if not in_round or ram[LIFE] < self.xs_life or (self.xs is not None and self._danger(s)
+                                                         and not self._xs_safe(s, ram)):
+            if self.xs is not None:
+                o = self._danger_obj(s)
+                self.log(f"[perfect] spawn shot into the next formation stopped: "
+                         + (f"danger (kind {o.kind})" if o is not None else "hit or the round is over"))
+            self.xs, self.xs_job = None, None
+            return None
+        if self.xs_job is not None:
+            self.xs_ctx = (s, L)
+            g, done = self._run_job(self.xs_job)
+            if done:
+                self.xs_job = None
+            if g:
+                tg, msg = g
+                self.xs = dict(ctl=SpawnShotController(self.shim, tg, 0, None), L0=self.xs_ctx0[1], prev=None, bits=None,
+                               done_t=None, started=False)
+                self.os_stats["next_spawned"] += 1
+                self.log(f"[perfect] f={s.frame} {msg}")
+            if self.xs is None:
+                return None
+        x = self.xs
+        t = (L - x["L0"]) & 0xFFFF
+        if self.LOGIC_TIME and t == x["prev"] and x["bits"] is not None:
+            return x["bits"]                # 処理落ちでゲームが進まなかった: 前の入力のまま
+        c = x["ctl"]
+        if c.done:
+            if x["done_t"] is None:
+                x["done_t"] = t
+            over = x["started"] and ram[S2 + 0x50A] != 0 and not P.Env.zako(ram)
+            if c.killed or not ram[S2 + 0x8F1] or over or t - x["done_t"] > self.SPAWN_NEXT_HOLD:
+                self.log(f"[perfect] f={s.frame} spawn shot into the next formation done (t={t}, hits {ram[S2 + 0x8F1]}, "
+                         f"{ram[S2 + 0x50F]} of {ram[S2 + 0x50E]} by explosion so far)")
+                self.xs = None
+                return None
+        c.frame = t
+        bits = c(t + 1)
+        x["prev"], x["bits"] = t, bits
+        return bits
+
+    def _xs_safe(self, s, ram):
+        """危ない物体が近いとき、次の編隊の出口撃ちをこのまま DODGE_H フレーム続けても当たらないか（手順の "continue" と同じ
+        確かめ方。確かめたら 3 処理の間は確かめ直さない）"""
+        x = self.xs
+        L = self._logic(ram, s.frame) if self.LOGIC_TIME else s.frame
+        t = (L - x["L0"]) & 0xFFFF
+        if t <= x.get("safe_until", -1):
+            return True
+        if self.evaluator is None or self.plan_sim is None or s.regs is None:
+            return False
+        try:
+            seq = self._plan_inputs(s, x["ctl"], t, self.DODGE_H)
+            ev = self._eval_dodges(s, [[seq]])[0]
+        except Exception as e:
+            self.log(f"[perfect] spawn shot into the next formation: prediction failed ({e})")
+            return False
+        if ev is None or ev[6] <= self.DODGE_H or (self.CONTINUE_MARGIN and ev[1] <= self.CONTINUE_GAP):
+            return False
+        x["safe_until"] = t + 3
+        if not x.get("safe_logged"):
+            x["safe_logged"] = True
+            self.log(f"[perfect] f={s.frame} spawn shot into the next formation: danger nearby, but predicted safe: continue")
+        return True
+
+    def _run_job(self, job):
+        """先読みの job を、目安の時間（FRAME_SOFT）まで進める（先読みは少なくとも 1 回）。(結果, 終わったか)"""
+        try:
+            while True:
+                next(job)
+                if self._soft_left() <= 0:
+                    return None, False
+        except StopIteration as e:
+            return e.value, True
+        except Exception as e:
+            self.log(f"[perfect] spawn shot check failed ({e})")
+            return None, True
+
+    def _run_os_job(self):
+        """os_job を、目安の時間（FRAME_SOFT）まで進める（先読みは少なくとも 1 回）。(結果, 終わったか)"""
+        try:
+            while True:
+                next(self.os_job)
+                if self._soft_left() <= 0:
+                    return None, False
+        except StopIteration as e:
+            return e.value, True
+        except Exception as e:
+            self.log(f"[perfect] one-shot check failed ({e})")
+            return None, True
+
+    def _os_columns(self, s):
+        """1 匹撃ちで待つ X の候補（ザコの今の X。自機に近い順、8 ドット以上離れたもの）"""
+        x0, x1 = P.PlanController.FIELD[:2]
+        o = [min(max(z[1], x0), x1) for z in P.Env.zako(s.ram)]
+        o.sort(key=lambda x: abs(x - s.x))
+        out = []
+        for x in o:
+            if all(abs(x - y) >= 8 * DOT for y in out):
+                out.append(x)
+        return out
 
     # 起爆の締め切り（DET_DEADLINE。--no-det-deadline で止める。2026-12-19）: 手順をシミュレーターで実行したときの起爆の時刻
     # （ライブラリの "det_at"。tss_shot_targets.py det）に DET_GRACE を足しても、最初のザコがまだ消えていなければ、手順は崩れている

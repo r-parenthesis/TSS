@@ -2310,3 +2310,68 @@ Computing the guess takes 0.05-0.07 ms on average while a plan runs, and 0.004 m
 
 - It took 3-5 ms per frame in the dangerous cases.
 - In the MAME smoke run (still running), the `[freeze]` lines show the agent switching moves. No errors so far.
+
+## One-shot, Fever chain bridge and spawn shot (`ONE_SHOT`, `FEVER_BRIDGE`, `FEVER_SPAWN`, 2026-12-19 to 20)
+
+All three are in `PerfectPlayer` (`tss_perfect_play.py`) and on by default. Turn them off with `--no-one-shot`, `--no-fever-bridge` and `--no-fever-spawn`.
+At the end of a match, the `[agent] one-shot check: …` line shows how often each was checked and used.
+
+**One-shot (`ONE_SHOT`, `OneShotController`)**
+- A perfect needs "blast kills + 1 = zako that came". When blasts of the previous formation are still on the field and take this whole formation, there is no perfect (11 times in five records of 12/19).
+- While a plan runs, before its detonation, check when a blast is on the field or the blast kills go up.
+  - Look ahead with one-shot candidates (chase a target zako, or wait at an X on the zako's way; at most `ONE_SHOT_CANDS`) until the formation ends.
+  - Switch only when a candidate ends in a perfect and the plan would not.
+- Fire only while fewer shots are in the air than the target's health. Once one zako is lost outside the chain, stop firing.
+- Test (8 cases that happened while a plan ran): perfects neither went up nor down. Where the record had the whole formation taken by blasts, the blasts sat where the zako come in (top of the screen), and no candidate's shot got there in time.
+
+**Fever chain bridge (`FEVER_BRIDGE`)**
+- A zako killed by a shot during a chain does not count as a hit. But its blast joins the chain, and zako it catches add hits (`docs/zako_and_blasts.md`, chapter 3).
+- In a Fever, every hit from the 2nd sends a fast attack. Its level is set by the hit count when sent (2-5: 1, 6-10: 2, 11-15: 3, 16 or more: 4; health is level + 1; `attack_level`).
+- In a Fever, while a plan runs and the 2P chain is going, check every `BRIDGE_EVERY` frames (at most `BRIDGE_TRIES` times).
+  - Look ahead, until the formation ends, with the plan and with candidates that shoot one more zako of this formation.
+  - Switch to a candidate that is not hit and raises the top hit count by `BRIDGE_MIN` or more (`BRIDGE_MIN_PERFECT`, and still a perfect, when the plan is expected to be a perfect).
+- The look-ahead of the plan matches the real plan run.
+  - It cancels shots the same way (`_filter_fire`).
+  - If it gets hit, it dodges `BRIDGE_DODGE_LEAD` frames before, with candidates from the dodge table. If it is still hit, no comparison is made.
+  - Only candidates that shoot into the running chain are used, and they must meet the same conditions with 1P idle (`BRIDGE_VERIFY`).
+- Test (34 Fever scenes × 2): attacks sent 522 → 542, perfects 40 → 41, no damage.
+
+**Spawn shot (`FEVER_SPAWN`, `SpawnShotController`)**
+- All zako of a formation group are made on top of each other at the spawn point (outside the top of the screen, e.g. X $D000, Y $B800) and leave onto their path one at a time.
+- Shots cannot reach the spawn point itself (shots vanish around Y $B250, and the player can only go to X $CFA0).
+- But killing a zako that has just left, near the spawn point, makes its blast catch the rest still there, and the whole group joins the chain (the three yellow zako from frame 2137 of 20261219_230746: two shots right after they come out give 3 hits).
+- During a spawn shot, no perfect is wanted. Shots are not cancelled by `_filter_fire` (to move as in the look-ahead).
+- There are two uses.
+
+*Spawn shot within a formation* (`_spawn_search`, when there is no chain-bridge candidate)
+- Find the group's zako movement and the chain end frame with a look-ahead where the player does not move or fire (`_spawn_tracks`).
+- Make candidates that hit a zako when it reaches shot height, before the chain ends (`_spawn_cands`; from the current height, or after moving up to `SPAWN_UP_Y`).
+- Among those that shoot into the running chain, are not hit, send `SPAWN_MIN_SENT` or more attacks than the plan, and do not lower the top hit count, pick the one that sends the most (at most `SPAWN_MAX_TARGETS` targets).
+- In the 34 test scenes it was never picked. The chain usually ended 3-12 frames after the check, and the plan keeps the chain going anyway.
+
+*Spawn shot into the next formation* (`_xs_job`, `_xs_step`, 2026-12-20)
+- Checked in a Fever when a formation ends with the 2P chain still going.
+- After a formation ends, the next formation's zako are made at the spawn point about 20 logic frames later, and the chain lasts until the last blast is gone (about 33 logic frames). Shots take 7-20 logic frames to get there, so firing starts under that spawn point before the next formation comes out.
+- The next formation's script, direction and spawn positions are known from the simulator look-ahead at formation over (all 22 places matched in record 231840; during slowdown the game logic advances only every other frame, so compare in logic frames).
+- How it picks:
+  1. From the state at formation over, find the next formation's zako movement and the chain end frame with a look-ahead where the player does not move or fire.
+  2. Try candidates that hit before the chain ends, in look-aheads with 1P idle (`_chain_sim(after_over=True)`).
+  3. Among those that shoot into the running chain and are not hit, pick the one with the largest total health of attacks sent, if it beats the estimate "if the next formation's plan is a perfect" (what the current chain sends + what the new chain sends at hits 2-n) by `SPAWN_NEXT_MIN_HP` or more.
+  4. Check that it is not hit with the simulator's 1P either, and that the state now, after the checks, still meets the same conditions.
+- Attacks are compared by total health, not count. Bridging sends at high hit counts, so even a few fewer attacks can be much tougher in total.
+- Not used when the Fever is over `SPAWN_NEXT_FEVER_AT` logic frames after the next formation's zako appear (take the next formation's perfect bonus instead).
+- Once picked, the next formation's plan is not started (survey outcome "skip"). After shooting, wait in place until the shot zako dies, then leave it to normal play.
+- When something dangerous comes near, continue only when a look-ahead says `DODGE_H` more frames are not hit (`_xs_safe`); otherwise stop at once.
+- Test: 55 places with "in a Fever, chain going, formation over" in three records, each run freely for 400 frames (sent attacks not removed).
+  - Used at 2 places, no damage.
+
+| Scene | Not used (top hits / attacks sent / total health) | Used |
+|---|---|---|
+| 230746 f=13844 | 18 / 13 / 44 | 18 / 15 / 52 |
+| 231840 f=63194 | 15 / 17 / 53 | 21 / 19 / 73 |
+
+**Test note (`tss_perfect.Env.step`)**
+- With `QUIET_P1 = True`, `Env.step` removes attacks sent to 2P every frame (for building plans).
+- Tests that run the agent freely in the simulator from record scenes with it have no attacks from 1P. Chains also get shorter than real, since they cannot catch sent attacks.
+- The tests of the spawn shot into the next formation used `QUIET_P1 = False`. The earlier tests of one-shot, chain bridge and the spawn shot within a formation were made with attacks removed.
+- The agent itself does not use `Env.step`, so real matches are not affected.

@@ -40,6 +40,12 @@ import tss_attack_formula as AF
 from tss_start_survey import StartSurvey
 
 
+def attack_level(hits):
+    """Level of an attack the chain sends (docs/zako_and_blasts.md. Hits 2-5: 1, 6-10: 2, 11-15: 3, 16 or more: 4).
+    Its health is the level + 1"""
+    return 1 if hits <= 5 else (2 if hits <= 10 else (3 if hits <= 15 else 4))
+
+
 class RamShim:
     """Controllers read and write memory with sim.u.mem_read / mem_write. This replaces that with the RAM received from MAME"""
 
@@ -89,6 +95,122 @@ class LureController:
 
 class _LureStop(Exception):
     pass
+
+
+class OneShotController(P.PlanController):
+    """Control for the one-shot move (ONE_SHOT): shoot exactly one zako of the formation. Pick one target (low health,
+    and near the spot a shot fired now would meet it) and keep it until it dies or leaves. Move under it and fire only
+    while fewer shots are in the air than its health (at most 2). With health 1 only one shot is in the air, so a second
+    zako is never shot. Once a zako is lost outside the chain (came - blast kills - alive goes up: done), stop firing and
+    stay put, moving away from zako. With column, pick no target: move to that X, stay there, and fire when a shot fired
+    now would hit a zako (zako coming in fast on a slant cannot be chased, so wait on their way).
+    Reads with sim.u.mem_read (RamShim in a real match, the simulator in a look-ahead)"""
+    AIM_TOL = 0x180
+
+    def __init__(self, sim, column=None, lost0=0):
+        super().__init__(sim, [], None, avoid=True)
+        self.column, self.lost0, self.done, self.fired, self.target = column, lost0, False, 0, None
+
+    def __call__(self, _t):
+        self.frame += 1
+        t = self.frame
+        came, chain = bytes(self.sim.u.mem_read(0x100000 + S2 + 0x50E, 2))
+        blk = bytes(self.sim.u.mem_read(0x100000 + P.P2F, 30 * 0x100))
+        zs = {}
+        for k in range(30):
+            o = k * 0x100
+            if blk[o + 0x28] and blk[o + 0x7B] in P.ZAKO_KINDS:
+                y, x = struct.unpack(">HH", blk[o:o + 4])
+                vx, vy = struct.unpack(">hh", blk[o + 0x68:o + 0x6C])
+                zs[k] = (x, y, vx, vy, blk[o + 0x90])
+        if came - chain - len(zs) > self.lost0:
+            self.done = True
+        py, px = struct.unpack(">HH", bytes(self.sim.u.mem_read(0x105900, 4)))
+        if self.done or not zs:
+            self.prev_fire = False
+            return self._move_bits(t, px, py, px, py)
+        aim = {}
+        for k, (zx, zy, vx, vy, hp) in zs.items():
+            kf = P.TimedController._flight(None, py, zy, vy)
+            if kf is not None:
+                aim[k] = zx + vx * kf
+        fly = sum(1 for a in P.SHOT_OBJS if self.sim.u.mem_read(a + 0x28, 1)[0])
+        if self.column is not None:
+            bits = self._move_bits(t, px, py, self.column, None)
+            if not self.prev_fire and any(abs(gx - px) <= self.AIM_TOL and fly < min(2, max(1, zs[k][4]))
+                                          for k, gx in aim.items()):
+                bits |= 16
+                self.fired += 1
+            self.prev_fire = bool(bits & 16)
+            return bits
+        if self.target not in aim:
+            self.target = min(aim, key=lambda k: (max(1, zs[k][4]), abs(aim[k] - px))) if aim else None
+        if self.target is None:
+            zx, zy = min(((z[0], z[1]) for z in zs.values()), key=lambda z: abs(z[0] - px))
+            self.prev_fire = False
+            return self._move_bits(t, px, py, zx, max(0x5000, zy - 0x1000))
+        gx = aim[self.target]
+        bits = self._move_bits(t, px, py, gx, None)
+        if abs(gx - px) <= self.AIM_TOL and fly < min(2, max(1, zs[self.target][4])) and not self.prev_fire:
+            bits |= 16
+            self.fired += 1
+        self.prev_fire = bool(bits & 16)
+        return bits
+
+
+class SpawnShotController(P.PlanController):
+    """Control for the spawn shot (FEVER_SPAWN). All zako of a formation group are made on top of each other at the spawn
+    point (outside the top of the screen) and leave onto their path one at a time. Killing one that has just left, near
+    the spawn point, lets its blast catch the rest still waiting there.
+    targets = [(frame to start firing, X to fire at, shots, Y to fire at or None), ...] (frames since the plan start +
+    PLAN_LEAD, the same count as plan_bits; with Y None, do not move up or down). In order: move to the spot, and from the
+    start frame fire the given number of shots while the X is lined
+    up and fewer than 2 shots are in the air (give up when still not fired LATE frames later). When all are through
+    (done), stop firing and stay put, moving away from zako.
+    killed: a zako was lost outside the chain (came - blast kills - alive went up: it was shot). With lost0 None, the
+    value at the first state is the base; once the next formation starts, 0 is the base.
+    Reads with sim.u.mem_read (RamShim in a real match, the simulator in a look-ahead)"""
+    AIM_TOL = 0x180
+    LATE = 4
+
+    def __init__(self, sim, targets, frame0=0, lost0=0):
+        super().__init__(sim, [], None, frame0=frame0, avoid=True)
+        self.targets, self.lost0 = [tuple(g) for g in targets], lost0
+        self.k, self.n, self.done, self.killed, self.fired, self.came_last = 0, 0, False, False, 0, 0
+
+    def __call__(self, _t):
+        self.frame += 1
+        t = self.frame
+        came, chain = bytes(self.sim.u.mem_read(0x100000 + S2 + 0x50E, 2))
+        blk = bytes(self.sim.u.mem_read(0x100000 + P.P2F, 30 * 0x100))
+        alive = sum(1 for o in range(0, 30 * 0x100, 0x100) if blk[o + 0x28] and blk[o + 0x7B] in P.ZAKO_KINDS)
+        if self.lost0 is None:
+            self.lost0 = came - chain - alive       # the value at the first state is the base
+        elif came < self.came_last:
+            self.lost0 = 0              # the next formation started (came and blast kills went back to 0)
+        self.came_last = came
+        if came - chain - alive > self.lost0:
+            self.killed = True
+        py, px = struct.unpack(">HH", bytes(self.sim.u.mem_read(0x105900, 4)))
+        while self.k < len(self.targets):
+            tf, _x, hp, _y = self.targets[self.k]
+            if self.n >= hp or t > tf + self.LATE + 2 * (hp - 1):
+                self.k, self.n = self.k + 1, 0
+                continue
+            break
+        if self.k >= len(self.targets):
+            self.done = True
+            self.prev_fire = False
+            return self._move_bits(t, px, py, px, py)
+        tf, gx, hp, gy = self.targets[self.k]
+        bits = self._move_bits(t, px, py, gx, gy)
+        fly = sum(1 for a in P.SHOT_OBJS if self.sim.u.mem_read(a + 0x28, 1)[0])
+        if t >= tf and abs(gx - px) <= self.AIM_TOL and fly < 2 and not self.prev_fire:
+            bits |= 16
+            self.n += 1
+            self.fired += 1
+        self.prev_fire = bool(bits & 16)
+        return bits
 
 
 class EvadeController(P.PlanController):
@@ -428,6 +550,10 @@ class PerfectPlayer:
         self.det_extra = 0       # detonation deadline (DET_DEADLINE): delay the deadline by as much as rescues delayed the shots
         self.det_why = None
         self.det_stats = {"aborted": 0}
+        self.os_stats = {"checked": 0, "switched": 0, "kept": 0, "sims": 0, "bridge_checked": 0, "bridged": 0, "spawned": 0,
+                         "next_checked": 0, "next_spawned": 0}
+        # spawn shot into the next formation (SPAWN_NEXT): state, look-ahead job, its (state, logic time), at formation over
+        self.xs, self.xs_job, self.xs_ctx, self.xs_ctx0, self.xs_tried = None, None, None, None, False
         # dodge and return to the plan (--dodge; tss_dodge.py)
         self.dodge_table = None  # tss_dodge.DodgeTable (times and directions allowed for dodging, per plan)
         self.evaluator = None    # (state, [input sequences]) -> lookahead results (tss_p2_agent.Agent.evaluate_plans; with --rom)
@@ -735,6 +861,8 @@ class PerfectPlayer:
         self.last_lives = (ram[LIFE1], ram[LIFE])
         self.lure, self.lure_next, self.lure_tries = None, 0, 0
         self.lure_job, self.lure_ctx = None, None
+        self.oneshot, self.os_next, self.os_tries, self.os_job, self.os_ctx = None, 0, 0, None, None
+        self.br_tries, self.os_mode, self.os_lost0 = 0, None, 0
         self.lure_wait, self.lure_wait_plan = None, None
         self.dodging, self.n_dodges, self.safe_until, self.dodge_log = None, 0, -1, None
         self.aim_checked, self.pre_dodge = set(), None
@@ -915,7 +1043,53 @@ class PerfectPlayer:
                     # shorten the end wait (hundreds of frames) so the game chooses the next formation at once (= judges the perfect and adds the bonus)
                     self.shim.u.mem_write(0x100000 + S2 + 0x502, b"\0\x08")
             else:
-                if (self.lure is None and self.lure_job is None and self.LURE and not self.demo and self.plan_sim is not None
+                # Check the one-shot move and the fever chain bridge (one look-ahead per step; past the soft time
+                # (FRAME_SOFT), go on next frame).
+                #   Chain bridge: in a fever, while the 2P chain (hit count $D8F1) goes on, shoot one zako of this
+                #     formation into it (detonate while the previous formation's chain is still alive, or stretch a chain
+                #     that is about to stop)
+                #   One-shot: before the detonation, blasts are on the field, or a chain or blast left on the field
+                #     started taking this formation's zako (none lost outside the chain yet): if the whole formation dies by
+                #     blasts, it is no perfect
+                lost_now = ram[S2 + 0x50E] - ram[S2 + 0x50F] - len(P.Env.zako(ram))
+                if (self.oneshot is None and self.lure is None and self.lure_job is None and self.os_job is None
+                        and not self.demo and self.plan_sim is not None and s.regs is not None and t >= self.os_next
+                        and self.parse_key(key, self.lib["speed"])[0] not in self.STAR_FORMS):
+                    mode = None
+                    if (self.FEVER_BRIDGE and ram[S2 + 0x251] and ram[S2 + 0x8F1] and lost_now <= 1
+                            and self.br_tries < self.BRIDGE_TRIES and not self._shots_up(ram)):
+                        mode = "bridge"
+                        self.br_tries += 1
+                        self.os_stats["bridge_checked"] += 1
+                    elif (self.ONE_SHOT and lost_now == 0 and self.os_tries < self.ONE_SHOT_TRIES
+                            and (ram[S2 + 0x50F] > 0 or self._blasts(ram))):
+                        mode = "perfect"
+                        self.os_tries += 1
+                        self.os_stats["checked"] += 1
+                    if mode is not None:
+                        self.os_mode, self.os_lost0 = mode, lost_now
+                        self.os_ctx = (s, t, ctl)
+                        self.os_job = self._bridge_job() if mode == "bridge" else self._one_shot_job()
+                if self.os_job is not None and lost_now != self.os_lost0:
+                    self.os_job = None              # a zako was lost outside the chain meanwhile (the plan's detonation etc.)
+                if self.os_job is not None:
+                    self.os_ctx = (s, t, ctl)
+                    g, done = self._run_os_job()
+                    if done:
+                        self.os_job = None
+                        self.os_next = t + (self.BRIDGE_EVERY if self.os_mode == "bridge" else self.ONE_SHOT_EVERY)
+                    if g and self.os_mode == "bridge" and self._shots_up(ram):
+                        g = None            # the plan fired while checking (could shoot a second zako): do not switch
+                    if g:
+                        if isinstance(g[0], list):
+                            self.oneshot = SpawnShotController(self.shim, g[0], t, self.os_lost0)
+                            self.os_stats["spawned"] += 1
+                        else:
+                            self.oneshot = OneShotController(self.shim, g[0], self.os_lost0)
+                            self.os_stats["bridged" if self.os_mode == "bridge" else "switched"] += 1
+                        self.log(f"[perfect] formation {key}: t={t} {g[1]}")
+                if ((self.oneshot is None or self.oneshot.done) and self.os_job is None and self.lure is None
+                        and self.lure_job is None and self.LURE and not self.demo and self.plan_sim is not None
                         and s.regs is not None and t >= self.lure_next and self.lure_tries < self.LURE_TRIES
                         and ram[S2 + 0x50F] > 0 and ram[S2 + 0x50A] != 0):
                     # the chain has started and all zako have appeared: look ahead whether moving to the edge without firing
@@ -939,6 +1113,8 @@ class PerfectPlayer:
                                  f"({goal[0]:#06x},{goal[1]:#06x}) to lure the attacks to the edge"
                                  + (f"; leave at t={leave} for the next formation {nw[2]} waiting position ({nw[0]:#06x},{nw[1]:#06x})"
                                     if nw else ""))
+                if self.oneshot is not None:
+                    ctl = self.oneshot
                 if self.lure is not None:
                     ctl = self.lure             # from here, treat the move to the edge as the rest of the plan (danger checks and dodging use it too)
                 if (self.dodging is not None and self.MOVE_RECHECK and not self.demo
@@ -1052,7 +1228,11 @@ class PerfectPlayer:
                 if self.LOGIC_TIME and t == self.prev_t and self.prev_bits is not None:
                     return self.prev_bits    # the game did not advance due to slowdown: do not advance the plan, keep the previous input
                 b_, u_ = plan_bits(ctl, t)    # even if frames are skipped, align to the frames since the formation start
-                bits = self._filter_fire(b_, u_, key, entry, ram)
+                if ctl is self.oneshot:
+                    # one-shot and spawn shots have nothing to do with the plan's shot targets: do not skip them (as in the look-ahead)
+                    bits = self._filter_fire(b_ & ~16, u_, key, entry, ram) | (b_ & 16)
+                else:
+                    bits = self._filter_fire(b_, u_, key, entry, ram)
                 self.prev_t, self.prev_bits = t, bits
                 return bits
             if self.demo:
@@ -1145,6 +1325,8 @@ class PerfectPlayer:
             # player one frame behind (2026-12-04)
             return self._pre_start(entry)
 
+        # spawn shot into the next formation (FEVER_SPAWN; see SPAWN_NEXT)
+        xb = self._xs_step(s, ram, in_round) if self.FEVER_SPAWN and not self.demo else None
         # Normal: detect formation starts. When the game chooses the next formation it sets state 2 ($02AE98), and on the next frame loads the script and
         # sets state 0 ($02AF42). Scripts with initial wait 0 (70% of all) also spawn the first group within the loading frame, so
         # the state where the script position is "start + 2" is never seen. So "the frame state 2 ended" is the start, and
@@ -1155,8 +1337,22 @@ class PerfectPlayer:
         # whose first group is empty, $x50D stays 0 in the loaded state, so decide by the script's first wait (2026-12-04)
         started = (in_round and prev_st == 2 and self.prev_st != 2 and sc < len(self.ptrs))
         self.prev_ptr = ptr
+        if started:
+            self.xs_tried = False
+            if self.xs_job is not None:
+                self.xs_job = None          # the next formation started before the check finished: do not use it
+            if self.xs is not None:
+                # in the middle of a spawn shot: do not start this formation's plan (no perfect wanted)
+                self.xs["started"] = True
+                self.survey.start(s.frame, sc, d, ram[SPEED], s.x, s.y)
+                self.log(f"[perfect] formation {sc}/{d}: spawn shot from the previous formation's end in progress (no plan)")
+                self.survey.end("skip", "spawn shot")
+                if self.seq is not None:
+                    self.started_n = len(self.seq.spawns[1])
+                self.prep_last = None
+                return xb
         if not started:
-            return None
+            return xb
         self.survey.start(s.frame, sc, d, ram[SPEED], s.x, s.y)
         if getattr(self, "charge_hold", False):
             # while A is held for a charged shot (tss_charge.ChargeEX), and shortly before it, do not start a plan
@@ -1870,7 +2066,8 @@ class PerfectPlayer:
         if self.pre_dodge is not None and tn >= self.pre_dodge[0]:
             return self.pre_dodge[1]
         from tss_dodge import clone_controller
-        c = clone_controller(self.lure if self.lure is not None else self.active[2])
+        c = clone_controller(self.lure if self.lure is not None else
+                             self.oneshot if getattr(self, "oneshot", None) is not None else self.active[2])
         ram0 = self.shim.ram
         if bits and bits & 0x0F and ram0 is not None and len(ram0) >= 0x10000:
             v = self.cur_speed(ram0)
@@ -2701,11 +2898,7 @@ class PerfectPlayer:
             e2 = shift_shot_targets(entry, c, t, self.st_used, ids, delta, shot_char(self))
             if not shift_shots(c, ids, delta, t):
                 return None
-        fp = types.SimpleNamespace(zorder=list(self.zorder), zorder_seen=set(self.zorder_seen), st_used=set(self.st_used),
-                                   SHOT_CHECK=self.SHOT_CHECK, agent_char=self.agent_char,
-                                   cur_even=getattr(self, "cur_even", False), cur_fever=getattr(self, "cur_fever", False),
-                                   cur_orb=getattr(self, "cur_orb", False),
-                                   log=lambda *a: None)
+        fp = self._fire_ns()
         life0 = s.ram[LIFE]
         st = {"res": None, "prev": None, "chain": None, "lost": 0}
         out = []
@@ -2976,6 +3169,663 @@ class PerfectPlayer:
     FAIL_CHECK = True
     CHAIN_GAP = 45             # after detonation, if no zako is destroyed by the chain for this many frames, the chain is considered over
                                # (a blast appears 8 frames after destruction and lasts about 29 frames)
+
+    # One-shot move (ONE_SHOT; --no-one-shot turns it off; 2026-12-19): a perfect needs blast kills + 1 = zako that came, so
+    # when a chain or blast left over from the previous formation takes this whole formation by blasts, it is no perfect
+    # (11 times in the five 12/19 records; all 6 at night were during a plan). During a plan, before the detonation, while a
+    # blast is on the field or blast kills went up, every ONE_SHOT_EVERY frames (at most ONE_SHOT_TRIES times) look ahead
+    # with the one-shot move (OneShotController) to the end of the formation; switch to it if that ends in a perfect and
+    # going on with the plan does not (after the shot, the move to the edge (LURE) may still be used)
+    ONE_SHOT = True
+    ONE_SHOT_EVERY = 4
+    ONE_SHOT_TRIES = 6
+
+    @staticmethod
+    def _shots_up(ram):
+        """Whether a 2P shot is in the air"""
+        return any(ram[a - 0x100000 + 0x28] for a in P.SHOT_OBJS)
+
+    @staticmethod
+    def _blasts(ram):
+        """Whether a blast (kind 0 object) is on the 2P field"""
+        return any(ram[P.P2F + k * 0x100 + 0x28] and ram[P.P2F + k * 0x100 + 0x7B] == 0 for k in range(30))
+
+    ONE_SHOT_CANDS = 6
+
+    def _one_shot_job(self):
+        """Check whether to switch to the one-shot move (generator; yields after each look-ahead). Takes the state, time and
+        plan control from self.os_ctx = (s, t, ctl) each time. First look ahead with the one-shot candidates (chase a zako,
+        or wait at an X on the zako's way; at most ONE_SHOT_CANDS), and if one ends in a perfect, also with the plan.
+        (column, description) to switch, None to keep the plan"""
+        ok = lambda r: r[0] is not None and not r[1] and r[2][0] > 0 and r[2][1] + 1 == r[2][0]
+        s, t, _ = self.os_ctx
+        found = None
+        for col in ([None] + self._os_columns(s))[:self.ONE_SHOT_CANDS]:
+            s, t, _ = self.os_ctx
+            r = self._lure_sim(s, t, OneShotController(self.plan_sim, col))
+            self.os_stats["sims"] += 1
+            yield
+            if ok(r):
+                found = (col, r)
+                break
+        if found is None:
+            return None
+        from tss_dodge import clone_controller
+        s, t, ctl = self.os_ctx
+        c = clone_controller(ctl)
+        c.sim = self.plan_sim
+        ra = self._lure_sim(s, t, lambda tt: plan_bits(c, tt)[0])
+        self.os_stats["sims"] += 1
+        if ok(ra):
+            self.os_stats["kept"] += 1
+            return None
+        col, rb = found
+        pa = (f"{ra[2][1]} of {ra[2][0]} by explosion" if ra[2] else "not over") + (", hit" if ra[1] else "")
+        how = "chase a zako" if col is None else f"wait at X {col:#06x}"
+        return col, (f"a chain or blast left on the field is taking this formation before the detonation; the plan would "
+                     f"end with {pa}: shoot just one zako instead ({how}; perfect predicted, "
+                     f"{rb[2][1]} of {rb[2][0]} by explosion)")
+
+    # Fever chain bridge (FEVER_BRIDGE; --no-fever-bridge turns it off; 2026-12-19): a zako shot during a chain adds no
+    # hit, but its blast joins the chain and the zako it catches add hits (docs/zako_and_blasts.md ch. 3). In a fever,
+    # every hit from the 2nd sends a fast attack (flagged normal/reverse attack), and a higher hit count gives a higher
+    # level (health) (docs/attacks.md). In the 12/19 night records, the next formation often came while the previous
+    # chain in a fever was still alive (one chain spanned three formations for 35 hits). In a fever, while a plan runs
+    # and the 2P chain goes on, every BRIDGE_EVERY frames (at most BRIDGE_TRIES times) look ahead to the end of the
+    # formation with the plan and with the one-shot candidates (OneShotController: shoot one more zako of this
+    # formation); switch to the one with the most hits if it raises the top hit count by BRIDGE_MIN or more, is not hit,
+    # and stays a perfect when the plan would be one. The plan look-ahead drops shots as in play, and dodges
+    # BRIDGE_DODGE_LEAD frames before a hit (dodge-table candidates; at most BRIDGE_DODGE_HITS times). If it is hit even
+    # so, do not compare (without dodges the plan looks worse than it is; that lost two perfects in a test). The chosen
+    # candidate must meet the same conditions with 1P doing nothing too (BRIDGE_VERIFY)
+    FEVER_BRIDGE = True
+    BRIDGE_EVERY = 6
+    BRIDGE_TRIES = 10
+    BRIDGE_MIN = 3
+    BRIDGE_MIN_PERFECT = 5     # the same when the plan is predicted to be a perfect (a wrong look-ahead loses the perfect)
+    BRIDGE_VERIFY = 2          # how many candidates to check again with 1P doing nothing
+    BRIDGE_DODGE_HITS = 2      # how many hits to dodge in the plan look-ahead at most
+    BRIDGE_DODGE_LEAD = 12     # start dodging this many frames before the hit
+    BRIDGE_DODGE_DEFAULT = [(d, k) for k in (8, 16) for d in (4, 8, 2, 1, 6, 10, 5, 9)]
+    BRIDGE_DODGE_CANDS = 8     # how many dodges to try for one hit at most
+    # Spawn shot (FEVER_SPAWN; turn off with --no-fever-spawn; 2026-12-19): when the chain bridge (one shot) has no
+    # candidate, in a fever give up the perfect and shoot zako coming out of a group's spawn point. All zako of a formation
+    # group are made on top of each other at the spawn point (outside the top of the screen, e.g. X $D000, Y $B800) and
+    # leave onto their path one at a time (the "wait" in the appendix of docs/zako_and_blasts.md). Shots cannot reach the
+    # spawn point itself (shots vanish around Y $B250 and the player only moves up to X $CFA0), but killing a zako that has
+    # just left, near the spawn point, lets the blast catch the rest still there, so the whole group joins the chain
+    # (checked in the simulator: the group (3 yellow) from frame 2137 of 20261219_230746, killed right after it comes out
+    # with 2 shots, gives 3 hits).
+    # A look-ahead with the player not moving or firing gives the group's zako movement and the frame the chain ends
+    # (_spawn_tracks). Up to SPAWN_CANDS candidates that fire to meet a zako after it leaves, once it is low enough for a
+    # shot, before the chain ends (_spawn_cands; from the current height, or after moving up to SPAWN_UP_Y) are looked
+    # ahead; among those that shoot into the running chain (first target), take no hit, send at least SPAWN_MIN_SENT more
+    # attacks and keep the top hit count, take the one sending the most. Then add a shot at the next group if that
+    # sends more (at most SPAWN_MAX_TARGETS targets). Also check with 1P doing nothing, and again from the state when the
+    # check is over
+    FEVER_SPAWN = True
+    SPAWN_TOP = 0xB400         # highest zako Y a shot reaches
+    SPAWN_UP_Y = 0x9000        # height of the candidates that move up to fire (the shot gets there sooner)
+    SPAWN_MAX_HP = 2           # aim only at zako with at most this health (at most 2 shots in the air)
+    SPAWN_LATER = 4            # besides the first frame low enough, also try hitting this many frames later
+    SPAWN_SLACK = 8            # start firing more than this many frames after the look-ahead state (time to check; one
+                               # look-ahead takes a few ms, 1-2 per frame; not used if already past when the check is over)
+    SPAWN_CANDS = 6            # first-target candidates at most
+    SPAWN_MORE = 3             # next-target candidates at most
+    SPAWN_MAX_TARGETS = 2      # targets at most
+    SPAWN_GAP = 12             # the next target starts firing more than this many frames after the previous one
+    SPAWN_MIN_SENT = 2         # least increase in attacks sent
+
+    # Spawn shot into the next formation (stops together with FEVER_SPAWN; 2026-12-20): in a fever, when a formation ends
+    # with the 2P chain still going, shoot zako coming out of the spawn point of the next formation's group, to join the
+    # next formation to the chain. After a formation ends it takes about 20 logic frames until the next formation is chosen
+    # and its zako are made at the spawn point (the wait at the end of $x502), and the chain ends with the last blast
+    # (about 33 logic frames). Shots take 7-20 logic frames to get there, so firing must start under that spawn point before
+    # the next formation comes out. The next formation is known at that point from the simulator look-ahead (it runs the
+    # same, random numbers included: in record 231840, script, direction and spawn positions matched at all 22 places;
+    # tss_formation_seq's prediction was also right at all 45 places at that point).
+    # From the state at formation over, find the next formation's zako movement and the chain end frame with a look-ahead
+    # where the player does not move or fire (_spawn_tracks), look ahead with the candidates that hit before the chain
+    # ends (_spawn_cands; _chain_sim, 1P idle), and among those that shoot into the running chain, are not hit, and make
+    # the total health of the attacks sent (level + 1; the level is set by the hit count when queued: attack_level) at
+    # least SPAWN_NEXT_MIN_HP larger than the estimate "if the next formation's plan is a perfect" (what the current chain
+    # sends + what the new chain sends at hits 2-n, n being the next formation's zako count), pick the largest (zako not
+    # killed by the end of the look-ahead do not count). Not used when the fever is over SPAWN_NEXT_FEVER_AT logic frames
+    # after the next formation's zako appear (take the next formation's perfect bonus instead. Record 232940, f=81091:
+    # 3 more attacks sent, but the perfect was lost and 5 zako escaped). Check that it is not hit with the simulator's 1P
+    # either, and that the state now, after the checks, still meets the same conditions.
+    # Once picked, do not start the next formation's plan. After the targets are through, stay put (moving away from zako)
+    # until the shot zako dies, the chain ends, the next formation ends, or SPAWN_NEXT_HOLD logic frames pass, then leave it
+    # to normal play (staying put let the rest of the zako escape; test of 2026-12-20). When something dangerous
+    # (_danger) comes near, continue only when a look-ahead says DODGE_H more frames of it are not hit (_xs_safe);
+    # otherwise stop at once and leave it to normal play
+    SPAWN_NEXT_SLACK = 8       # start firing after this many logic frames from the looked-ahead state (time for checks)
+    SPAWN_NEXT_FEVER_AT = 60   # used only if the fever lasts this many logic frames after the next formation's zako appear
+    SPAWN_NEXT_HOLD = 200      # at most this many logic frames staying put after the targets are through
+    SPAWN_NEXT_MIN_HP = 3      # the total health of the attacks sent must beat the estimate by at least this
+
+    def _chain_sim(self, s, t, ctl, p1=None, after_over=False):
+        """Look-ahead with control ctl. dict(over=frame the formation ended or None, hurt, came, chain=zako that came and
+        blast kills, peak=top 2P chain hit count, sent=attacks put on the send queue, hp=total health of the attacks sent
+        (from the hit count when queued, by attack_level), shot=time of the one-shot kill).
+        p1: 1P input (None: the simulator's default). after_over: from the state at formation over, look ahead until the
+        next formation ends (it is not over until zako have come out once)"""
+        ram = s.ram
+        sim = self.plan_sim
+        seen = [not after_over]
+        life0 = ram[LIFE]
+        st = dict(over=None, hurt=False, came=0, chain=0, peak=ram[S2 + 0x8F1], sent=0, wr=ram[S2 + 0xAF1], shot=None,
+                  bridge=0, hist=[ram[S2 + 0x8F1]] * 3, hp=0)
+
+        def inp(i):
+            m = bytes(sim.u.mem_read(0x100000 + S2, 0xAF2))
+            st["peak"] = max(st["peak"], m[0x8F1])
+            k = (m[0xAF1] - st["wr"]) & 31
+            st["sent"] += k
+            st["hp"] += k * (attack_level(m[0x8F1]) + 1)
+            st["wr"] = m[0xAF1]
+            st["came"], st["chain"] = m[0x50E], m[0x50F]
+            if m[0x14] < life0:
+                st["hurt"] = True
+                raise _LureStop()
+            st["hist"].append(m[0x8F1])
+            if st["shot"] is None and getattr(ctl, "killed", getattr(ctl, "done", False)):
+                # ctl saw the kill in the previous frame's state. If the hit count one state before that (before the kill)
+                # is not 0, the shot went into a running chain (with no chain, a shot kill starts one at 1 hit)
+                st["bridge"] = st["hist"][-3]
+                st["shot"] = t + i - 2            # plan time the one-shot zako died
+            if m[0x50A] != 0 or not seen[0]:
+                blk = bytes(sim.u.mem_read(0x100000 + P.P2F, 30 * 0x100))
+                live = any(blk[o + 0x28] and blk[o + 0x7B] in (1, 2, 3) for o in range(0, 30 * 0x100, 0x100))
+                if live:
+                    seen[0] = True
+                elif m[0x50A] != 0 and seen[0]:
+                    st["over"] = i - 1
+                    raise _LureStop()
+            return ctl(t + i - 1)
+        try:
+            sim.predict_run(ram, s.regs, self.LURE_CHECK_MAX, p2_input=inp, p1_input=p1)
+        except _LureStop:
+            pass
+        return st
+
+    def _fire_ns(self):
+        """A copy of the plan state for _filter_fire (changing it in a look-ahead leaves the real state alone)"""
+        import types
+        return types.SimpleNamespace(zorder=list(self.zorder), zorder_seen=set(self.zorder_seen), st_used=set(self.st_used),
+                                     SHOT_CHECK=self.SHOT_CHECK, agent_char=self.agent_char,
+                                     cur_even=getattr(self, "cur_even", False), cur_fever=getattr(self, "cur_fever", False),
+                                     cur_orb=getattr(self, "cur_orb", False),
+                                     log=lambda *a: None)
+
+    def _plan_chain_sim(self, s, key, ctl, entry, t, dodges=(), p1=None):
+        """Look-ahead going on with the plan (drops shots as _full_check does). dodges = [(time, direction, k), ...]:
+        from that time move that way for k frames (no fire). The same dict as _chain_sim, plus hit_t (plan time of a hit)"""
+        from tss_dodge import clone_controller
+        sim = self.plan_sim
+        c = clone_controller(ctl)
+        c.sim = sim
+        fp = self._fire_ns()
+        ram0 = s.ram
+        life0 = ram0[LIFE]
+        st = dict(over=None, hurt=False, hit_t=None, came=0, chain=0, peak=ram0[S2 + 0x8F1], sent=0, wr=ram0[S2 + 0xAF1])
+
+        def inp(i):
+            tt = t + i - 1
+            m = bytes(sim.u.mem_read(0x100000 + S2, 0xAF2))
+            st["peak"] = max(st["peak"], m[0x8F1])
+            st["sent"] += (m[0xAF1] - st["wr"]) & 31
+            st["wr"] = m[0xAF1]
+            st["came"], st["chain"] = m[0x50E], m[0x50F]
+            if m[0x14] < life0:
+                st["hurt"], st["hit_t"] = True, tt
+                raise _LureStop()
+            ram = bytes(sim.u.mem_read(0x100000, 0x6000))
+            if m[0x50A] != 0 and not any(ram[P.P2F + o + 0x28] and ram[P.P2F + o + 0x7B] in P.ZAKO_KINDS
+                                         for o in range(0, 30 * 0x100, 0x100)):
+                st["over"] = i - 1
+                raise _LureStop()
+            for td, d, k in dodges:
+                if td <= tt < td + k:
+                    return d
+            b_, u_ = plan_bits(c, tt)
+            return PerfectPlayer._filter_fire(fp, b_, u_, key, entry, ram)
+        try:
+            sim.predict_run(ram0, s.regs, self.LURE_CHECK_MAX, p2_input=inp, p1_input=p1)
+        except _LureStop:
+            pass
+        return st
+
+    def _bridge_job(self):
+        """Check the fever chain bridge (generator; yields after each look-ahead). (column, description) or None"""
+        perfect = lambda r: r["over"] is not None and r["came"] > 0 and r["chain"] + 1 == r["came"]
+        # Going on with the plan: drop shots the same way as in play (_filter_fire); if it is hit, dodge a little
+        # before (candidates from the dodge table, as dodges during a plan). If it is hit even so, do not compare
+        s, t, ctl = self.os_ctx
+        key, entry = self.active[0], self.active[1]
+        dodges = []
+        rp = self._plan_chain_sim(s, key, ctl, entry, t)
+        self.os_stats["sims"] += 1
+        yield
+        for _ in range(self.BRIDGE_DODGE_HITS):
+            if not rp["hurt"]:
+                break
+            th = rp["hit_t"]
+            td = max(t, th - self.BRIDGE_DODGE_LEAD)
+            cands = (self.dodge_table.allowed(key, td, entry) if self.dodge_table else []) or self.BRIDGE_DODGE_DEFAULT
+            nxt = None
+            for d, k in cands[:self.BRIDGE_DODGE_CANDS]:
+                r = self._plan_chain_sim(s, key, ctl, entry, t, dodges + [(td, d, k)])
+                self.os_stats["sims"] += 1
+                yield
+                if not r["hurt"] or r["hit_t"] > th + self.BRIDGE_DODGE_LEAD:
+                    nxt = (td, d, k, r)
+                    break
+            if nxt is None:
+                break
+            dodges.append(nxt[:3])
+            rp = nxt[3]
+        if rp["hurt"]:
+            return None      # hit even with dodges: nothing to compare with
+        need = self.BRIDGE_MIN_PERFECT if perfect(rp) else self.BRIDGE_MIN
+        good = []
+        for col in ([None] + self._os_columns(s))[:self.ONE_SHOT_CANDS]:
+            r = self._chain_sim(s, t, OneShotController(self.plan_sim, col, self.os_lost0))
+            self.os_stats["sims"] += 1
+            yield
+            # Only shots into the running chain (a shot after the chain ended may look good because the new chain is
+            # expected to catch sent attacks, but their aim is random, so this often misses)
+            if (r["hurt"] or r["over"] is None or not r["bridge"] or (perfect(rp) and not perfect(r))
+                    or r["peak"] < rp["peak"] + need):
+                continue
+            good.append((r["peak"], r["sent"], col is None, col, r))
+        if not good:
+            if self.FEVER_SPAWN:
+                res = yield from self._spawn_search(s, t, ctl, dodges, rp)
+                if res is not None:
+                    return res
+            return None
+        # Also check with 1P doing nothing (attacks sent from 1P's chains are unknown to the look-ahead, so a chain that
+        # goes on by catching them may not happen. In a test the shot counted on the previous chain going on, it ended
+        # first, and the perfect was lost)
+        idle = lambda _i: 0
+        rq = self._plan_chain_sim(s, key, ctl, entry, t, dodges, p1=idle)
+        self.os_stats["sims"] += 1
+        yield
+        best = None
+        for _pk, _sn, _ch, col, r in sorted(good, key=lambda g: g[:3], reverse=True)[:self.BRIDGE_VERIFY]:
+            r2 = self._chain_sim(s, t, OneShotController(self.plan_sim, col, self.os_lost0), p1=idle)
+            self.os_stats["sims"] += 1
+            yield
+            if (r2["hurt"] or r2["over"] is None or not r2["bridge"] or ((perfect(rp) or perfect(rq)) and not perfect(r2))
+                    or (not rq["hurt"] and r2["peak"] < rq["peak"] + need)):
+                continue
+            best = (col, r)
+            break
+        if best is None:
+            return None
+        col, r = best
+        how = "chase a zako" if col is None else f"wait at X {col:#06x}"
+        return col, (f"fever chain bridge: shoot one zako of this formation into the chain ({how}): top hit count "
+                     f"{rp['peak']} -> {r['peak']}, attacks sent {rp['sent']} -> {r['sent']}"
+                     + (f", shot at t={r['shot']} into the chain at {r['bridge']} hits" if r["shot"] is not None else "")
+                     + (f" (the plan with {len(dodges)} dodges)" if dodges else "")
+                     + (" (still a perfect)" if perfect(r) else ""))
+
+    def _spawn_tracks(self, s, after_over=False):
+        """Formation zako movement, and the frame the 2P chain ends (None if it does not), in a look-ahead where the
+        player does not move or fire. ([[slot, kind, health, leave frame, [(frame, X, Y), ...]], ...], chain end frame).
+        Frames are look-ahead input numbers (from 1). The leave frame is the first frame the zako moved from where it was made.
+        after_over: from the state at formation over, look ahead until the next formation ends (it is not over until zako
+        have come out once). Also returns, third, dict(made=frame zako first appeared, sent=attacks put on the send queue,
+        hp=their total health (attack_level), peak=top hit count, fever=[fever or not, per frame])"""
+        sim = self.plan_sim
+        tr, out, end = {}, [], [None]
+        info = dict(made=None, sent=0, hp=0, peak=s.ram[S2 + 0x8F1], fever=[], wr=s.ram[S2 + 0xAF1])
+
+        def inp(i):
+            m = bytes(sim.u.mem_read(0x100000 + P.P2F, 30 * 0x100))
+            live = set()
+            for k in range(30):
+                o = k * 0x100
+                if m[o + 0x28] and m[o + 0x7B] in P.ZAKO_KINDS:
+                    live.add(k)
+                    y, x = struct.unpack(">HH", m[o:o + 4])
+                    if k not in tr:
+                        tr[k] = [k, m[o + 0x7B], m[o + 0x90], None, []]
+                        out.append(tr[k])
+                    g = tr[k]
+                    if g[3] is None and g[4] and (x, y) != g[4][-1][1:]:
+                        g[3] = i
+                    g[4].append((i, x, y))
+            for k in [k for k in tr if k not in live]:
+                del tr[k]
+            w = bytes(sim.u.mem_read(0x100000 + S2, 0xAF2))
+            if end[0] is None and not w[0x8F1]:
+                end[0] = i
+            info["peak"] = max(info["peak"], w[0x8F1])
+            k = (w[0xAF1] - info["wr"]) & 31
+            info["sent"] += k
+            info["hp"] += k * (attack_level(w[0x8F1]) + 1)
+            info["wr"] = w[0xAF1]
+            info["fever"].append(bool(w[0x251]))
+            if live and info["made"] is None:
+                info["made"] = i
+            if w[0x50A] != 0 and not live and (info["made"] is not None or not after_over):
+                raise _LureStop()
+            return 0
+        try:
+            sim.predict_run(s.ram, s.regs, self.LURE_CHECK_MAX, p2_input=inp, p1_input=lambda _i: 0)
+        except _LureStop:
+            pass
+        return out, end[0], info
+
+    def _spawn_cands(self, tracks, px, py, after, end=None):
+        """Spawn-shot target candidates [(frame to start firing, X, shots, fire Y or None, hit frame), ...] (earliest start
+        first). after: start firing after this (plus the time to move from the current position). end: hit before this
+        (None: no limit). For plain formation zako (no bubble zako or orbs) with health up to SPAWN_MAX_HP: fire to hit them
+        at the first frame after they leave that they are low enough for a shot (SPAWN_TOP or lower), and SPAWN_LATER frames
+        after that. X is the zako's X at the hit frame. Fire from the current height, or from SPAWN_UP_Y (when higher: a
+        shot fired higher gets there sooner)"""
+        out = []
+        for gy in (None, self.SPAWN_UP_Y):
+            fy = py if gy is None else gy
+            if gy is not None and gy <= py:
+                continue
+            for _k, kind, hp, leave, pts in tracks:
+                if kind != 1 or hp > self.SPAWN_MAX_HP or leave is None:
+                    continue
+                first = None
+                for i, x, y in pts:
+                    if i < leave or y > self.SPAWN_TOP:
+                        continue
+                    if y < fy + 0x1000 or (end is not None and i > end - 2):
+                        break                   # near the player (no longer near the spawn point), or the chain ends
+                    if first is not None and i < first + self.SPAWN_LATER:
+                        continue
+                    f = max(1, -(-(y - 0x300 - fy) // P.SHOT_VY))      # frames for a shot to get there (estimate)
+                    tf = i - f
+                    if tf < after + max(abs(x - px), abs(fy - py)) // P.PlanController.SPEED + 1:
+                        continue
+                    if all(abs(tf - c[0]) > 1 or abs(x - c[1]) >= 0x200 or c[3] != gy for c in out):
+                        out.append((tf, x, hp, gy, i))
+                    if first is not None:
+                        break
+                    first = i
+        out.sort(key=lambda c: c[0])
+        return out
+
+    def _spawn_search(self, s, t, ctl, dodges, rp):
+        """Pick spawn-shot (FEVER_SPAWN) candidates by look-ahead (generator; yields after each look-ahead).
+        (targets, description) or None. targets is [(frame to start firing, X, shots, fire Y or None), ...] (frames since
+        the plan start + PLAN_LEAD). The perfect is not needed. The first target must shoot into the running chain (bridge)"""
+        tracks, end, _info = self._spawn_tracks(s)
+        self.os_stats["sims"] += 1
+        first = self._spawn_cands(tracks, s.x, s.y, self.SPAWN_SLACK, end)[:self.SPAWN_CANDS]
+        if not first:
+            return None             # no candidate hits before the chain ends
+        yield
+        px, py = s.x, s.y
+        lost0 = self.os_lost0
+        key = lambda r: (r["sent"], r["peak"])
+
+        def run(tg, s_=s, t_=t, p1=None):
+            return self._chain_sim(s_, t_, SpawnShotController(self.plan_sim, [(t + g[0],) + g[1:] for g in tg], t_, lost0),
+                                   p1=p1)
+
+        def gain(r, base):
+            return (not r["hurt"] and r["over"] is not None and r["sent"] >= base["sent"] + self.SPAWN_MIN_SENT
+                    and r["peak"] >= base["peak"])
+        best = None
+        for c in first:
+            r = run([c[:4]])
+            self.os_stats["sims"] += 1
+            yield
+            if r["bridge"] and gain(r, rp) and (best is None or key(r) > key(best[1])):
+                best = ([c[:4]], r)
+        if best is None:
+            return None
+        # Shoot the next group as well (starting more than SPAWN_GAP frames after the previous target): add it if it sends
+        # more attacks or gives more hits
+        for _ in range(self.SPAWN_MAX_TARGETS - 1):
+            last = best[0][-1]
+            add = None
+            ly = py if last[3] is None else last[3]
+            for c in self._spawn_cands(tracks, last[1], ly, last[0] + self.SPAWN_GAP)[:self.SPAWN_MORE]:
+                tg = best[0] + [c[:4]]
+                r = run(tg)
+                self.os_stats["sims"] += 1
+                yield
+                if (not r["hurt"] and r["over"] is not None and r["bridge"] and key(r) > key(best[1])
+                        and (add is None or key(r) > key(add[1]))):
+                    add = (tg, r)
+            if add is None:
+                break
+            best = add
+        tg, r = best
+        # More attacks sent even with 1P doing nothing (do not count on catching attacks sent from 1P)
+        idle = lambda _i: 0
+        rq = self._plan_chain_sim(s, self.active[0], ctl, self.active[1], t, dodges, p1=idle)
+        self.os_stats["sims"] += 1
+        yield
+        r2 = run(tg, p1=idle)
+        self.os_stats["sims"] += 1
+        yield
+        if not r2["bridge"] or not gain(r2, rq if not rq["hurt"] else dict(sent=0, peak=0)):
+            return None
+        # The game went on while checking: look ahead again from the current state; the first target must still be in
+        # time, take no hit, and send more attacks
+        s2, t2, _c = self.os_ctx
+        if t2 + 2 > t + tg[0][0]:
+            return None
+        k0 = (s2.ram[S2 + 0xAF1] - s.ram[S2 + 0xAF1]) & 31      # attacks sent while checking
+        r3 = run(tg, s2, t2)
+        self.os_stats["sims"] += 1
+        if r3["hurt"] or r3["over"] is None or r3["sent"] + k0 < rp["sent"] + self.SPAWN_MIN_SENT:
+            return None
+        where = ", ".join(f"X {x:#06x}" + (f" Y {y:#06x}" if y is not None else "") + f" from t={t + a}"
+                          + (f" ({h} shots)" if h > 1 else "") for a, x, h, y in tg)
+        return ([(t + g[0],) + g[1:] for g in tg],
+                f"fever spawn shot (gives up the perfect): shoot {len(tg)} zako just out of the spawn point ({where}): "
+                f"top hit count {rp['peak']} -> {r['peak']}, attacks sent {rp['sent']} -> {r['sent']}"
+                + (f", first kill at t={r['shot']} into the chain at {r['bridge']} hits" if r["shot"] is not None else ""))
+
+    def _xs_job(self):
+        """Pick spawn-shot candidates into the next formation by look-ahead (generator; yields after each look-ahead).
+        (targets, description) or None. The targets' frames are logic frames since the state at formation over
+        (xs_ctx0) + 1"""
+        s, _L0 = self.xs_ctx0
+        tracks, end, info = self._spawn_tracks(s, after_over=True)
+        self.os_stats["sims"] += 1
+        made = info["made"]
+        if made is None:
+            return None
+        cands = self._spawn_cands(tracks, s.x, s.y, self.SPAWN_NEXT_SLACK, end)[:self.SPAWN_CANDS]
+        if not cands:
+            return None                     # no candidate hits before the chain ends
+        yield
+        n = len(tracks)
+        fv = info["fever"]
+        k = made + self.SPAWN_NEXT_FEVER_AT
+        fever_later = fv[min(k, len(fv)) - 1] if fv else False
+        if not fever_later:
+            return None                     # the fever ends soon: take the next formation's perfect (attack speed-up)
+        # the estimate if the next formation's plan is a perfect: a new chain of 1-n hits, sending from the 2nd hit
+        base_sent = info["sent"] + n - 1
+        base_hp = info["hp"] + sum(attack_level(h) + 1 for h in range(2, n + 1))
+        base_peak = max(info["peak"], n)
+        idle = lambda _i: 0
+        key = lambda r: (r["hp"], r["peak"])
+
+        def run(tg, s_=s, t_=0, p1=idle):
+            return self._chain_sim(s_, t_, SpawnShotController(self.plan_sim, tg, t_, None), p1=p1, after_over=True)
+
+        def ok(r, k0=0):
+            return not r["hurt"] and r["bridge"] and r["hp"] + k0 >= base_hp + self.SPAWN_NEXT_MIN_HP
+        best = None
+        for c in cands:
+            r = run([c[:4]])
+            self.os_stats["sims"] += 1
+            yield
+            if ok(r) and (best is None or key(r) > key(best[1])):
+                best = ([c[:4]], r)
+        if best is None:
+            return None
+        for _ in range(self.SPAWN_MAX_TARGETS - 1):
+            last = best[0][-1]
+            ly = s.y if last[3] is None else last[3]
+            add = None
+            for c in self._spawn_cands(tracks, last[1], ly, last[0] + self.SPAWN_GAP)[:self.SPAWN_MORE]:
+                tg = best[0] + [c[:4]]
+                r = run(tg)
+                self.os_stats["sims"] += 1
+                yield
+                if ok(r) and key(r) > key(best[1]) and (add is None or key(r) > key(add[1])):
+                    add = (tg, r)
+            if add is None:
+                break
+            best = add
+        tg, r = best
+        # not hit with the simulator's 1P moves (attacks sent over) either
+        r2 = run(tg, p1=None)
+        self.os_stats["sims"] += 1
+        yield
+        if r2["hurt"]:
+            return None
+        # the game went on during the checks: look ahead again from the state now; still in time for the first target, and the same conditions
+        s2, L2 = self.xs_ctx
+        t2 = (L2 - _L0) & 0xFFFF
+        if t2 + 2 > tg[0][0]:
+            return None
+        k0 = ((s2.ram[S2 + 0xAF1] - s.ram[S2 + 0xAF1]) & 31) * (attack_level(s2.ram[S2 + 0x8F1]) + 1)  # sent during the checks
+        r3 = run(tg, s2, t2)
+        self.os_stats["sims"] += 1
+        if not ok(r3, k0):
+            return None
+        where = ", ".join(f"X {x:#06x}" + (f" Y {y:#06x}" if y is not None else "") + f" from t={a}"
+                          + (f" ({h} shots)" if h > 1 else "") for a, x, h, y in tg)
+        perf = r["over"] is not None and r["came"] > 0 and r["chain"] + 1 == r["came"]
+        return tg, (f"fever spawn shot into the next formation (the chain is still going at {s.ram[S2 + 0x8F1]} hits; "
+                    f"the next formation comes at t={made}): shoot {len(tg)} zako just out of the spawn point ({where}): "
+                    f"top hit count {base_peak} -> {r['peak']}, attacks sent {base_sent} -> {r['sent']}, their health "
+                    f"{base_hp} -> {r['hp']} (vs. a perfect plan)"
+                    + (f", first kill at t={r['shot']} into the chain at {r['bridge']} hits" if r["shot"] is not None else "")
+                    + (" (the next formation is still a perfect)" if perf else ""))
+
+    def _xs_step(self, s, ram, in_round):
+        """Call every frame while not running a plan. Starts and continues the checks for the spawn shot into the next
+        formation, and returns the input while shooting (otherwise None)"""
+        L = self._logic(ram, s.frame) if self.LOGIC_TIME else s.frame
+        if self.xs is None and self.xs_job is None:
+            if (not self.xs_tried and in_round and self.plan_sim is not None and s.regs is not None
+                    and ram[S2 + 0x251] and ram[S2 + 0x8F1] and ram[S2 + 0x50A] != 0 and not P.Env.zako(ram)):
+                # in a fever, a formation ended with the chain still going
+                self.xs_tried = True
+                self.xs_ctx0 = self.xs_ctx = (s, L)
+                self.xs_life = ram[LIFE]
+                self.xs_job = self._xs_job()
+                self.os_stats["next_checked"] += 1
+            return None
+        if not in_round or ram[LIFE] < self.xs_life or (self.xs is not None and self._danger(s)
+                                                         and not self._xs_safe(s, ram)):
+            if self.xs is not None:
+                o = self._danger_obj(s)
+                self.log(f"[perfect] spawn shot into the next formation stopped: "
+                         + (f"danger (kind {o.kind})" if o is not None else "hit or the round is over"))
+            self.xs, self.xs_job = None, None
+            return None
+        if self.xs_job is not None:
+            self.xs_ctx = (s, L)
+            g, done = self._run_job(self.xs_job)
+            if done:
+                self.xs_job = None
+            if g:
+                tg, msg = g
+                self.xs = dict(ctl=SpawnShotController(self.shim, tg, 0, None), L0=self.xs_ctx0[1], prev=None, bits=None,
+                               done_t=None, started=False)
+                self.os_stats["next_spawned"] += 1
+                self.log(f"[perfect] f={s.frame} {msg}")
+            if self.xs is None:
+                return None
+        x = self.xs
+        t = (L - x["L0"]) & 0xFFFF
+        if self.LOGIC_TIME and t == x["prev"] and x["bits"] is not None:
+            return x["bits"]                # slowdown, the game did not advance: keep the previous input
+        c = x["ctl"]
+        if c.done:
+            if x["done_t"] is None:
+                x["done_t"] = t
+            over = x["started"] and ram[S2 + 0x50A] != 0 and not P.Env.zako(ram)
+            if c.killed or not ram[S2 + 0x8F1] or over or t - x["done_t"] > self.SPAWN_NEXT_HOLD:
+                self.log(f"[perfect] f={s.frame} spawn shot into the next formation done (t={t}, hits {ram[S2 + 0x8F1]}, "
+                         f"{ram[S2 + 0x50F]} of {ram[S2 + 0x50E]} by explosion so far)")
+                self.xs = None
+                return None
+        c.frame = t
+        bits = c(t + 1)
+        x["prev"], x["bits"] = t, bits
+        return bits
+
+    def _xs_safe(self, s, ram):
+        """With a dangerous object near: whether DODGE_H more frames of the spawn shot into the next formation are not hit
+        (checked the same way as the plan's "continue"; once checked, not checked again for 3 logic frames)"""
+        x = self.xs
+        L = self._logic(ram, s.frame) if self.LOGIC_TIME else s.frame
+        t = (L - x["L0"]) & 0xFFFF
+        if t <= x.get("safe_until", -1):
+            return True
+        if self.evaluator is None or self.plan_sim is None or s.regs is None:
+            return False
+        try:
+            seq = self._plan_inputs(s, x["ctl"], t, self.DODGE_H)
+            ev = self._eval_dodges(s, [[seq]])[0]
+        except Exception as e:
+            self.log(f"[perfect] spawn shot into the next formation: prediction failed ({e})")
+            return False
+        if ev is None or ev[6] <= self.DODGE_H or (self.CONTINUE_MARGIN and ev[1] <= self.CONTINUE_GAP):
+            return False
+        x["safe_until"] = t + 3
+        if not x.get("safe_logged"):
+            x["safe_logged"] = True
+            self.log(f"[perfect] f={s.frame} spawn shot into the next formation: danger nearby, but predicted safe: continue")
+        return True
+
+    def _run_job(self, job):
+        """Run the look-ahead job up to the soft time limit (FRAME_SOFT; at least one look-ahead). (result, finished)"""
+        try:
+            while True:
+                next(job)
+                if self._soft_left() <= 0:
+                    return None, False
+        except StopIteration as e:
+            return e.value, True
+        except Exception as e:
+            self.log(f"[perfect] spawn shot check failed ({e})")
+            return None, True
+
+    def _run_os_job(self):
+        """Run os_job until the soft time (FRAME_SOFT), at least one look-ahead. (result, finished)"""
+        try:
+            while True:
+                next(self.os_job)
+                if self._soft_left() <= 0:
+                    return None, False
+        except StopIteration as e:
+            return e.value, True
+        except Exception as e:
+            self.log(f"[perfect] one-shot check failed ({e})")
+            return None, True
+
+    def _os_columns(self, s):
+        """X candidates to wait at for the one-shot move (the X of each zako now; nearest to the player first, 8+ dots apart)"""
+        x0, x1 = P.PlanController.FIELD[:2]
+        o = [min(max(z[1], x0), x1) for z in P.Env.zako(s.ram)]
+        o.sort(key=lambda x: abs(x - s.x))
+        out = []
+        for x in o:
+            if all(abs(x - y) >= 8 * DOT for y in out):
+                out.append(x)
+        return out
 
     # Detonation deadline (DET_DEADLINE. Turned off by --no-det-deadline. 2026-12-19): if the first zako has still not disappeared
     # DET_GRACE after the detonation time found by running the plan in the simulator (the library's "det_at". tss_shot_targets.py det),
