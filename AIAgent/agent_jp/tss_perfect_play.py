@@ -1808,7 +1808,8 @@ class PerfectPlayer:
     # ライブラリの "chars_side"（{キャラクター: {"same": 成功数, "opp": 成功数}}。tss_plan_faster.py sides で、その側の
     # SIDE_STARTS の 3 か所から始めて測る）を使う。主な手順（lookup が選ぶもの）がその側で SIDE_KEEP 回以上成功すれば、
     # そのまま使う。足りなければ、その側での成功数がいちばん多い手順（同じならライブラリの前のもの）を、主な手順より多いときだけ使う。
-    # 自機が主な手順の待つ位置の近く（SIDE_NEAR 以内）にいれば、選び直さない。
+    # 自機が主な手順の待つ位置の近く（SIDE_NEAR 以内）にいれば、選び直さない。ただし、成功数を測った SIDE_STARTS の点のほうが
+    # 近ければ、成功数に従う（測った点で主な手順が失敗するのに、近いからと主な手順を使い続けないように。2026-12-21）。
     # 死神・ボスの確認は、こうして 1 つに決めた手順だけで行う（先読みの回数は変わらない）。2026-12-15
     SIDE_SELECT = True
     SIDE_KEEP = 3
@@ -1883,18 +1884,26 @@ class PerfectPlayer:
         v = entry.get("chars_side_slow" if slow else "chars_side", {}).get(str(c))
         return None if v is None else v.get(side)
 
+    def near_main(self, entry, x, y, d, side, even=False, fever=False):
+        """自機が主な手順の待つ位置（px/py か "waits"）の SIDE_NEAR 以内にいて、しかもその側の成功数を測った
+        SIDE_STARTS のどの点よりも待つ位置に近いか（同じ距離なら待つ位置に従う。それなら選び直さない）。測った点のほうが近ければ、成功数に従う。2026-12-21"""
+        wx, wy = self.wait_pos(entry, even, fever)
+        dm = min(max(abs(x - entry.get("px", 0xB400)), abs(y - max(0x5000, entry.get("py", 0x5800)))),
+                 max(abs(x - wx), abs(y - max(0x5000, wy))))
+        if dm > self.SIDE_NEAR:
+            return False
+        ds = min(max(abs(x - self.side_start_x(side, d, dots)), abs(y - sy)) for dots, sy in self.SIDE_STARTS)
+        return dm <= ds
+
     def side_pick(self, key, entry, x, d, even=False, fever=False, y=None, slow=False):
         """自機の X に合わせた手順。戻り値 (手順, 説明の文字列)。主な手順のままなら説明は None。
         体力がそろう編隊・フィーバー中は、その状態で測っていないので選ばない。slow: 接触直後（is_slow）なら、接触直後の成功数で選ぶ"""
         if not self.SIDE_SELECT or entry is None or x is None or even or fever:
             return entry, None
-        if y is not None and max(abs(x - entry.get("px", 0xB400)), abs(y - max(0x5000, entry.get("py", 0x5800)))) <= self.SIDE_NEAR:
-            return entry, None
-        wx, wy = self.wait_pos(entry, even, fever)
-        if y is not None and max(abs(x - wx), abs(y - max(0x5000, wy))) <= self.SIDE_NEAR:
-            return entry, None
         side, off = self.side_of(x, d)
         if side is None:
+            return entry, None
+        if y is not None and self.near_main(entry, x, y, d, side, even, fever):
             return entry, None
         slow = slow and self.SLOW_SELECT
         cur = self.side_count(entry, side, slow)

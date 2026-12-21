@@ -1826,7 +1826,9 @@ class PerfectPlayer:
     # "opp": successes}}, measured by tss_plan_faster.py sides from the 3 SIDE_STARTS on that side). If the main plan (the one
     # lookup chooses) succeeds SIDE_KEEP times or more from that side, it is used as is. Otherwise the plan with the most
     # successes from that side (the earlier one in the library on ties) is used, only if it has more than the main plan.
-    # If the player is near the main plan's waiting position (within SIDE_NEAR), the main plan is kept.
+    # If the player is near the main plan's waiting position (within SIDE_NEAR), the main plan is kept, unless a SIDE_STARTS
+    # point where the side successes were measured is closer: then the successes decide (so that the main plan is not kept
+    # just because it is near when it fails from the measured point. 2026-12-21).
     # The reaper and boss checks run only on the plan chosen this way (the number of lookaheads does not change). 2026-12-15
     SIDE_SELECT = True
     SIDE_KEEP = 3
@@ -1905,19 +1907,29 @@ class PerfectPlayer:
         v = entry.get("chars_side_slow" if slow else "chars_side", {}).get(str(c))
         return None if v is None else v.get(side)
 
+    def near_main(self, entry, x, y, d, side, even=False, fever=False):
+        """Whether the player is within SIDE_NEAR of the main plan's waiting position (px/py or "waits") and closer to it
+        than to every SIDE_STARTS point where the side successes were measured, or as close
+        (then the main plan is kept).
+        If a measured point is closer, the successes decide. 2026-12-21"""
+        wx, wy = self.wait_pos(entry, even, fever)
+        dm = min(max(abs(x - entry.get("px", 0xB400)), abs(y - max(0x5000, entry.get("py", 0x5800)))),
+                 max(abs(x - wx), abs(y - max(0x5000, wy))))
+        if dm > self.SIDE_NEAR:
+            return False
+        ds = min(max(abs(x - self.side_start_x(side, d, dots)), abs(y - sy)) for dots, sy in self.SIDE_STARTS)
+        return dm <= ds
+
     def side_pick(self, key, entry, x, d, even=False, fever=False, y=None, slow=False):
         """The plan for the player's X. Returns (plan, description). The description is None if the main plan is kept.
         Not used for same-HP formations and during fever (not measured in those states). slow: right after contact
         (is_slow), choose by the successes right after contact"""
         if not self.SIDE_SELECT or entry is None or x is None or even or fever:
             return entry, None
-        if y is not None and max(abs(x - entry.get("px", 0xB400)), abs(y - max(0x5000, entry.get("py", 0x5800)))) <= self.SIDE_NEAR:
-            return entry, None
-        wx, wy = self.wait_pos(entry, even, fever)
-        if y is not None and max(abs(x - wx), abs(y - max(0x5000, wy))) <= self.SIDE_NEAR:
-            return entry, None
         side, off = self.side_of(x, d)
         if side is None:
+            return entry, None
+        if y is not None and self.near_main(entry, x, y, d, side, even, fever):
             return entry, None
         slow = slow and self.SLOW_SELECT
         cur = self.side_count(entry, side, slow)

@@ -80,7 +80,9 @@ now switches to a plan that succeeds more often when started from the player's s
 
 - The switch is made when starting a normal formation without an orb (not in formations with equal health or during a
   fever, as the counts were not measured in those states). If the player is within `SIDE_NEAR` (8 dots) of the main plan's
-  waiting position, the main plan is kept.
+  waiting position, the main plan is kept, unless a `SIDE_STARTS` point where the counts were measured is closer than the
+  waiting position: then the counts decide (2026-12-21. Before this, in formations where the MAME side-demo position
+  (20 dots, $7200) was within 8 dots of the waiting position, the main plan kept being used although it fails from there).
 - Within `SIDE_CENTER_DOTS` (4 dots) of the center line the side is not decided (the main plan is kept). Outside it, the
   side the formation comes from is `same` and the other side is `opp`.
 - If the main plan's success count on that side (`chars_side`) is below `SIDE_KEEP` (3), the agent uses the plan with the
