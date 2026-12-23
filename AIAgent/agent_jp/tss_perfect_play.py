@@ -1344,7 +1344,8 @@ class PerfectPlayer:
         if getattr(self, "charge_hold", False):
             # 溜め撃ち（tss_charge.ChargeEX）で A を押し続けている間（と、溜め始める少し前）は、手順を始めない
             # （手順は A を押して離すので、溜めが消える）
-            self.log(f"[perfect] formation {sc}/{d}: charging (or about to charge) a level-2 shot for an extra attack (skip)")
+            self.log(f"[perfect] formation {sc}/{d}: "
+                     + (getattr(self, "hold_why", None) or "charging (or about to charge) a level-2 shot for an extra attack") + " (skip)")
             self.survey.end("skip", "charge")
             self.prep_last = None
             return None

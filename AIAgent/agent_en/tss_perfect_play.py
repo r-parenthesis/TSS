@@ -1357,7 +1357,8 @@ class PerfectPlayer:
         if getattr(self, "charge_hold", False):
             # while A is held for a charged shot (tss_charge.ChargeEX), and shortly before it, do not start a plan
             # (plans press and release A, which would lose the charge)
-            self.log(f"[perfect] formation {sc}/{d}: charging (or about to charge) a level-2 shot for an extra attack (skip)")
+            self.log(f"[perfect] formation {sc}/{d}: "
+                     + (getattr(self, "hold_why", None) or "charging (or about to charge) a level-2 shot for an extra attack") + " (skip)")
             self.survey.end("skip", "charge")
             self.prep_last = None
             return None

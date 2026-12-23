@@ -503,6 +503,7 @@ HIT_STATES_REAL = True
 PERFECT = None           # 編隊のパーフェクトの手順（tss_perfect_play.PerfectPlayer）。main() の --perfect で読み込む
 CHARGE = None            # 溜め撃ちのエキストラアタック（tss_charge.ChargeEX）。main() で作る（--no-charge-ex で止める）
 ORB_CHARGE = None        # オーブの編隊で溜め撃ち（段階 1）を溜めておき、オーブを起爆する（tss_orb_charge.OrbCharge）。main() で作る（--no-orb-charge で止める）
+BOSS_LURE = None         # 返ってきたリバースアタックをザコの爆風に誘い込み、ボスアタックを送る（tss_boss_lure.BossLure）。main() で作る（--no-boss-lure で止める）
 ZAKO_CLEAR = None        # 残ったザコを撃って片付ける（tss_zako_paths.ZakoClear）。main() で経路の表を読み込む（--no-zako-clear で止める）
 
 
@@ -2572,6 +2573,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
     perfect = PERFECT
     charge = CHARGE
     orbc = ORB_CHARGE
+    blure = BOSS_LURE
     attach_perfect(agent, perfect)
     seq = None
     if SEQ_PREDICT:
@@ -2607,7 +2609,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
         side = 2                  # Lua が操作する側（M の行の 5 つ目）。1 なら RAM とレジスタの 1P と 2P を入れ替えて見る
         rec = None
         bits = 0
-        skipped = decided = errors = bad = mid_skips = orbc_err = 0
+        skipped = decided = errors = bad = mid_skips = orbc_err = blure_err = 0
         last_lc = None
         still = last_bits = 0
         nodecide = False
@@ -2745,9 +2747,21 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                             except Exception:
                                 pass
                     else:
+                        # 返ってきたリバースアタックをザコの爆風に誘い込み、ボスアタックを送れるなら、その動きにする（溜め撃ち・手順より先）
+                        lb = None
+                        if blure is not None:
+                            try:
+                                lb = blure.step(st, agent, perfect, charge, orbc)
+                            except Exception:
+                                blure._drop()
+                                blure_err += 1
+                                if blure_err == 1 or blure_err % 100 == 0:
+                                    import traceback
+                                    print(f"[boss-lure] ERROR at frame {st.frame} (#{blure_err}):\n{traceback.format_exc()}",
+                                          file=sys.stderr, flush=True)
                         # 考える処理で例外が出ても、止まらずに続ける（記録が途切れないように）。例外は 1 回目と 100 回ごとに表示する
                         try:
-                            if charge is not None:
+                            if lb is None and charge is not None:
                                 # 溜め撃ち: 溜め始める・放す時刻を決め、agent.charge_fire を決める（手順より先。溜めている間は手順を始めない）
                                 try:
                                     charge.update(st, agent, perfect)
@@ -2760,7 +2774,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                                               file=sys.stderr, flush=True)
                                 if perfect is not None:
                                     perfect.charge_hold = charge.busy()
-                            if orbc is not None:
+                            if lb is None and orbc is not None:
                                 # オーブの編隊: 溜め撃ち（段階 1）を溜めておき、オーブを起爆できる時刻に放す（ChargeEX の後、手順より先）
                                 try:
                                     orbc.update(st, agent, perfect, charge)
@@ -2772,7 +2786,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                                         import traceback
                                         print(f"[orb-charge] ERROR at frame {st.frame} (#{orbc_err}):\n{traceback.format_exc()}",
                                               file=sys.stderr, flush=True)
-                            pb = perfect.step(st) if perfect is not None else None
+                            pb = perfect.step(st) if perfect is not None and lb is None else None
                             # ゲームが止まっている（練習メニューを開いている間など。$10BB0A のゲームの処理の回数が増えない）ときは、
                             # 先読みをせずにすぐ返す（止まった局面の先読みは遅く、返事が遅れて MAME 側の送り待ちがあふれるのを防ぐ）
                             # Lua が数えた回数（st.ticks）が届いていれば、それで見る（999.98 秒の上限の後も、止まっているかが分かる）
@@ -2780,7 +2794,11 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                             # ゲーム内時間が上限（59999 = 999.98 秒）で止まった後は、ゲームが進んでいても増えないので、止まったとはみなさない
                             still = still + 1 if (lc is not None and lc == last_lc and lc != LOGIC_CAP_B) else 0
                             last_lc = lc
-                            if pb is not None:
+                            if lb is not None:
+                                bits = lb
+                                hint = lb & ~FIRE
+                                _survey_note(perfect, st, "boss-lure", agent)
+                            elif pb is not None:
                                 bits = pb
                                 _survey_note(perfect, st, "plan" if getattr(perfect, "active", None) else "perfect", agent)
                                 if NEXT_HINT and hasattr(perfect, "next_hint"):
@@ -2877,6 +2895,8 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
             print(f"[agent] charge attacks: {charge.summary()}", file=sys.stderr)
         if orbc is not None:
             print(f"[agent] orb charge: {orbc.summary()}", file=sys.stderr)
+        if blure is not None:
+            print(f"[agent] boss lure: {blure.summary()}", file=sys.stderr)
         if perfect is not None and hasattr(perfect, "aim_stats"):
             print(f"[agent] aim shift: {perfect.aim_stats}, move recheck: {getattr(perfect, 'move_stats', {})}", file=sys.stderr)
             if getattr(perfect, "aim_pre_stats", None):
@@ -3107,6 +3127,9 @@ def main():
     ap.add_argument("--no-charge-ex", action="store_true",
                     help="溜め撃ち（段階 2）のエキストラアタックを送らない（既定では、相手に perfect/charge_ex.json の編隊"
                          "（今は編隊 12 と泡の編隊 32〜39）が出るときに送る。README_charge.md）")
+    ap.add_argument("--no-boss-lure", action="store_true",
+                    help="相手が返してきたリバースアタックをザコの爆風に誘い込み、ボスアタックを送る動きを使わない（既定では使う。"
+                         "ボスアタックを送れるなら、パーフェクトの手順を途中でやめる。tss_boss_lure.py）")
     ap.add_argument("--no-orb-charge", action="store_true",
                     help="オーブの編隊で、溜め撃ち（段階 1）を溜めておき、オーブの近くのザコを撃ってオーブを起爆するしくみを止める"
                          "（tss_orb_charge.py）")
@@ -3264,6 +3287,11 @@ def main():
         ORB_CHARGE = OrbCharge(GAME_SIM, log=lambda m: print(m, file=sys.stderr, flush=True))
         print(f"[agent] orb charge: hold a level-1 charge in orb formations"
               + (" (also after the plan's last shot)" if OrbCharge.PLAN_HOLD else ""), file=sys.stderr)
+    global BOSS_LURE
+    if not (a.no_boss_lure or a.practice_1p or a.perfect_demo or a.perfect_menu) and hasattr(GAME_SIM, "core"):   # 速い先読み（_tss_fastsim）があるときだけ
+        from tss_boss_lure import BossLure
+        BOSS_LURE = BossLure(GAME_SIM, log=lambda m: print(m, file=sys.stderr, flush=True))
+        print("[agent] boss lure: lure returned reverse attacks into zako blasts to send boss attacks", file=sys.stderr)
     Agent.CHASE = not a.no_chase
     global ZAKO_CLEAR
     zp_path = os.path.join(script_dir, "perfect", "tss_zako_paths.json.gz")

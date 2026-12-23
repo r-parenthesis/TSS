@@ -506,6 +506,7 @@ HIT_STATES_REAL = True
 PERFECT = None           # formation perfect plans (tss_perfect_play.PerfectPlayer). Loaded with --perfect in main()
 CHARGE = None            # extra attacks with a charged shot (tss_charge.ChargeEX). Made in main() (off with --no-charge-ex)
 ORB_CHARGE = None        # hold a level-1 charge in orb formations and detonate the orb with it (tss_orb_charge.OrbCharge). Made in main() (off with --no-orb-charge)
+BOSS_LURE = None         # lure returned reverse attacks into zako blasts to send a boss attack (tss_boss_lure.BossLure). Made in main() (off with --no-boss-lure)
 ZAKO_CLEAR = None        # shooting down the remaining zako (tss_zako_paths.ZakoClear). main() loads the path table (off with --no-zako-clear)
 
 
@@ -2605,6 +2606,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
     perfect = PERFECT
     charge = CHARGE
     orbc = ORB_CHARGE
+    blure = BOSS_LURE
     attach_perfect(agent, perfect)
     seq = None
     if SEQ_PREDICT:
@@ -2640,7 +2642,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
         side = 2                  # side driven by the Lua (5th field of the M line). With 1, 1P and 2P of RAM and registers are swapped
         rec = None
         bits = 0
-        skipped = decided = errors = bad = mid_skips = orbc_err = 0
+        skipped = decided = errors = bad = mid_skips = orbc_err = blure_err = 0
         last_lc = None
         still = last_bits = 0
         nodecide = False
@@ -2778,9 +2780,21 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                             except Exception:
                                 pass
                     else:
+                        # If returned reverse attacks can be lured into zako blasts to send a boss attack, do that (before charge shots and plans)
+                        lb = None
+                        if blure is not None:
+                            try:
+                                lb = blure.step(st, agent, perfect, charge, orbc)
+                            except Exception:
+                                blure._drop()
+                                blure_err += 1
+                                if blure_err == 1 or blure_err % 100 == 0:
+                                    import traceback
+                                    print(f"[boss-lure] ERROR at frame {st.frame} (#{blure_err}):\n{traceback.format_exc()}",
+                                          file=sys.stderr, flush=True)
                         # if the thinking code raises an exception, keep going (so the record is not interrupted). Exceptions are shown the 1st time and every 100th
                         try:
-                            if charge is not None:
+                            if lb is None and charge is not None:
                                 # charged shot: decide when to start charging / release, and set agent.charge_fire (before the plans; no plan starts while charging)
                                 try:
                                     charge.update(st, agent, perfect)
@@ -2793,7 +2807,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                                               file=sys.stderr, flush=True)
                                 if perfect is not None:
                                     perfect.charge_hold = charge.busy()
-                            if orbc is not None:
+                            if lb is None and orbc is not None:
                                 # orb formation: hold a level-1 charge and release it when it can detonate the orb (after ChargeEX, before the plan)
                                 try:
                                     orbc.update(st, agent, perfect, charge)
@@ -2805,7 +2819,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                                         import traceback
                                         print(f"[orb-charge] ERROR at frame {st.frame} (#{orbc_err}):\n{traceback.format_exc()}",
                                               file=sys.stderr, flush=True)
-                            pb = perfect.step(st) if perfect is not None else None
+                            pb = perfect.step(st) if perfect is not None and lb is None else None
                             # when the game is stopped (e.g. the practice menu is open; the game logic count $10BB0A does not increase),
                             # return at once without lookahead (lookahead in a stopped state is slow, and late replies would overflow MAME's send queue)
                             # when the count from the Lua (st.ticks) is sent, use it (tells whether the game is stopped even after the 999.98 s cap)
@@ -2813,7 +2827,11 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                             # once the in-game time reaches its cap (59999 = 999.98 s) it no longer increases while the game runs: not a stop
                             still = still + 1 if (lc is not None and lc == last_lc and lc != LOGIC_CAP_B) else 0
                             last_lc = lc
-                            if pb is not None:
+                            if lb is not None:
+                                bits = lb
+                                hint = lb & ~FIRE
+                                _survey_note(perfect, st, "boss-lure", agent)
+                            elif pb is not None:
                                 bits = pb
                                 _survey_note(perfect, st, "plan" if getattr(perfect, "active", None) else "perfect", agent)
                                 if NEXT_HINT and hasattr(perfect, "next_hint"):
@@ -2910,6 +2928,8 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
             print(f"[agent] charge attacks: {charge.summary()}", file=sys.stderr)
         if orbc is not None:
             print(f"[agent] orb charge: {orbc.summary()}", file=sys.stderr)
+        if blure is not None:
+            print(f"[agent] boss lure: {blure.summary()}", file=sys.stderr)
         if perfect is not None and hasattr(perfect, "aim_stats"):
             print(f"[agent] aim shift: {perfect.aim_stats}, move recheck: {getattr(perfect, 'move_stats', {})}", file=sys.stderr)
             if getattr(perfect, "aim_pre_stats", None):
@@ -3146,6 +3166,9 @@ def main():
     ap.add_argument("--no-charge-ex", action="store_true",
                     help="do not send extra attacks with a level-2 charged shot (by default, they are sent when the opponent "
                          "gets a formation in perfect/charge_ex.json (now formation 12 and the bubble formations 32-39). README_charge.md)")
+    ap.add_argument("--no-boss-lure", action="store_true",
+                    help="do not lure the opponent's returned reverse attacks into zako blasts to send a boss attack (on by default. "
+                         "A perfect plan is given up if a boss attack can be sent. tss_boss_lure.py)")
     ap.add_argument("--no-orb-charge", action="store_true",
                     help="stop holding a level-1 charge in orb formations to shoot a zako near the orb and detonate it"
                          " (tss_orb_charge.py)")
@@ -3303,6 +3326,11 @@ def main():
         ORB_CHARGE = OrbCharge(GAME_SIM, log=lambda m: print(m, file=sys.stderr, flush=True))
         print(f"[agent] orb charge: hold a level-1 charge in orb formations"
               + (" (also after the plan's last shot)" if OrbCharge.PLAN_HOLD else ""), file=sys.stderr)
+    global BOSS_LURE
+    if not (a.no_boss_lure or a.practice_1p or a.perfect_demo or a.perfect_menu) and hasattr(GAME_SIM, "core"):   # only with the fast simulator (_tss_fastsim)
+        from tss_boss_lure import BossLure
+        BOSS_LURE = BossLure(GAME_SIM, log=lambda m: print(m, file=sys.stderr, flush=True))
+        print("[agent] boss lure: lure returned reverse attacks into zako blasts to send boss attacks", file=sys.stderr)
     Agent.CHASE = not a.no_chase
     global ZAKO_CLEAR
     zp_path = os.path.join(script_dir, "perfect", "tss_zako_paths.json.gz")

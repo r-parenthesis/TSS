@@ -2405,3 +2405,37 @@ The orb is not destroyed by shots, only by blasts or bombs. Of the 40 orbs on 2P
 - No normal shots are fired while holding, so the total hits went down (1238 -> 1058). Still, with the extra Fever, 1P was K.O.'d sooner.
 - Waiting until the expected escape before releasing (to detonate after more hits) did not raise the hits and let more orbs escape, so it is not used (31 destroyed).
 - **Remaining issue**: when a level-1 charge that is no longer needed (after the orb went by the plan's chain or escaped) is released, Yan's charged shot comes out about 44 frames after the release and stays for 100 frames or more, rising slowly. It destroyed zako of the next formation and broke the perfect twice (of the 40, 3 releases were at level 1 or more). Choosing the release position and time by lookahead was also tried, but it did not work, because the next formation is not decided yet and the later moves differ from the lookahead.
+
+## Luring returned reverse attacks into blasts to send a boss attack (`tss_boss_lure.py`, `--no-boss-lure`, 2026-12-22)
+
+Destroying 3 reverse attacks by blasts within one chain turns the third one into a boss attack (while our boss is not out; `docs/attacks.md`). When the opponent destroys 3 or more of our normal attacks, 3 or more reverse attacks come back, and we lure them into zako blasts. When a boss attack can be sent, a perfect plan is given up midway.
+
+- **When**: our boss is not out, and "reverse attacks on the field and in the queue + those destroyed in the current chain (`$10D8F3`)" is 3 or more. While the opponent's chain is running, our normal attacks on the opponent's field are counted too (`EARLY`). A reverse attack aims at our position at the moment it leaves the opponent's field, so it is easier to lure if we choose our position before that.
+- **Search**: random moves "go to a position, from some time on go to the next one, and from some time on shoot until a chain starts" are simulated (up to 2 per frame). When a move sends a boss attack and is not hit for 45 frames after it, it is simulated once more with 1P holding its current input (`CONFIRM`); if the result is the same, we switch to that move.
+- **During a plan**: if continuing the plan is predicted to send a boss attack, the plan goes on. It is given up only when it is not.
+- **While moving**: every 4 frames the rest of the move is simulated again from the real state. If the boss attack is not predicted any more, we search again, and go back to the usual play if nothing is found. Bombs are not used for this.
+- Not used while a level-2 charge for an extra attack is held, or without the fast simulator (`_tss_fastsim`).
+
+**Test 1** (104 scenes in 7 records where 3 or more reverse attacks came back. 1P uses the recorded input)
+
+| | Scenes with a boss attack | Perfects (judged by the game) | Hits on 2P |
+|---|---|---|---|
+| Off (`--no-boss-lure`) | 26 | 29 | 0 |
+| Default | 55 | 24 | 0 |
+| Do not count normal attacks on the opponent's field (`EARLY = False`) | 50 | 22 | 0 |
+| Give up a plan only once 3 reverse attacks are there (`PLAN_N = 3`) | 53 | 25 | 1 |
+| About 5 times more simulation (24 ms per frame on average, too slow in practice) | 63 | 22 | 0 |
+
+- The simulation takes 5 ms per frame on average.
+- Most of the remaining scenes have only 3 to 5 reverse attacks, or no zako on the field.
+
+**Test 2** (MAME matches. 1P is the version used for comparison tests. Two runs of 25 in-game minutes each, about 48 minutes in total each)
+
+| | Boss attacks (by chains) | Perfects | Bombs used by 2P | Hits on 2P | Bombs used by 1P |
+|---|---|---|---|---|---|
+| Off (`--no-boss-lure`) | 25 | 44 | 8 | 0 | 5 |
+| Default | 47 (45 of them by lure moves) | 48 | 10 | 1 | 10 |
+
+- 58 lure moves were started; 45 sent a boss attack, and 13 were stopped because it was not predicted any more. A plan was given up 17 times. No reply was late in the part where they were counted (about 52,000 frames of the first run).
+- The one hit on 2P (a K.O. by a reaper) came about 10,000 frames after the last lure move had started, when the opponent's boss and a reaper drove us into a corner (no bombs left).
+- 1P took no damage in any of the matches, so the effect on winning has not been confirmed.
