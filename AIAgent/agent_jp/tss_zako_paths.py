@@ -370,6 +370,40 @@ class ZakoPaths:
             return (z["last"][0] + z["v"][0] * k, z["last"][1] + z["v"][1] * k)
         return None
 
+    def predict_seq(self, slot, n):
+        """[predict(slot, 1), predict(slot, 2), ...]。n 個まで。分からなくなる手前まで、"gone" ならそれを最後に終わる。
+        predict を順に呼ぶのと同じ結果で、候補の表を 1 回だけ引く（2026-12-23）"""
+        z = self.track.get(slot)
+        if z is None:
+            return []
+        lx, ly = z["last"]
+        dx, dy = z["v"]
+        if not z["cands"] or z["lost"]:
+            return [(lx + dx * k, ly + dy * k) for k in range(1, min(n, LIN_MAX) + 1)] if z["lost"] else []
+        vs = self.variants(z["sp"], z["skey"])
+        out = None
+        for c, off, bx, by in self._best(z):
+            xs, ys, valid, exit_, lin = vs[c]
+            a0 = z["age"] + off
+            m = n if out is None else len(out)
+            seq = [(bx + X, by + Y) for X, Y in zip(xs[a0 + 1:min(valid, a0 + m + 1)], ys[a0 + 1:min(valid, a0 + m + 1)])]
+            while len(seq) < m:
+                k = len(seq) + 1
+                if exit_ and a0 + k >= len(xs):
+                    seq.append("gone")
+                    break
+                if lin is None or a0 < lin or k > LIN_MAX:
+                    break
+                seq.append((lx + dx * k, ly + dy * k))
+            if out is None:
+                out = seq
+            else:                               # 候補どうしで違うところの手前まで
+                j = 0
+                while j < len(seq) and j < len(out) and seq[j] == out[j]:
+                    j += 1
+                out = out[:j]
+        return out or []
+
     def exit_in(self, slot):
         """枠 slot のザコが画面から出ていなくなるまでのフレーム数（分からなければ None）"""
         z = self.track.get(slot)
@@ -484,14 +518,7 @@ class ZakoClear:
                 continue
             kind, bub, lv, hp = ram[o + 0x7B], ram[o + 0x7C], ram[o + 0x7A], ram[o + 0x90]
             self.info[i] = (kind, bub, lv, hp, zako_half(lv))
-            seq = []
-            for k in range(1, self.H + 1):
-                p = self.zp.predict(i, k)
-                if p is None:
-                    break
-                seq.append(p)
-                if p == "gone":
-                    break
+            seq = self.zp.predict_seq(i, self.H)
             if seq and seq[-1] != "gone" and len(seq) < self.H:
                 # 分からなくなった先を、最後の 2 フレームの移動量（なければ今の移動量）でまっすぐ延ばす
                 z = self.zp.track.get(i)
@@ -583,14 +610,14 @@ class ZakoClear:
     def _safe_at(self, i, x, y, tf, th):
         """撃つ位置 (x, y) に、撃つ SAFE_PRE フレーム前から当たる SAFE_POST フレーム後まで（撃つ相手は当たるまで）とどまって、
         どのザコの箱にも SAFE より近づかないか（表で位置が分かる範囲で）"""
+        lo = max(1, tf - self.SAFE_PRE) - 1
         for z, (kind, bub, lv, hp, half) in self.info.items():
-            seq = self.preds.get(z, ())
-            end = th if z == i else th + self.SAFE_POST
-            for k in range(max(1, tf - self.SAFE_PRE), min(end, len(seq)) + 1):
-                p = seq[k - 1]
+            r = half + self.SAFE
+            x0, x1, y0, y1 = x - r, x + r, y - r, y + r
+            for p in self.preds.get(z, ())[lo:th if z == i else th + self.SAFE_POST]:
                 if p == "gone":
                     break
-                if abs(p[0] - x) < half + self.SAFE and abs(p[1] - y) < half + self.SAFE:
+                if x0 < p[0] < x1 and y0 < p[1] < y1:
                     return False
         return True
 

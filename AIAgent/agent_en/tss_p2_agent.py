@@ -79,9 +79,11 @@ and are only reset at round start.
 Boxes (ylo..xhi) are relative to the object's position.
 """
 import argparse
+import gc
 from tss_side import swap_ram, swap_regs, swap_addr
 import math
 import os
+import select
 import tss_speeds as SPD
 import tss_attack_formula as AF
 import socket
@@ -89,6 +91,10 @@ import sys
 import time
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
+try:
+    import _tss_fastsim as _FS          # C version of the reaper prediction (DEATH_C). If missing or old, Python computes it
+except ImportError:
+    _FS = None
 
 UP, DOWN, LEFT, RIGHT, FIRE, BOMB = 1, 2, 4, 8, 16, 32
 DOT = 128
@@ -346,6 +352,17 @@ def predict_deaths(s: "State", frames: int, me_path=None, freeze: int = 0):
     return out
 
 
+# Compute the reaper prediction (death_arrival, Agent.death_escape_cont) in C (fastsim_src/fs_death.h; disable with --no-death-c; 2026-12-23).
+# Same results as the Python computation (the "reaper prediction" line of check_fastsim.py). Values the C code does not handle
+# (broken states etc.) are computed in Python
+DEATH_C = True
+
+
+def _death_args(s: "State"):
+    """The list of reapers passed to C"""
+    return [((d.x, d.y, d.heading, d.dtimer), tuple(d.box or DEATH_BOX)) for d in s.deaths]
+
+
 DEATH_LOOK = 600         # how many frames ahead to check reaper arrival
 DEATH_ME_BOX = (-3 * 128, 3 * 128, -3 * 128, 3 * 128)   # substitute when the player's box is unknown
 DEATH_BOX = (-8 * 128, 8 * 128, -8 * 128, 8 * 128)      # substitute when the reaper's box is unknown
@@ -412,11 +429,20 @@ def death_arrival(s: "State", frames: int = DEATH_LOOK, me=None, me_box=None, ma
     mbox = me_box or player_box(s) or DEATH_ME_BOX
     if s.ram is not None and s.ram[0xBB40] == 3:
         freeze = frames
-    preds = predict_deaths(s, frames, me_path=path, freeze=freeze)
     inv = 0
     if INV_DEATH and s.ram is not None:
         w = (s.ram[INV_ADDR] << 8) | s.ram[INV_ADDR + 1]
         inv = 0 if w == 0xFFFF else w
+    if DEATH_C and hasattr(_FS, "death_arrival"):
+        try:
+            res = _FS.death_arrival(_death_args(s), s.death_turn, s.death_speed,
+                                    [path(t) for t in range(frames + 1)] if me_path else (mx, my),
+                                    frames, freeze, inv, margin, tuple(mbox))
+        except (TypeError, OverflowError):        # non-integer positions etc.
+            res = None
+        if res is not None:
+            return [{"slot": d.slot, "hit_t": h, "min_gap": g, "min_t": t, "exit_t": e} for d, (h, g, t, e) in zip(s.deaths, res)]
+    preds = predict_deaths(s, frames, me_path=path, freeze=freeze)
     out = []
     for d, dpath in zip(s.deaths, preds):
         box = d.box or DEATH_BOX
@@ -703,6 +729,7 @@ VALUE_NET = None         # trained state evaluation (tss_learn.ValueNet). Loaded
 
 # skip display processing in the lookahead (tss_fastsim) (disable with --no-skip-display)
 SKIP_DISPLAY = True
+SIM_HLE = True           # fast-forward uneventful loop iterations in C during lookahead (disable with --no-hle; fastsim_src/fs_hle.c)
 
 # Evaluate candidates inside C (score_plans of tss_fastsim; disable with --no-c-score; 2026-12-08).
 # Same results as score_candidate, and faster because the record is not turned into Python values. For moves that change
@@ -715,6 +742,11 @@ C_SCORE = True
 # Moves that change direction midway (EMERGENCY) are also examined only while time remains. One frame is about 16.7 ms,
 # and a late reply makes the input arrive late (2026-12-08 measurement: near the reaper, one decision took 30-40 ms on average)
 EVAL_BUDGET_MS = 10.0
+# Finish evaluating candidates within this many milliseconds of the state's arrival (--frame-eval; 0 = off; 2026-12-23): EVAL_BUDGET_MS counts from
+# the start of decide, so when the work before it was long (luring reverse attacks, clearing leftover zakos, checking whether to start a plan, etc.)
+# the reply missed the frame (16.7 ms). Even when that work is long, evaluation gets at least EVAL_MIN_MS
+FRAME_EVAL_MS = 13.0
+EVAL_MIN_MS = 4.0
 
 
 def new_game_sim(rom, bios, kind: str = "auto"):
@@ -725,7 +757,7 @@ def new_game_sim(rom, bios, kind: str = "auto"):
     if kind in ("auto", "fast"):
         try:
             from tss_fastsim import FastSim
-            return FastSim(rom, bios, skip_display=SKIP_DISPLAY)
+            return FastSim(rom, bios, skip_display=SKIP_DISPLAY, hle=SIM_HLE)
         except ImportError:
             if kind == "fast":
                 raise
@@ -1029,6 +1061,14 @@ class Agent:
         if INV_DEATH and s.ram is not None:
             w = (s.ram[INV_ADDR] << 8) | s.ram[INV_ADDR + 1]
             inv = 0 if w == 0xFFFF else w
+        if DEATH_C and hasattr(_FS, "death_escape"):
+            try:
+                r = _FS.death_escape(_death_args(s), s.death_turn, s.death_speed, (s.x, s.y), seq, MOVES, sp, L, freeze, inv,
+                                     tuple(mbox), FIELD_X + FIELD_Y)
+            except (TypeError, OverflowError):
+                r = None
+            if r is not None:
+                return r
         boxes = [d.box or DEATH_BOX for d in s.deaths]
 
         def step_me(x, y, b):
@@ -1043,12 +1083,12 @@ class Agent:
             return x, y
 
         def run(t, me, ds, turn, speed, dirs):
-            """t フレーム目から dirs（フレームごとの入力。尽きたら最後のまま）で進め、届いたフレーム（届かなければ L + 1）と
-            最後の状態を返す"""
+            """Advance from frame t with dirs (input per frame; the last one is held when it runs out); returns the arrival frame
+            (L + 1 if it never arrives) and the last state"""
             px, py = me
             k = 0
             while t <= L:
-                tx, ty = px, py                       # 死神は 1 フレーム前の自機を狙う
+                tx, ty = px, py                       # the reaper aims at the player's position one frame earlier
                 b = dirs[min(k, len(dirs) - 1)]
                 px, py = step_me(px, py, b)
                 k += 1
@@ -1831,6 +1871,7 @@ class Agent:
         self.hist = []
         self.seen_attacks = set()
         self.emergencies = 0      # number of times moves changing direction midway were examined
+        self.frame_t0 = None      # when this frame's state arrived (time.perf_counter(); set by serve)
         self.budget_cuts = 0      # number of times some candidates were not evaluated because of the time limit (EVAL_BUDGET_MS)
         self.budget_skips = 0     # number of times moves changing direction midway were not examined because of the time limit
         self.death_center_n = 0   # DEATH_CENTER: frames the center move was chosen
@@ -2073,6 +2114,9 @@ class Agent:
     def decide(self, s: State) -> int:
         t_dec = time.perf_counter()
         deadline = t_dec + EVAL_BUDGET_MS / 1000.0 if EVAL_BUDGET_MS > 0 else None
+        if deadline is not None and FRAME_EVAL_MS > 0 and self.frame_t0 is not None:
+            # finish evaluating within FRAME_EVAL_MS of the state's arrival (for frames with long computation before the decision; use at least EVAL_MIN_MS)
+            deadline = min(deadline, max(self.frame_t0 + FRAME_EVAL_MS / 1000.0, t_dec + EVAL_MIN_MS / 1000.0))
         # player speed and shot speed: from the P ROM table by character ($10D007) and whether after touching a formation ($105978)
         if s.ram is not None:
             self.speed, self.shot_vy = SPD.p2_speeds(s.ram)
@@ -2592,6 +2636,58 @@ def tee_console(directory):
     return path
 
 
+class SockConn:
+    """Reads and writes the socket to MAME (same interface as tss_pipe.PipeConn). Receives everything that has arrived at once and hands it out by line or byte count.
+    Previously readline of makefile(buffering=0) was used, which made one receive call per byte (about 1,200 per frame; 2026-12-23)"""
+
+    def __init__(self, sock):
+        self.sock = sock
+        self.buf = bytearray()
+        self.closed = False
+
+    def _more(self) -> bool:
+        b = self.sock.recv(0x20000)
+        self.buf += b
+        return bool(b)
+
+    def readline(self) -> bytes:
+        frm = 0
+        while True:
+            i = self.buf.find(b"\n", frm)
+            if i >= 0:
+                r = bytes(self.buf[:i + 1])
+                del self.buf[:i + 1]
+                return r
+            frm = len(self.buf)
+            if not self._more():
+                r = bytes(self.buf)
+                self.buf.clear()
+                return r
+
+    def read(self, n: int) -> bytes:
+        while len(self.buf) < n:
+            if not self._more():
+                break
+        r = bytes(self.buf[:n])
+        del self.buf[:n]
+        return r
+
+    def write(self, b) -> int:
+        self.sock.sendall(b)
+        return len(b)
+
+    def pending(self) -> bool:
+        """Whether the next data has already arrived"""
+        if self.buf:
+            return True
+        return bool(select.select([self.sock], [], [], 0)[0])
+
+    def close(self):
+        if not self.closed:
+            self.closed = True
+            self.sock.close()
+
+
 def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[str] = None,
           record_rotate: int = 36000, pipe: Optional[str] = None):
     """Wait for a connection from MAME and return input for each frame's state.
@@ -2601,7 +2697,6 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
     The reply is "A <bits> <frame> <next>" (next: the input expected to be pressed in the next frame; NEXT_HINT). If thinking is late and the next state has already arrived, do not think about that state;
     return the previous input at once to catch up (prevents MAME from using late replies one per frame and keeping the delay).
     """
-    import select
     agent = Agent()
     perfect = PERFECT
     charge = CHARGE
@@ -2615,6 +2710,10 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
         if perfect is not None:
             perfect.seq = seq             # prediction of the next formation (so the plan side can use it)
     log = open(log_path, "w") if log_path else None
+    # Exclude what was loaded at startup (plan JSON etc.) from garbage collection (gc) (2026-12-23): each time it re-examined millions of values,
+    # replies stopped for around 200 ms (about 12 frames). Values created after startup are still garbage-collected as before
+    gc.collect()
+    gc.freeze()
     if pipe:
         # Talk to FBNeo's (Windows) Lua through named pipes (tss_p2_agent_fbneo.lua; the lines are the same as over the socket)
         from tss_pipe import PipeServer
@@ -2634,7 +2733,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
             conn, addr = srv.accept()
             conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             print(f"[agent] MAME connected from {addr}", file=sys.stderr)
-            f = conn.makefile("rwb", buffering=0)
+            conn = f = SockConn(conn)
         buf: List[str] = []
         ram = None
         regs = None
@@ -2711,6 +2810,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                 elif line == "E":
                     if not buf:
                         continue
+                    agent.frame_t0 = time.perf_counter()
                     # if received data was cut off midway (dropped on the MAME side), discard that state and resume from the next "S"
                     try:
                         st = parse_state(buf)
@@ -2770,7 +2870,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                                     bits = pb
                             except Exception:
                                 pass
-                    elif (conn.pending() if pipe else select.select([conn], [], [], 0)[0]):
+                    elif conn.pending():
                         skipped += 1          # the next state has already arrived: catch up with the previous input without thinking
                         if perfect is not None and hasattr(perfect, "latch_menu_c") and perfect.latch_menu_c(ram):
                             try:
@@ -2901,7 +3001,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                         if rec.frames >= record_rotate:
                             rec.close(); rec = open_rec()
                     if (Agent.ENGULF_COUNT and GAME_SIM is not None and mode != "record"
-                            and not (conn.pending() if pipe else select.select([conn], [], [], 0)[0])):
+                            and not conn.pending()):
                         try:
                             agent.engulf_judge(st, GAME_SIM)      # in the spare time after the reply (counting only)
                         except Exception:
@@ -3132,6 +3232,13 @@ def main():
                     help="evaluate candidates in Python (score_candidate) instead of inside C (same results; C is faster)")
     ap.add_argument("--eval-budget", type=float, default=None, metavar="MS",
                     help="time limit for evaluating candidates in one decision (milliseconds; default 10; 0 = no limit; C evaluation only)")
+    ap.add_argument("--frame-eval", type=float, default=None, metavar="MS",
+                    help="finish evaluating candidates within this many milliseconds of the state's arrival (default 13; 0 = off; "
+                         "the earlier of this and --eval-budget applies; C evaluation only)")
+    ap.add_argument("--no-hle", action="store_true",
+                    help="do not fast-forward uneventful loop iterations in C during lookahead (tss_fastsim) (same results; fast-forwarding is faster)")
+    ap.add_argument("--no-death-c", action="store_true",
+                    help="compute the reaper prediction in Python instead of C (same results; C is faster)")
     ap.add_argument("--no-stop-on-hit", action="store_true",
                     help="do not cut off candidate lookahead at the frame 2P's life drops (cutting off is faster; tss_fastsim only)")
     ap.add_argument("--no-boss-check", action="store_true",
@@ -3191,11 +3298,15 @@ def main():
         tee_console(a.record)
     script_dir = os.path.dirname(os.path.abspath(__file__))
     sys.path.insert(0, script_dir)          # tss_sim.py / tss_record.py go in the same folder
-    global STOP_ON_HIT, SKIP_DISPLAY, C_SCORE, EVAL_BUDGET_MS
+    global STOP_ON_HIT, SKIP_DISPLAY, C_SCORE, EVAL_BUDGET_MS, FRAME_EVAL_MS, DEATH_C, SIM_HLE
     STOP_ON_HIT = not a.no_stop_on_hit
     C_SCORE = not a.no_c_score
     if a.eval_budget is not None:
         EVAL_BUDGET_MS = a.eval_budget
+    if a.frame_eval is not None:
+        FRAME_EVAL_MS = a.frame_eval
+    DEATH_C = not a.no_death_c
+    SIM_HLE = not a.no_hle
     SKIP_DISPLAY = not a.no_skip_display
     if a.rom:
         global GAME_SIM, EVAL_POOL, VALUE_NET, EVAL_SHM

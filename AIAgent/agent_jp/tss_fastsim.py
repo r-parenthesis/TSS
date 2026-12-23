@@ -105,7 +105,7 @@ def _or_input(fn, mask):
 
 class FastSim:
     def __init__(self, rom_zip: str, bios_zip: Optional[str] = None, bios_name: str = "sp-s2.sp1",
-                 skip_display: bool = True):
+                 skip_display: bool = True, hle: bool = True):
         p = _p1_to_cpu(_read_zip(rom_zip, "224-p1.p1"))
         c = self.core = _tss_fastsim.Core()
         # GameSim と同じ割り当て
@@ -124,6 +124,10 @@ class FastSim:
         if skip_display:
             for a in SKIP_DISPLAY:
                 c.mem_write(a, b"\x4e\x75")                   # RTS
+        # 小さいループの、何も起きない回を C でまとめて進める（fastsim_src/fs_hle.c。2026-12-23。結果は同じ）。
+        # 古い版の _tss_fastsim（hle がない）でも動く
+        if hasattr(c, "hle"):
+            c.hle = hle
         c.mem_write(STOP, b"\x4e\x71" * 8)
         sin_tab = [min(65535, round(65536 * abs(math.sin(i * math.pi / 128)))) for i in range(256)]
         for i, v in ((64, 1), (192, 1), (94, 48634), (222, 48634), (110, 26580), (238, 26580)):

@@ -78,9 +78,11 @@ death_speed は初期 0x60・上限 0x100。120 フレームごとに +6 / +4、
 箱（ylo..xhi）は物体の位置からの相対値。
 """
 import argparse
+import gc
 from tss_side import swap_ram, swap_regs, swap_addr
 import math
 import os
+import select
 import tss_speeds as SPD
 import tss_attack_formula as AF
 import socket
@@ -88,6 +90,10 @@ import sys
 import time
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
+try:
+    import _tss_fastsim as _FS          # 死神の予測の C 版（DEATH_C）。ない・古いときは Python で計算する
+except ImportError:
+    _FS = None
 
 UP, DOWN, LEFT, RIGHT, FIRE, BOMB = 1, 2, 4, 8, 16, 32
 DOT = 128
@@ -345,6 +351,16 @@ def predict_deaths(s: "State", frames: int, me_path=None, freeze: int = 0):
     return out
 
 
+# 死神の予測（death_arrival・Agent.death_escape_cont）を C で行う（fastsim_src/fs_death.h。--no-death-c で止める。2026-12-23）。
+# 結果は Python の計算と同じ（check_fastsim.py の「reaper prediction」の行）。C で扱わない値（壊れた局面など）のときは Python で計算する
+DEATH_C = True
+
+
+def _death_args(s: "State"):
+    """C に渡す死神の一覧"""
+    return [((d.x, d.y, d.heading, d.dtimer), tuple(d.box or DEATH_BOX)) for d in s.deaths]
+
+
 DEATH_LOOK = 600         # 死神の到達を何フレーム先まで調べるか
 DEATH_ME_BOX = (-3 * 128, 3 * 128, -3 * 128, 3 * 128)   # 自機の箱が分からないときの代わり
 DEATH_BOX = (-8 * 128, 8 * 128, -8 * 128, 8 * 128)      # 死神の箱が分からないときの代わり
@@ -411,11 +427,20 @@ def death_arrival(s: "State", frames: int = DEATH_LOOK, me=None, me_box=None, ma
     mbox = me_box or player_box(s) or DEATH_ME_BOX
     if s.ram is not None and s.ram[0xBB40] == 3:
         freeze = frames
-    preds = predict_deaths(s, frames, me_path=path, freeze=freeze)
     inv = 0
     if INV_DEATH and s.ram is not None:
         w = (s.ram[INV_ADDR] << 8) | s.ram[INV_ADDR + 1]
         inv = 0 if w == 0xFFFF else w
+    if DEATH_C and hasattr(_FS, "death_arrival"):
+        try:
+            res = _FS.death_arrival(_death_args(s), s.death_turn, s.death_speed,
+                                    [path(t) for t in range(frames + 1)] if me_path else (mx, my),
+                                    frames, freeze, inv, margin, tuple(mbox))
+        except (TypeError, OverflowError):        # 整数でない位置など
+            res = None
+        if res is not None:
+            return [{"slot": d.slot, "hit_t": h, "min_gap": g, "min_t": t, "exit_t": e} for d, (h, g, t, e) in zip(s.deaths, res)]
+    preds = predict_deaths(s, frames, me_path=path, freeze=freeze)
     out = []
     for d, dpath in zip(s.deaths, preds):
         box = d.box or DEATH_BOX
@@ -700,6 +725,7 @@ VALUE_NET = None         # 学習済みの局面の評価（tss_learn.ValueNet�
 
 # 先読み（tss_fastsim）で画面の表示の処理を飛ばす（--no-skip-display で止める）
 SKIP_DISPLAY = True
+SIM_HLE = True           # 先読みで、何も起きないループの繰り返しを C でまとめて進める（--no-hle で止める。fastsim_src/fs_hle.c）
 
 # 候補の評価を C の中で行う（tss_fastsim の score_plans。--no-c-score で止める。2026-12-08）。
 # score_candidate と同じ結果で、記録を Python の値にしないぶん速い。途中で向きを変える動きは、同じ始まりを 1 回だけ進める。
@@ -710,6 +736,11 @@ C_SCORE = True
 # 途中で向きを変える動き（EMERGENCY）も、時間が残っているときだけ調べる。1 フレームは約 16.7 ミリ秒で、返事が遅れると
 # 入力が遅れて届く（2026-12-08 の計測: 死神の近くで 1 回の判断が平均 30〜40 ミリ秒かかっていた）
 EVAL_BUDGET_MS = 10.0
+# 候補の評価を、状態が届いてから何ミリ秒までに終えるか（--frame-eval。0 で使わない。2026-12-23）: EVAL_BUDGET_MS は判断（decide）の
+# 始めから数えるので、その前の計算（リバースアタックの誘い込み・残ったザコの片付け・手順を始めるかの確認など）が長いと、
+# 返事が 1 フレーム（16.7 ms）に間に合わなかった。前の計算が長くても、評価には少なくとも EVAL_MIN_MS を使う
+FRAME_EVAL_MS = 13.0
+EVAL_MIN_MS = 4.0
 
 
 def new_game_sim(rom, bios, kind: str = "auto"):
@@ -720,7 +751,7 @@ def new_game_sim(rom, bios, kind: str = "auto"):
     if kind in ("auto", "fast"):
         try:
             from tss_fastsim import FastSim
-            return FastSim(rom, bios, skip_display=SKIP_DISPLAY)
+            return FastSim(rom, bios, skip_display=SKIP_DISPLAY, hle=SIM_HLE)
         except ImportError:
             if kind == "fast":
                 raise
@@ -1019,6 +1050,14 @@ class Agent:
         if INV_DEATH and s.ram is not None:
             w = (s.ram[INV_ADDR] << 8) | s.ram[INV_ADDR + 1]
             inv = 0 if w == 0xFFFF else w
+        if DEATH_C and hasattr(_FS, "death_escape"):
+            try:
+                r = _FS.death_escape(_death_args(s), s.death_turn, s.death_speed, (s.x, s.y), seq, MOVES, sp, L, freeze, inv,
+                                     tuple(mbox), FIELD_X + FIELD_Y)
+            except (TypeError, OverflowError):
+                r = None
+            if r is not None:
+                return r
         boxes = [d.box or DEATH_BOX for d in s.deaths]
 
         def step_me(x, y, b):
@@ -1800,6 +1839,7 @@ class Agent:
         self.hist = []
         self.seen_attacks = set()
         self.emergencies = 0      # 途中で向きを変える動きまで調べた回数
+        self.frame_t0 = None      # このフレームの状態が届いた時刻（time.perf_counter()。serve が入れる）
         self.budget_cuts = 0      # 時間の上限（EVAL_BUDGET_MS）で評価しなかった候補があった回数
         self.budget_skips = 0     # 時間の上限で、途中で向きを変える動きを調べなかった回数
         self.death_center_n = 0   # DEATH_CENTER: frames the center move was chosen
@@ -2041,6 +2081,9 @@ class Agent:
     def decide(self, s: State) -> int:
         t_dec = time.perf_counter()
         deadline = t_dec + EVAL_BUDGET_MS / 1000.0 if EVAL_BUDGET_MS > 0 else None
+        if deadline is not None and FRAME_EVAL_MS > 0 and self.frame_t0 is not None:
+            # 状態が届いてから FRAME_EVAL_MS までに評価を終える（判断の前の計算が長かったフレーム。少なくとも EVAL_MIN_MS は使う）
+            deadline = min(deadline, max(self.frame_t0 + FRAME_EVAL_MS / 1000.0, t_dec + EVAL_MIN_MS / 1000.0))
         # 自機の速さ・ショットの速さ: キャラクター（$10D007）と編隊接触後か（$105978）で、P ROM の表から決める
         if s.ram is not None:
             self.speed, self.shot_vy = SPD.p2_speeds(s.ram)
@@ -2558,6 +2601,58 @@ def tee_console(directory):
     return path
 
 
+class SockConn:
+    """MAME とのソケットの読み書き（tss_pipe.PipeConn と同じ使い方）。届いている分をまとめて受け取り、行・バイト数で取り出す。
+    以前は makefile(buffering=0) の readline を使っていて、1 バイトごとに受信の呼び出しをしていた（1 フレームに約 1,200 回。2026-12-23）"""
+
+    def __init__(self, sock):
+        self.sock = sock
+        self.buf = bytearray()
+        self.closed = False
+
+    def _more(self) -> bool:
+        b = self.sock.recv(0x20000)
+        self.buf += b
+        return bool(b)
+
+    def readline(self) -> bytes:
+        frm = 0
+        while True:
+            i = self.buf.find(b"\n", frm)
+            if i >= 0:
+                r = bytes(self.buf[:i + 1])
+                del self.buf[:i + 1]
+                return r
+            frm = len(self.buf)
+            if not self._more():
+                r = bytes(self.buf)
+                self.buf.clear()
+                return r
+
+    def read(self, n: int) -> bytes:
+        while len(self.buf) < n:
+            if not self._more():
+                break
+        r = bytes(self.buf[:n])
+        del self.buf[:n]
+        return r
+
+    def write(self, b) -> int:
+        self.sock.sendall(b)
+        return len(b)
+
+    def pending(self) -> bool:
+        """次のデータがもう届いているか"""
+        if self.buf:
+            return True
+        return bool(select.select([self.sock], [], [], 0)[0])
+
+    def close(self):
+        if not self.closed:
+            self.closed = True
+            self.sock.close()
+
+
 def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[str] = None,
           record_rotate: int = 36000, pipe: Optional[str] = None):
     """MAME からの接続を待ち、毎フレームの状態に入力を返す。
@@ -2568,7 +2663,6 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
     考えるのが遅れて次の状態がもう届いているときは、その状態では考えずに
     前の入力をすぐ返して追いつく（遅れた返事を MAME が 1 フレームずつ使って遅れが残るのを防ぐ）。
     """
-    import select
     agent = Agent()
     perfect = PERFECT
     charge = CHARGE
@@ -2582,6 +2676,10 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
         if perfect is not None:
             perfect.seq = seq             # 次の編隊の予測（手順の側から使えるように）
     log = open(log_path, "w") if log_path else None
+    # 起動のときに読み込んだもの（手順の JSON など）を、ごみ集め（gc）の対象から外す（2026-12-23）: 数百万個の値を調べ直すたびに、
+    # 200 ms 前後（12 フレームほど）返事が止まっていた。起動の後に作った値は、今までどおりごみ集めの対象になる
+    gc.collect()
+    gc.freeze()
     if pipe:
         # FBNeo（Windows 版）の Lua とは名前付きパイプでやり取りする（tss_p2_agent_fbneo.lua。中身の行の並びはソケットと同じ）
         from tss_pipe import PipeServer
@@ -2601,7 +2699,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
             conn, addr = srv.accept()
             conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             print(f"[agent] MAME connected from {addr}", file=sys.stderr)
-            f = conn.makefile("rwb", buffering=0)
+            conn = f = SockConn(conn)
         buf: List[str] = []
         ram = None
         regs = None
@@ -2678,6 +2776,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                 elif line == "E":
                     if not buf:
                         continue
+                    agent.frame_t0 = time.perf_counter()
                     # 届いたデータが途中で欠けていた（MAME 側で取りこぼした）ときは、その状態を捨てて次の「S」から読み直す
                     try:
                         st = parse_state(buf)
@@ -2737,7 +2836,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                                     bits = pb
                             except Exception:
                                 pass
-                    elif (conn.pending() if pipe else select.select([conn], [], [], 0)[0]):
+                    elif conn.pending():
                         skipped += 1          # 次の状態がもう届いている: 考えずに前の入力で追いつく
                         if perfect is not None and hasattr(perfect, "latch_menu_c") and perfect.latch_menu_c(ram):
                             try:
@@ -2868,7 +2967,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                         if rec.frames >= record_rotate:
                             rec.close(); rec = open_rec()
                     if (Agent.ENGULF_COUNT and GAME_SIM is not None and mode != "record"
-                            and not (conn.pending() if pipe else select.select([conn], [], [], 0)[0])):
+                            and not conn.pending()):
                         try:
                             agent.engulf_judge(st, GAME_SIM)      # 返事の後の空き時間に（数えるだけ）
                         except Exception:
@@ -3094,6 +3193,13 @@ def main():
                     help="候補の評価を C の中で行うのをやめ、Python（score_candidate）で行う（結果は同じで、C の方が速い）")
     ap.add_argument("--eval-budget", type=float, default=None, metavar="MS",
                     help="1 回の判断で候補の評価に使う時間の上限（ミリ秒。既定 10。0 で上限なし。C の評価のときだけ）")
+    ap.add_argument("--frame-eval", type=float, default=None, metavar="MS",
+                    help="候補の評価を、状態が届いてから何ミリ秒までに終えるか（既定 13。0 で使わない。--eval-budget の上限と早い方。"
+                         "C の評価のときだけ）")
+    ap.add_argument("--no-hle", action="store_true",
+                    help="先読み（tss_fastsim）で、何も起きないループの繰り返しを C でまとめて進めるのをやめる（結果は同じで、まとめる方が速い）")
+    ap.add_argument("--no-death-c", action="store_true",
+                    help="死神の動きの予測を C ではなく Python で計算する（結果は同じで、C の方が速い）")
     ap.add_argument("--no-stop-on-hit", action="store_true",
                     help="候補の先読みを、2P の体力が減ったフレームで打ち切るのをやめる（打ち切ると速い。tss_fastsim のときだけ）")
     ap.add_argument("--no-boss-check", action="store_true",
@@ -3152,11 +3258,15 @@ def main():
         tee_console(a.record)
     script_dir = os.path.dirname(os.path.abspath(__file__))
     sys.path.insert(0, script_dir)          # tss_sim.py / tss_record.py は同じフォルダに置く
-    global STOP_ON_HIT, SKIP_DISPLAY, C_SCORE, EVAL_BUDGET_MS
+    global STOP_ON_HIT, SKIP_DISPLAY, C_SCORE, EVAL_BUDGET_MS, FRAME_EVAL_MS, DEATH_C, SIM_HLE
     STOP_ON_HIT = not a.no_stop_on_hit
     C_SCORE = not a.no_c_score
     if a.eval_budget is not None:
         EVAL_BUDGET_MS = a.eval_budget
+    if a.frame_eval is not None:
+        FRAME_EVAL_MS = a.frame_eval
+    DEATH_C = not a.no_death_c
+    SIM_HLE = not a.no_hle
     SKIP_DISPLAY = not a.no_skip_display
     if a.rom:
         global GAME_SIM, EVAL_POOL, VALUE_NET, EVAL_SHM
