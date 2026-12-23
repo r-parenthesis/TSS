@@ -188,5 +188,19 @@ version: 16/16 perfects, no errors.
   Host instructions dropped by about 11% and one lookahead got about 7% faster (Linux gcc; median of 30 alternating runs each,
   because timings vary a lot). The results are unchanged (969 checks: 9 directions x 24 frames from 67 states, 400 frames of
   random input, the per-frame call mode and lookahead from a broken state, including the whole RAM, registers and fault counts).
+- **Fast-forwarding small loops** (`fastsim_src/fs_hle.c`, `FastSim(..., hle=True)`; default; disable in the agent with `--no-hle`; 2026-12-23):
+  in 8 small loops (`$002244`, `$007EFE`, `$007FEC`, `$00741C`, `$007A16`, `$02A5EC`, `$00D9A6`, `$0297A6`) that call the objects in
+  order, check hits, copy a list, or search the direction table, the uneventful iterations (empty slots, opponents that do not hit, etc.)
+  are advanced together in C. Iterations where something happens still run in the 68000 code. If that part of the P ROM differs from the
+  original, the loop is left alone. Registers, RAM and clock counts are also the same as without it; the `loop fast-forward` line of
+  `check_fastsim.py` checks this.
+- **Shortcut for work RAM and P ROM accesses** (`fs_mem.h`; 2026-12-23): only the address range is checked (no mapping-table lookup).
+  Together with the fast-forward, a 24-frame lookahead from agent states went from about 1.35 to about 1.04 ms (gcc on Linux).
+  Compared with the build before the change in 4,560 cases (about 300,000 frames, including broken states), the results, RAM, registers,
+  faults and clock counts were all the same.
+- **Reaper movement prediction** (`_tss_fastsim.death_arrival`, `death_escape`, `fs_death.h`; 2026-12-23; disable with `--no-death-c`):
+  the same computation as `death_arrival` and `Agent.death_escape_cont` in `tss_p2_agent.py`, done in C (about 30 times faster). The results
+  are the same; the `reaper prediction` line of `check_fastsim.py` checks this. Values C does not handle (non-integer positions etc.) are computed in Python.
+- The agent also works with an old `.pyd` that lacks these three (it is just not faster).
 - Musashi has one CPU per process. Several `FastSim` objects can be created in one process, but they do not run in parallel
   (to run in parallel, use separate processes with `--workers` as before).

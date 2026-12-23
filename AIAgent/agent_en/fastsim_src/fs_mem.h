@@ -19,10 +19,14 @@ void fs_fault(void);
 #if defined(_MSC_VER)
 #include <stdlib.h>
 #define FS_UNLIKELY(x) (x)
+#define FS_INLINE __forceinline
+#define FS_SLOW __declspec(noinline)
 #define FS_BSWAP16(x) _byteswap_ushort(x)
 #define FS_BSWAP32(x) _byteswap_ulong(x)
 #else
 #define FS_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#define FS_INLINE inline __attribute__((always_inline))
+#define FS_SLOW __attribute__((noinline, unused))
 #define FS_BSWAP16(x) __builtin_bswap16(x)
 #define FS_BSWAP32(x) __builtin_bswap32(x)
 #endif
@@ -39,37 +43,90 @@ static inline int fs_rom_write(unsigned a) {
     (*g_rom_writes)++;
     return 1;
 }
-static inline unsigned fs_read_8(unsigned a) {
+/* Reads and writes that look up the mapping table (for addresses that do not fit the fast path below) */
+static FS_SLOW unsigned fs_read_8_slow(unsigned a) {
     a &= 0xFFFFFF;
     if (FS_UNLIKELY(!fs_mapped(a))) { fs_fault(); return 0; }
     return g_mem[a];
 }
-static inline unsigned fs_read_16(unsigned a) {
+static FS_SLOW unsigned fs_read_16_slow(unsigned a) {
     a &= 0xFFFFFF;
     if (FS_UNLIKELY(!fs_mapped(a) || ((a & 0xFFF) == 0xFFF && !fs_mapped(a + 1)))) { fs_fault(); return 0; }
     return fs_ld16(g_mem + a);
 }
-static inline unsigned fs_read_32(unsigned a) {
+static FS_SLOW unsigned fs_read_32_slow(unsigned a) {
     a &= 0xFFFFFF;
     if (FS_UNLIKELY(!fs_mapped(a) || ((a & 0xFFF) > 0xFFC && !fs_mapped(a + 3)))) { fs_fault(); return 0; }
     return fs_ld32(g_mem + a);
 }
-static inline void fs_write_8(unsigned a, unsigned v) {
+static FS_SLOW void fs_write_8_slow(unsigned a, unsigned v) {
     a &= 0xFFFFFF;
     if (FS_UNLIKELY(!fs_mapped(a))) { fs_fault(); return; }
     if (fs_rom_write(a)) return;
     g_mem[a] = (uint8_t)v;
 }
-static inline void fs_write_16(unsigned a, unsigned v) {
+static FS_SLOW void fs_write_16_slow(unsigned a, unsigned v) {
     a &= 0xFFFFFF;
     if (FS_UNLIKELY(!fs_mapped(a) || ((a & 0xFFF) == 0xFFF && !fs_mapped(a + 1)))) { fs_fault(); return; }
     if (fs_rom_write(a)) return;
     fs_st16(g_mem + a, v);
 }
-static inline void fs_write_32(unsigned a, unsigned v) {
+static FS_SLOW void fs_write_32_slow(unsigned a, unsigned v) {
     a &= 0xFFFFFF;
     if (FS_UNLIKELY(!fs_mapped(a) || ((a & 0xFFF) > 0xFFC && !fs_mapped(a + 3)))) { fs_fault(); return; }
     if (fs_rom_write(a)) return;
     fs_st32(g_mem + a, v);
+}
+
+/* Fast path (2026-12-23): work RAM ($100000-$10FFFF) and the fixed P ROM area ($000000-$0FFFFF; read only) are accessed after checking only
+   the address range. g_fs_fast is 1 when both are fully mapped and RAM is writable (fast_check in _tss_fastsim.c) */
+extern int g_fs_fast;
+#define FS_LIKELY(x) (!FS_UNLIKELY(!(x)))
+#define FS_IN_RAM(a, n) FS_LIKELY((a) - 0x100000u <= 0x10000u - (n) && g_fs_fast)
+#define FS_IN_ROM(a, n) FS_LIKELY((a) <= 0x100000u - (n) && g_fs_fast)
+static FS_INLINE unsigned fs_read_8(unsigned a) {
+    a &= 0xFFFFFF;
+    if (FS_IN_RAM(a, 1u)) return g_mem[a];
+    if (FS_IN_ROM(a, 1u)) return g_mem[a];
+    return fs_read_8_slow(a);
+}
+static FS_INLINE unsigned fs_read_16(unsigned a) {
+    a &= 0xFFFFFF;
+    if (FS_IN_RAM(a, 2u)) return fs_ld16(g_mem + a);
+    if (FS_IN_ROM(a, 2u)) return fs_ld16(g_mem + a);
+    return fs_read_16_slow(a);
+}
+static FS_INLINE unsigned fs_read_32(unsigned a) {
+    a &= 0xFFFFFF;
+    if (FS_IN_RAM(a, 4u)) return fs_ld32(g_mem + a);
+    if (FS_IN_ROM(a, 4u)) return fs_ld32(g_mem + a);
+    return fs_read_32_slow(a);
+}
+static FS_INLINE void fs_write_8(unsigned a, unsigned v) {
+    a &= 0xFFFFFF;
+    if (FS_IN_RAM(a, 1u)) { g_mem[a] = (uint8_t)v; return; }
+    fs_write_8_slow(a, v);
+}
+static FS_INLINE void fs_write_16(unsigned a, unsigned v) {
+    a &= 0xFFFFFF;
+    if (FS_IN_RAM(a, 2u)) { fs_st16(g_mem + a, v); return; }
+    fs_write_16_slow(a, v);
+}
+static FS_INLINE void fs_write_32(unsigned a, unsigned v) {
+    a &= 0xFFFFFF;
+    if (FS_IN_RAM(a, 4u)) { fs_st32(g_mem + a, v); return; }
+    fs_write_32_slow(a, v);
+}
+/* Instruction fetch (almost always from the fixed P ROM area) */
+static FS_INLINE unsigned fs_fetch_16(unsigned a) {
+    a &= 0xFFFFFF;
+    if (FS_IN_ROM(a, 2u)) return fs_ld16(g_mem + a);
+    return fs_read_16_slow(a);
+}
+/* Instruction fetch (almost always from the fixed P ROM area) */
+static FS_INLINE unsigned fs_fetch_32(unsigned a) {
+    a &= 0xFFFFFF;
+    if (FS_IN_ROM(a, 4u)) return fs_ld32(g_mem + a);
+    return fs_read_32_slow(a);
 }
 #endif

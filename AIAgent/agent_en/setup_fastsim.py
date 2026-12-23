@@ -1,7 +1,7 @@
 from setuptools import setup, Extension
 import os
 src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fastsim_src")
-files = ["_tss_fastsim.c", "m68kcpu.c", "m68kops.c", "m68kdasm.c", os.path.join("softfloat", "softfloat.c")]
+files = ["_tss_fastsim.c", "fs_hle.c", "m68kcpu.c", "m68kops.c", "m68kdasm.c", os.path.join("softfloat", "softfloat.c")]
 # Environment variables (with gcc on Linux / MinGW):
 #   FS_PGO=gen  build a version that records how it runs (writes .gcda files to FS_PGO_DIR)
 #   FS_PGO=use  build a version optimized with that record (README_fastsim.md, "profile-guided build")

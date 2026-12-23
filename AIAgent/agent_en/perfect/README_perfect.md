@@ -2439,3 +2439,32 @@ Destroying 3 reverse attacks by blasts within one chain turns the third one into
 - 58 lure moves were started; 45 sent a boss attack, and 13 were stopped because it was not predicted any more. A plan was given up 17 times. No reply was late in the part where they were counted (about 52,000 frames of the first run).
 - The one hit on 2P (a K.O. by a reaper) came about 10,000 frames after the last lure move had started, when the opponent's boss and a reaper drove us into a corner (no bombs left).
 - 1P took no damage in any of the matches, so the effect on winning has not been confirmed.
+
+## Faster replies after a reaper appears (2026-12-23)
+
+In recordings of 9 scenes with a reaper, 38% of the replies did not make it within one frame (16.7 ms).
+
+1. **Faster lookahead** (`--no-hle` disables part of it) and **reaper prediction in C** (disable with `--no-death-c`).
+   Neither changes the results (README_fastsim.md). The reaper prediction used to take about 2.8 ms per frame on average.
+2. **What is loaded at startup is excluded from garbage collection** (`gc.freeze`). Each time the millions of values in the plan JSON etc. were
+   re-examined, about once per 1,000 frames, the reply stopped for around 200 ms.
+3. **The state from MAME is received in bulk** (`SockConn`). Previously there was one receive call per byte (about 1,200 per frame).
+4. **The deadline for evaluating candidates counts from the arrival of the state** (`FRAME_EVAL_MS` 13 ms, `--frame-eval`; 0 = off).
+   `--eval-budget` (10 ms) counts from the start of the decision, so frames with long work before it (luring reverse attacks, clearing zakos, etc.) were late.
+   Even when that work is long, evaluation gets at least `EVAL_MIN_MS` (4 ms).
+5. **Lighter computation for clearing zakos** (`ZakoPaths.predict_seq` etc.; same results in 29,186 recorded frames; about 26% shorter).
+
+Time to reply when the recorded states are sent in order at 60 fps (Linux; the left two columns are while a reaper is out, the right two while none is):
+
+| | Before | Now | Before | Now |
+|---|---|---|---|---|
+| Replies | 4,995 | 4,995 | 956 | 956 |
+| Mean | 12.61 ms | 7.29 ms | 8.09 ms | 6.10 ms |
+| 90% | 23.44 ms | 14.39 ms | 17.68 ms | 14.07 ms |
+| 99% | 35.43 ms | 19.92 ms | 25.17 ms | 20.19 ms |
+| Max | 255.7 ms | 37.7 ms | 215.8 ms | 36.6 ms |
+| Over 16.7 ms | 1,888 (37.8%) | 121 (2.4%) | 117 (12.2%) | 18 (1.9%) |
+
+With all time limits removed, the replies before and now were the same in all 10,481 states.
+In 63 free-running matches each from scenes with a reaper (run in the lookahead emulator, where the game waits for the reply), 2P was hit 0 times both before and now,
+and used 1 bomb before and 3 now. Timing on Windows and in real MAME matches has not been measured.

@@ -13,6 +13,7 @@
 #include <string.h>
 #include <stdint.h>
 #include "m68k.h"
+#include "fs_hle.h"
 
 #ifdef FS_PROFILE
 /* 計測用のビルド（setup_fastsim.py で FS_PROFILE=1）: 先読み中の番地ごとの命令数と、C の中の時間 */
@@ -42,6 +43,7 @@ typedef struct {
     uint8_t readonly[NPAGES];        /* ROM の領域。実機と同じく、ゲームの書き込みは無視する */
     unsigned char *ctx;              /* Musashi の CPU の状態 */
     long faults, waits;
+    int hle, hle_on;                 /* 小さいループの早送り（fs_hle.c）: 使う所（ビット。0 = 使わない）・今 ILLEGAL を置いてある所 */
     long long rom_writes;            /* 無視した ROM への書き込みの回数（壊れた局面から先読みしたときなど） */
 } Core;
 
@@ -77,6 +79,7 @@ static int r_score;                   /* 1: 記録の代わりに、候補の評
 typedef struct { PyObject *fn; int kind; int konst; int n; int *seq; } Input;   /* kind: 0 なし 1 関数 2 並び 3 定数 */
 static Input r_in[3];
 
+int g_fs_fast = 0;                       /* fs_mem.h の速い経路を使えるか（fast_check） */
 uint8_t g_mapped_tab[NPAGES];            /* 今の Core の mapped の写し（fs_mem.h の読み書きが使う） */
 static inline int mapped(unsigned int a) { return g_mapped_tab[(a & 0xFFFFFF) >> PAGE_SHIFT]; }
 static inline void fault(void) { g_fault = 1; g_stop = 1; m68k_end_timeslice(); }
@@ -374,6 +377,7 @@ static void stop_at(unsigned pc) {
 /* ILLEGAL 命令（$4AFC）の処理。1 を返すと、例外にせずに続ける（PC は命令の次を指している） */
 int fs_illg(int opcode) {
     unsigned pc = (m68k_get_reg(NULL, M68K_REG_PC) - 2) & 0xFFFFFF;
+    if (g_mode != MODE_IDLE && fs_hle_run(pc)) return 1;
     if (g_mode == MODE_CALL) {
         if (pc == STOP_ADDR) { stop_at(pc); return 1; }
         if (pc == WAIT_CALL) { (*g_waits)++; stop_at(pc); return 1; }
@@ -435,11 +439,28 @@ static void patch_stops(uint8_t *m) {
 /* ---- Core ---- */
 static Core *g_cur = NULL;
 
+/* 小さいループの早送り（fs_hle.c）の ILLEGAL 命令を、設定に合わせて置く・元に戻す（run / call / score のたびに確かめる） */
+static void hle_sync(Core *self) {
+    if (self->hle == self->hle_on) return;
+    if (self->hle_on) fs_hle_unpatch(self->mem);
+    if (self->hle) fs_hle_patch(self->mem, (unsigned)self->hle);
+    self->hle_on = self->hle;
+}
+
+/* P ROM の固定の領域と作業用 RAM がすべて割り当て済みで、RAM に書けるか（fs_mem.h の速い経路の条件） */
+static void fast_check(Core *self) {
+    int ok = 1;
+    for (unsigned a = 0; a < 0x110000u; a += 1u << PAGE_SHIFT)
+        if (!self->mapped[a >> PAGE_SHIFT] || (a >= 0x100000u && self->readonly[a >> PAGE_SHIFT])) { ok = 0; break; }
+    g_fs_fast = ok;
+}
+
 static void activate(Core *self) {
     if (g_cur == self) return;
     if (g_cur) m68k_get_context(g_cur->ctx);
     g_mem = self->mem; g_mapped = self->mapped; g_readonly = self->readonly; g_rom_writes = &self->rom_writes;
     memcpy(g_mapped_tab, self->mapped, NPAGES);
+    fast_check(self);
     m68k_set_context(self->ctx);
     g_cur = self;
 }
@@ -458,6 +479,7 @@ static int Core_init(Core *self, PyObject *args, PyObject *kw) {
     memset(self->mapped, 0, sizeof(self->mapped));
     memset(self->readonly, 0, sizeof(self->readonly));
     self->rom_writes = 0;
+    self->hle = self->hle_on = 0;
     if (g_cur) m68k_get_context(g_cur->ctx);
     m68k_get_context(self->ctx);        /* 初期状態（すぐ後に set_regs で上書きされる） */
     if (g_cur) m68k_set_context(g_cur->ctx);
@@ -474,7 +496,7 @@ static PyObject *Core_map(Core *self, PyObject *args) {
     unsigned int addr, size;
     if (!PyArg_ParseTuple(args, "II", &addr, &size)) return NULL;
     for (unsigned a = addr; a < addr + size && a < MEM_SIZE; a += (1u << PAGE_SHIFT)) self->mapped[a >> PAGE_SHIFT] = 1;
-    if (g_cur == self) memcpy(g_mapped_tab, self->mapped, NPAGES);
+    if (g_cur == self) { memcpy(g_mapped_tab, self->mapped, NPAGES); fast_check(self); }
     Py_RETURN_NONE;
 }
 
@@ -483,6 +505,7 @@ static PyObject *Core_map_readonly(Core *self, PyObject *args) {
     unsigned int addr, size;
     if (!PyArg_ParseTuple(args, "II", &addr, &size)) return NULL;
     for (unsigned a = addr; a < addr + size && a < MEM_SIZE; a += (1u << PAGE_SHIFT)) self->readonly[a >> PAGE_SHIFT] = 1;
+    if (g_cur == self) fast_check(self);
     Py_RETURN_NONE;
 }
 
@@ -490,6 +513,7 @@ static PyObject *Core_mem_write(Core *self, PyObject *args) {
     unsigned int addr; Py_buffer b;
     if (!PyArg_ParseTuple(args, "Iy*", &addr, &b)) return NULL;
     if (addr + (unsigned)b.len > MEM_SIZE) { PyBuffer_Release(&b); PyErr_SetString(PyExc_ValueError, "out of range"); return NULL; }
+    if (addr < 0x100000u && self->hle_on) { fs_hle_unpatch(self->mem); self->hle_on = 0; }   /* P ROM が変わる: 次に確かめ直す */
     memcpy(self->mem + addr, b.buf, b.len);
     PyBuffer_Release(&b);
     Py_RETURN_NONE;
@@ -597,6 +621,7 @@ static PyObject *Core_run(Core *self, PyObject *args) {
 
     activate(self);
     patch_stops(self->mem);
+    hle_sync(self);
     set_regs18(v);
 
     r_out = PyList_New(0); r_ppos = PyList_New(0); r_boxes = rec ? PyList_New(0) : NULL;
@@ -736,6 +761,7 @@ static PyObject *Core_score(Core *self, PyObject *args) {
 
     activate(self);
     patch_stops(self->mem);
+    hle_sync(self);
     memcpy(ram0, self->mem + RAM_BASE_ADDR, RAM_BYTES);
     g_waits = &self->waits;
     double t_start = fs_now();
@@ -903,6 +929,7 @@ static PyObject *Core_call(Core *self, PyObject *args) {
     if (!PyArg_ParseTuple(args, "IIL", &addr, &a5, &max_insn)) return NULL;
     activate(self);
     patch_stops(self->mem);
+    hle_sync(self);
     unsigned sp = STOP_ADDR + 0xFF00;
     wr32(self->mem, sp, STOP_ADDR);
     m68k_set_reg(M68K_REG_SR, 0x2700);
@@ -1063,13 +1090,25 @@ static PyMethodDef Core_methods[] = {
     {NULL}
 };
 
+static PyObject *Core_get_hle(Core *self, void *c) { return PyLong_FromLong(self->hle); }
+static int Core_set_hle(Core *self, PyObject *v, void *c) {
+    if (!v || PyBool_Check(v)) { self->hle = v == Py_True ? 0xFFFF : 0; return 0; }
+    long x = PyLong_AsLong(v);
+    if (x == -1 && PyErr_Occurred()) return -1;
+    self->hle = (int)(x & 0xFFFF);
+    return 0;
+}
+
 static PyGetSetDef Core_getset[] = {
+    {"hle", (getter)Core_get_hle, (setter)Core_set_hle, "fast-forward the small hot loops (fs_hle.c)", NULL},
     {"faults", (getter)Core_get_faults, (setter)Core_set_faults, "faults", NULL},
     {"waits", (getter)Core_get_faults, (setter)Core_set_faults, "waits", (void *)1},
     {"last_insn", (getter)Core_get_insn, NULL, "rough number of instructions of the last call (clock cycles / 12)", NULL},
     {"rom_writes", (getter)Core_get_rom_writes, NULL, "ignored writes to the ROM area", NULL},
     {NULL}
 };
+
+#include "fs_death.h"
 
 static PyTypeObject CoreType = {
     PyVarObject_HEAD_INIT(NULL, 0)
@@ -1083,6 +1122,9 @@ static PyTypeObject CoreType = {
     .tp_getset = Core_getset,
 };
 
+#define DEATH_METHODS \
+    {"death_arrival", py_death_arrival, METH_VARARGS, "tss_p2_agent.death_arrival と同じ計算"}, \
+    {"death_escape", py_death_escape, METH_VARARGS, "tss_p2_agent.Agent.death_escape_cont と同じ計算"},
 #ifdef FS_PROFILE
 static PyObject *prof_enable(PyObject *m, PyObject *a) {
     if (!g_hist) g_hist = calloc(MEM_SIZE / 2, 4);
@@ -1099,10 +1141,11 @@ static PyObject *prof_hist(PyObject *m, PyObject *a) {
     return PyBytes_FromStringAndSize((const char *)g_hist, MEM_SIZE / 2 * 4);
 }
 static PyMethodDef mod_methods[] = {
+    DEATH_METHODS
     {"prof_enable", prof_enable, METH_NOARGS, ""}, {"prof_stats", prof_stats, METH_NOARGS, ""},
     {"prof_hist", prof_hist, METH_NOARGS, ""}, {NULL, NULL, 0, NULL}};
 #else
-static PyMethodDef mod_methods[] = {{NULL, NULL, 0, NULL}};
+static PyMethodDef mod_methods[] = {DEATH_METHODS {NULL, NULL, 0, NULL}};
 #endif
 static struct PyModuleDef moddef = {PyModuleDef_HEAD_INIT, "_tss_fastsim", "TSS fast lookahead core (Musashi)", -1, mod_methods};
 

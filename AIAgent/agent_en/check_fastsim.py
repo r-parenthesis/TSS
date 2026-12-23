@@ -145,6 +145,61 @@ def check_score(sim) -> bool:
     return not bad
 
 
+def check_hle(rom, bios, FastSim) -> bool:
+    """Fast-forwarding the uneventful iterations of small loops in C (fastsim_src/fs_hle.c): are the look-ahead results, RAM,
+    registers and the rough instruction count all the same as without it?"""
+    a, b = FastSim(rom, bios, hle=False), FastSim(rom, bios, hle=True)
+    if not hasattr(b.core, "hle"):
+        print("loop fast-forward: this _tss_fastsim is an old build without it; skipped")
+        return True
+    n = bad = 0
+    for name, rec, inp in cases():
+        pat = INPUTS[int(name.rsplit("#", 1)[1])]
+        seq = [pat[i % len(pat)] for i in range(STOP_FRAMES)]
+        r = []
+        for sim in (a, b):
+            sim.record_boxes = True
+            out = sim.predict_run(rec.ram, rec.regs, STOP_FRAMES, p2_input=seq, p1_input=seq)
+            r.append((digest(sim, out), sim.core.get_regs(), sim.core.last_insn))
+        n += 1
+        bad += r[0] != r[1]
+    print(f"loop fast-forward: {n - bad}/{n} same results ({STOP_FRAMES} frames)")
+    return not bad
+
+
+def check_death() -> bool:
+    """Is the reaper prediction computed in C (death_arrival, death_escape) the same as the Python one (random positions and speeds)?"""
+    import random
+    from types import SimpleNamespace as NS
+    import tss_p2_agent as A
+    if not hasattr(A._FS, "death_escape"):
+        print("reaper prediction: this _tss_fastsim is an old build without it; skipped")
+        return True
+    rnd = random.Random(1)
+    ag = A.Agent()
+    n, bad, keep = 300, 0, A.DEATH_C
+    for _ in range(n):
+        ds = [NS(x=rnd.randrange(0x8000, 0xE000), y=rnd.randrange(0x3800, 0xB800), heading=rnd.randrange(0x8000),
+                 dtimer=rnd.randrange(120), slot=i, box=rnd.choice((None, (-1024, 1000, -900, 1100))))
+              for i in range(rnd.choice((1, 1, 2, 4)))]
+        ram = bytearray(0x10000)
+        inv = rnd.choice((0xFFFF, 0xFFFF, rnd.randrange(80)))
+        ram[A.INV_ADDR], ram[A.INV_ADDR + 1] = inv >> 8, inv & 0xFF
+        s = NS(deaths=ds, x=rnd.randrange(*A.FIELD_X), y=rnd.randrange(*A.FIELD_Y), ram=ram,
+               death_turn=rnd.randrange(0x40, 0x181), death_speed=rnd.randrange(0x60, 0x101))
+        ag.speed, ag.freeze_left = rnd.choice((256, 320, 448)), rnd.choice((0, 0, 20))
+        pts = [(rnd.randrange(*A.FIELD_X), rnd.randrange(*A.FIELD_Y)) for _ in range(20)]
+        path = rnd.choice((None, lambda t: pts[t // 40]))
+        plan = rnd.choice((rnd.choice(A.MOVES), [rnd.choice(A.MOVES) for _ in range(24)]))
+        r = []
+        for A.DEATH_C in (True, False):
+            r.append((A.death_arrival(s, freeze=ag.freeze_left, me_path=path), ag.death_escape_cont(s, plan)))
+        bad += r[0] != r[1]
+    A.DEATH_C = keep
+    print(f"reaper prediction: {n - bad}/{n} same results")
+    return not bad
+
+
 def check_avoid(sim) -> bool:
     """Avoiding direction of plan controllers: whether the result computed in C (Core.avoid_pick) is the same as the Python
     code (the avoid part of tss_perfect.PlanController._move_bits and tss_perfect_play.EvadeController). Compared on states
@@ -290,6 +345,9 @@ def main():
     ok = ok and check_score(fast)
     # whether the avoiding direction of plan controllers computed in C (avoid_pick) is the same as the Python code
     ok = ok and check_avoid(fast)
+    # Do the loop fast-forward and the C reaper prediction give the same results as without them (2026-12-23)?
+    ok = check_hle(a.rom, a.bios, FastSim) and ok
+    ok = check_death() and ok
     # Speed
     name, rec, inp = next(iter(cases()))
     for label, s_ in (("", fast), (" (without skipping the display)", sim)):

@@ -376,6 +376,40 @@ class ZakoPaths:
             return (z["last"][0] + z["v"][0] * k, z["last"][1] + z["v"][1] * k)
         return None
 
+    def predict_seq(self, slot, n):
+        """[predict(slot, 1), predict(slot, 2), ...], up to n items, stopping before the first unknown; if one is "gone", it is the last.
+        Same result as calling predict one by one, but looks up the candidate table only once (2026-12-23)"""
+        z = self.track.get(slot)
+        if z is None:
+            return []
+        lx, ly = z["last"]
+        dx, dy = z["v"]
+        if not z["cands"] or z["lost"]:
+            return [(lx + dx * k, ly + dy * k) for k in range(1, min(n, LIN_MAX) + 1)] if z["lost"] else []
+        vs = self.variants(z["sp"], z["skey"])
+        out = None
+        for c, off, bx, by in self._best(z):
+            xs, ys, valid, exit_, lin = vs[c]
+            a0 = z["age"] + off
+            m = n if out is None else len(out)
+            seq = [(bx + X, by + Y) for X, Y in zip(xs[a0 + 1:min(valid, a0 + m + 1)], ys[a0 + 1:min(valid, a0 + m + 1)])]
+            while len(seq) < m:
+                k = len(seq) + 1
+                if exit_ and a0 + k >= len(xs):
+                    seq.append("gone")
+                    break
+                if lin is None or a0 < lin or k > LIN_MAX:
+                    break
+                seq.append((lx + dx * k, ly + dy * k))
+            if out is None:
+                out = seq
+            else:                               # up to just before the candidates differ
+                j = 0
+                while j < len(seq) and j < len(out) and seq[j] == out[j]:
+                    j += 1
+                out = out[:j]
+        return out or []
+
     def exit_in(self, slot):
         """Frames until the zako in slot `slot` leaves the screen (None if unknown)"""
         z = self.track.get(slot)
@@ -498,14 +532,7 @@ class ZakoClear:
                 continue
             kind, bub, lv, hp = ram[o + 0x7B], ram[o + 0x7C], ram[o + 0x7A], ram[o + 0x90]
             self.info[i] = (kind, bub, lv, hp, zako_half(lv))
-            seq = []
-            for k in range(1, self.H + 1):
-                p = self.zp.predict(i, k)
-                if p is None:
-                    break
-                seq.append(p)
-                if p == "gone":
-                    break
+            seq = self.zp.predict_seq(i, self.H)
             if seq and seq[-1] != "gone" and len(seq) < self.H:
                 # extend the unknown part in a straight line with the movement of the last 2 frames (or the current movement)
                 z = self.zp.track.get(i)
@@ -598,14 +625,14 @@ class ZakoClear:
     def _safe_at(self, i, x, y, tf, th):
         """Whether staying at the shooting position (x, y) from SAFE_PRE frames before firing until SAFE_POST frames after the hit
         (for the target, until the hit) keeps the player farther than SAFE from every zako box (as far as the table knows)"""
+        lo = max(1, tf - self.SAFE_PRE) - 1
         for z, (kind, bub, lv, hp, half) in self.info.items():
-            seq = self.preds.get(z, ())
-            end = th if z == i else th + self.SAFE_POST
-            for k in range(max(1, tf - self.SAFE_PRE), min(end, len(seq)) + 1):
-                p = seq[k - 1]
+            r = half + self.SAFE
+            x0, x1, y0, y1 = x - r, x + r, y - r, y + r
+            for p in self.preds.get(z, ())[lo:th if z == i else th + self.SAFE_POST]:
                 if p == "gone":
                     break
-                if abs(p[0] - x) < half + self.SAFE and abs(p[1] - y) < half + self.SAFE:
+                if x0 < p[0] < x1 and y0 < p[1] < y1:
                     return False
         return True
 
