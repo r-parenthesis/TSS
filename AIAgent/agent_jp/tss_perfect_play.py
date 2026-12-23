@@ -18,6 +18,7 @@ tss_perfect.py で見つけた手順（perfect/tss_perfect_lib.json）を、tss_
             その場で、ショットが届くまでのフレーム数から決める（起爆するザコを倒す時刻を基準にする）
 どの手順も、編隊が始まった局面から 1 フレームずつ数えたフレームで書かれている。
 """
+import copy
 import json
 import struct
 import time
@@ -544,7 +545,9 @@ class PerfectPlayer:
         self.agent_char = None   # 2P のキャラクター（$10D007）
         self.det_extra = 0       # 起爆の締め切り（DET_DEADLINE）: 救済でショットを遅らせた分だけ締め切りも遅らせる
         self.det_why = None
-        self.det_stats = {"aborted": 0}
+        self.det_stats = {"aborted": 0, "collapsed": 0, "collapse_checked": 0, "collapse_delayed": 0}
+        self.collapse_at = None  # かわした後、手順が崩れていないかをまだ確かめていない（戻った時刻）
+        self.collapse_i = self.collapse_to = 0   # 次に試すショットの遅らせ方（COLLAPSE_DELAYS の番号）/ 時間切れでやり直した回数
         self.os_stats = {"checked": 0, "switched": 0, "kept": 0, "sims": 0, "bridge_checked": 0, "bridged": 0, "spawned": 0,
                          "next_checked": 0, "next_spawned": 0}
         self.xs, self.xs_job, self.xs_ctx, self.xs_ctx0, self.xs_tried = None, None, None, None, False
@@ -861,6 +864,8 @@ class PerfectPlayer:
         self.aim_checked, self.pre_dodge = set(), None
         self.move_check_next = -1
         self.det_extra = 0
+        self.collapse_at = None
+        self.collapse_i = self.collapse_to = 0
         # 編隊 12: 泡の外し漏らしで分ける（tss_bubble12.Bubble12）。体力がそろう編隊には泡がないので使わない
         self.bubble12 = None
         self.cur_even = self.EVEN_PLANS and bool(ram[S2 + 0x512])
@@ -1140,6 +1145,16 @@ class PerfectPlayer:
                     self.dodging = None
                     self.log(f"[perfect] formation {key}: t={t} back to the plan"
                              + (f" (after waiting {waited} frames)" if waited else ""))
+                    self.collapse_at = t if self.COLLAPSE_CHECK and not self.demo else None
+                    self.collapse_i = self.collapse_to = 0
+                if self.collapse_at is not None and self.oneshot is None and self.lure is None:
+                    why = self._collapsed(s, key, ctl, entry, t)
+                    if why:
+                        self.det_stats["collapsed"] += 1
+                        self._finish(False, f"plan check after a dodge at t={t}: {why}, back to normal play")
+                        self.prev_ptr = ptr
+                        return None
+                    entry = self.active[1]
                 if not self.demo and self.AIM_DODGE:
                     # 手順の途中で飛び出す攻撃: 手順の位置を狙って落ちてくるなら、飛び出す直前に横へずれて狙いをそらす
                     try:
@@ -3812,20 +3827,31 @@ class PerfectPlayer:
     DET_DEADLINE = True
     DET_GRACE = 30
 
-    def _det_late(self, ram, entry, t):
-        """起爆の締め切りを過ぎたのに起爆していなければ True（理由は self.det_why）。
-        体力がそろう編隊は "det_at_even"、オーブ入りの編隊はオーブ入りの手順（orb_plans）の "det_at_orb" を使う（ふつうの手順を
-        オーブ入りの編隊で使うときは、オーブで起爆の時刻が変わるので使わない）。フィーバーの編隊では使わない"""
+    def _det_plan(self, entry):
+        """手順の起爆の時刻（ずらす前）。使わない編隊（フィーバー・測っていない）なら None"""
         if getattr(self, "cur_fever", False):
-            return False
+            return None
         even, orb = getattr(self, "cur_even", False), getattr(self, "cur_orb", False)
         d = entry.get("det_at_even" if even else "det_at_orb" if orb else "det_at")
         if not d:
-            return False
+            return None
         ch = self.agent_char
         det = d.get(str(self.CHAR_ALIAS.get(ch, ch))) if ch is not None else None
         if det is None:
             det = max(d.values())   # このキャラクターで測れていなければ、いちばん遅いキャラクターの時刻
+        return det
+
+    def _det_limit(self, entry):
+        det = self._det_plan(entry)
+        return None if det is None else det + self.det_extra + self.DET_GRACE
+
+    def _det_late(self, ram, entry, t):
+        """起爆の締め切りを過ぎたのに起爆していなければ True（理由は self.det_why）。
+        体力がそろう編隊は "det_at_even"、オーブ入りの編隊はオーブ入りの手順（orb_plans）の "det_at_orb" を使う（ふつうの手順を
+        オーブ入りの編隊で使うときは、オーブで起爆の時刻が変わるので使わない）。フィーバーの編隊では使わない"""
+        det = self._det_plan(entry)
+        if det is None:
+            return False
         limit = det + self.det_extra + self.DET_GRACE
         if t <= limit:
             return False
@@ -3834,6 +3860,108 @@ class PerfectPlayer:
         self.det_why = (f"no detonation by t={limit} (planned at t={det}"
                         + (f", shots delayed by {self.det_extra}" if self.det_extra else "") + ")")
         return True
+
+    # 手順が崩れていないかの確認（COLLAPSE_CHECK。--no-collapse-check で止める。2026-12-24）: かわした後に手順へ戻るとき、まだ起爆して
+    # いなければ、手順の続きを起爆の締め切りまで先読みする。残りのショットをすべて撃っても 1 匹も爆発で倒れず、締め切りを過ぎるか
+    # 当たるなら、手順は崩れている。残りのショットを遅らせれば（COLLAPSE_DELAYS）パーフェクトになるならそうし、だめなら、
+    # それまで COLLAPSE_LEAD フレームを切ったところで手順をやめる（余裕があるうちに、ふだんの動きでザコを倒す）。12/24 のテストプレイの編隊 15 では、かわして戻るのが遅れ、移動の途中で
+    # 撃ったショットがすべて外れたのに、手順どおりに隅へ動いて待ち、降りてきたザコに追いつめられてボムを使った
+    COLLAPSE_CHECK = True
+    COLLAPSE_DELAYS = (6, 12, 18, 24)
+    COLLAPSE_LEAD = 60         # 当たる・締め切りを過ぎるまでがこれより長ければ、まだやめず、COLLAPSE_EVERY フレーム後に確かめ直す
+    COLLAPSE_EVERY = 8
+    COLLAPSE_WITHIN = 6        # 時間が足りなければ、このフレーム数までは次のフレームに回す
+
+    def _collapsed(self, s, key, ctl, entry, t):
+        """手順が崩れていれば理由、崩れていなければ None（上の説明）。ショットを遅らせて直せるなら、遅らせて None"""
+        ram = s.ram
+        if t < self.collapse_at:
+            return None
+        t0, self.collapse_at = self.collapse_at, None
+        if (self.plan_sim is None or s.regs is None or self.evaluator is None or ram[S2 + 0x50F]
+                or ram[S2 + 0x50E] > len(P.Env.zako(ram))):
+            return None
+        if self._time_left() <= 0.006 and t - t0 < self.COLLAPSE_WITHIN:
+            self.collapse_at = t0
+            return None
+        self.det_stats["collapse_checked"] += 1
+        limit = self._det_limit(entry)
+        if limit is None:
+            return None
+        # 先読みの中の 1P は避けないので、体力が少ないと K.O. されてフィールドのザコがすべて消える: 体力を満タンにして確かめる
+        s = copy.copy(s)
+        ram = bytearray(ram)
+        ram[LIFE1] = 40
+        s.ram = bytes(ram)
+        try:
+            r = self._plan_until_detonation(s, key, ctl, entry, t, limit)
+            if r is None:
+                return None
+            shots = [i for i, _f in plan_shots(ctl, t)]
+            delays = self.COLLAPSE_DELAYS if shots else ()
+            while self.collapse_i < len(delays):
+                if self._time_left() <= 0.004 and r[1] - t > self.COLLAPSE_WITHIN:
+                    self.collapse_at = t + 1              # 時間切れ: 次のフレームで続きから試す
+                    return None
+                dl = delays[self.collapse_i]
+                self.collapse_i += 1
+                c = self._full_check(s, key, ctl, entry, t, None, shots, dl)
+                if c == "timeout" and self.collapse_to < len(delays):
+                    self.collapse_i -= 1                  # 途中で時間切れ: 次のフレームで同じ量から
+                    self.collapse_to += 1
+                    self.collapse_at = t + 1
+                    return None
+                if c and c != "timeout" and c[0]:
+                    self.active[1] = shift_shot_targets(entry, ctl, t, self.st_used, shots, dl, shot_char(self))
+                    shift_shots(ctl, shots, dl, t)
+                    self.det_extra += dl
+                    self.det_stats["collapse_delayed"] += 1
+                    self.log(f"[perfect] formation {key}: t={t} the plan would not detonate after the dodge ({r[0]}): "
+                             f"delay the {len(shots)} remaining shots by {dl} ({c[2]})")
+                    return None
+            self.collapse_i = self.collapse_to = 0
+            if r[1] - t > self.COLLAPSE_LEAD:
+                self.collapse_at = t + self.COLLAPSE_EVERY     # まだ先: 手順を続けて、後で確かめ直す（その間に直ることがある）
+                return None
+            return f"it would not detonate any more ({r[0]})"
+        except Exception as e:
+            self.log(f"[perfect] collapse check failed ({e})")
+            return None
+
+    def _plan_until_detonation(self, s, key, ctl, entry, t, limit):
+        """手順の続きを、起爆（1 匹でも連鎖で倒れる・消える）まで先読みする。起爆するなら None、残りのショットを撃ち終えても
+        起爆せず、limit を過ぎるか当たるなら、(その説明, 時刻)。撃ち終える前か、ショットが飛んでいる間に当たる（かわす処理に任せる）なら None"""
+        from tss_dodge import clone_controller
+        sim = self.plan_sim
+        c = clone_controller(ctl)
+        c.sim = sim
+        fp = self._fire_ns()
+        life0 = s.ram[LIFE]
+        shots = plan_shots(ctl, t)
+        last = max((f for _i, f in shots), default=t)
+        st = {"res": None}
+
+        def inp(i):
+            tt = t + i - 1
+            ram = bytes(sim.u.mem_read(0x100000, 0x6000))
+            s2 = bytes(sim.u.mem_read(0x100000 + S2, 0x520))
+            if s2[0x14] < life0:
+                st["res"] = (f"hit at t={tt}", tt) if tt > last and not PerfectPlayer._shots_up(ram) else None
+                raise _LureStop()
+            alive = sum(1 for o in range(0, 30 * 0x100, 0x100)
+                        if ram[P.P2F + o + 0x28] and ram[P.P2F + o + 0x7B] in P.ZAKO_KINDS)
+            if s2[0x50F] or s2[0x50E] > alive:
+                raise _LureStop()
+            if tt > limit:
+                st["res"] = (f"nothing destroyed by t={limit}", limit)
+                raise _LureStop()
+            b_, u_ = plan_bits(c, tt)
+            return PerfectPlayer._filter_fire(fp, b_, u_, key, entry, ram)
+        try:
+            sim.predict_run(s.ram, s.regs, max(1, limit - t + 3), p2_input=inp)
+        except _LureStop:
+            pass
+        return st["res"]
 
     def _perfect_lost(self, ram, t):
         """パーフェクトの条件は「爆発で倒れた数 + 1 = 出た数」。連鎖以外で消えたザコ（ショットで倒した・画面の外へ出た）が

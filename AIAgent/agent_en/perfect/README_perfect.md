@@ -771,6 +771,24 @@ python3 tss_shot_targets.py det --rom twinspri.zip --bios neogeo.zip --jobs 3 [-
   t=90-318), and the perfect came during clearing. The deadline never stopped a plan that went on to a perfect on its own.
 - The first version wrongly stopped 2 plans where a normal plan ran in an orb formation. Orb formations now use only `det_at_orb`.
 
+## Checking after a dodge that the plan still detonates (`COLLAPSE_CHECK`, `--no-collapse-check`, 2026-12-24)
+
+In the play test on 12/24 (`20261224_021736`, from frame 20828, formation 15), the agent got back to the plan late after dodging attacks, and the shots it
+fired on the way missed. It still followed the plan into the bottom left corner and waited there, got cornered by the zako coming down, and used a bomb.
+
+- When going back to the plan after a dodge, and nothing has been detonated yet, the rest of the plan is looked ahead up to the detonation deadline (`det_at` above + 30 frames).
+- If nothing detonates even after all remaining shots, and the deadline passes or the player is hit, the plan has collapsed.
+  - If delaying the remaining shots by 6, 12, 18 or 24 frames gives a perfect, delay them and go on.
+  - Otherwise give up the plan once the hit or the deadline is less than 60 frames away (`COLLAPSE_LEAD`), and clear the zako in normal play.
+    If it is further away, check again every 8 frames (the next dodge may put it right).
+- Not used for plans without a known deadline (fever formations, orb formations played with a normal plan, and so on).
+- 1P does not dodge in the look-ahead, so it is run with full 1P life; otherwise 1P could be K.O.ed and every zako would vanish.
+
+**Checked (simulator, against a 1P that does not dodge)**
+- The formation 15 scene above (8 ways of starting): before the change, a bomb was used in 6 of them. After it, no bomb in any of them, and no hit.
+- 97 scenes cut every 1500 frames from 5 records: the plan was given up 6 times. In 5 of them the version before the change did not get a perfect in that
+  formation either (in the other one that version did not meet the same formation, so it cannot be compared). No hits, before or after.
+
 ## Checking whether the star coin was collected, and going to get it (formations 32-39, 2026-11-29)
 
 **Checking collection**

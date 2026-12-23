@@ -18,6 +18,7 @@ Plan types (the library's "type"):
             decided on the spot from the frames the shot takes to reach (based on the time the detonating zako is destroyed)
 All plans are written in frames counted one at a time from the state where the formation starts.
 """
+import copy
 import json
 import struct
 import time
@@ -549,7 +550,9 @@ class PerfectPlayer:
         self.agent_char = None   # 2P's character ($10D007)
         self.det_extra = 0       # detonation deadline (DET_DEADLINE): delay the deadline by as much as rescues delayed the shots
         self.det_why = None
-        self.det_stats = {"aborted": 0}
+        self.det_stats = {"aborted": 0, "collapsed": 0, "collapse_checked": 0, "collapse_delayed": 0}
+        self.collapse_at = None  # the plan has not been checked since going back after a dodge (time of going back)
+        self.collapse_i = self.collapse_to = 0   # next shot delay to try (index into COLLAPSE_DELAYS) / retries after running out of time
         self.os_stats = {"checked": 0, "switched": 0, "kept": 0, "sims": 0, "bridge_checked": 0, "bridged": 0, "spawned": 0,
                          "next_checked": 0, "next_spawned": 0}
         # spawn shot into the next formation (SPAWN_NEXT): state, look-ahead job, its (state, logic time), at formation over
@@ -868,6 +871,8 @@ class PerfectPlayer:
         self.aim_checked, self.pre_dodge = set(), None
         self.move_check_next = -1
         self.det_extra = 0
+        self.collapse_at = None
+        self.collapse_i = self.collapse_to = 0
         # formation 12: split by missed bubbles (tss_bubble12.Bubble12). Not used for same-HP formations, which have no bubbles
         self.bubble12 = None
         self.cur_even = self.EVEN_PLANS and bool(ram[S2 + 0x512])
@@ -1151,6 +1156,16 @@ class PerfectPlayer:
                     self.dodging = None
                     self.log(f"[perfect] formation {key}: t={t} back to the plan"
                              + (f" (after waiting {waited} frames)" if waited else ""))
+                    self.collapse_at = t if self.COLLAPSE_CHECK and not self.demo else None
+                    self.collapse_i = self.collapse_to = 0
+                if self.collapse_at is not None and self.oneshot is None and self.lure is None:
+                    why = self._collapsed(s, key, ctl, entry, t)
+                    if why:
+                        self.det_stats["collapsed"] += 1
+                        self._finish(False, f"plan check after a dodge at t={t}: {why}, back to normal play")
+                        self.prev_ptr = ptr
+                        return None
+                    entry = self.active[1]
                 if not self.demo and self.AIM_DODGE:
                     # attacks launching midway through the plan: if they will come down aimed at the plan position, side-step just before launch to divert the aim
                     try:
@@ -3869,20 +3884,31 @@ class PerfectPlayer:
     DET_DEADLINE = True
     DET_GRACE = 30
 
-    def _det_late(self, ram, entry, t):
-        """True if the detonation deadline has passed with no detonation (the reason in self.det_why).
-        Same-HP formations use "det_at_even", and orb formations the orb plans' (orb_plans) "det_at_orb" (not used when a normal plan
-        runs in an orb formation, since the orb changes the detonation time). Not used in Fever formations"""
+    def _det_plan(self, entry):
+        """Detonation time of the plan (before any delay). None where it is not used (fever, not measured)"""
         if getattr(self, "cur_fever", False):
-            return False
+            return None
         even, orb = getattr(self, "cur_even", False), getattr(self, "cur_orb", False)
         d = entry.get("det_at_even" if even else "det_at_orb" if orb else "det_at")
         if not d:
-            return False
+            return None
         ch = self.agent_char
         det = d.get(str(self.CHAR_ALIAS.get(ch, ch))) if ch is not None else None
         if det is None:
             det = max(d.values())   # not measured for this character: the latest time among the characters
+        return det
+
+    def _det_limit(self, entry):
+        det = self._det_plan(entry)
+        return None if det is None else det + self.det_extra + self.DET_GRACE
+
+    def _det_late(self, ram, entry, t):
+        """True if the detonation deadline has passed with no detonation (the reason in self.det_why).
+        Same-HP formations use "det_at_even", and orb formations the orb plans' (orb_plans) "det_at_orb" (not used when a normal plan
+        runs in an orb formation, since the orb changes the detonation time). Not used in Fever formations"""
+        det = self._det_plan(entry)
+        if det is None:
+            return False
         limit = det + self.det_extra + self.DET_GRACE
         if t <= limit:
             return False
@@ -3891,6 +3917,109 @@ class PerfectPlayer:
         self.det_why = (f"no detonation by t={limit} (planned at t={det}"
                         + (f", shots delayed by {self.det_extra}" if self.det_extra else "") + ")")
         return True
+
+    # Check that the plan has not collapsed (COLLAPSE_CHECK; disable with --no-collapse-check; 2026-12-24): when going back to the plan after a dodge
+    # and nothing has been detonated yet, look ahead along the rest of the plan up to the detonation deadline. If, after all remaining shots, no zako
+    # is destroyed by an explosion and the deadline passes or the player is hit, the plan has collapsed. If delaying the remaining shots
+    # (COLLAPSE_DELAYS) gives a perfect, do that; otherwise give up the plan once that is less than COLLAPSE_LEAD frames away (and shoot the zako in normal play while there is still room).
+    # In formation 15 of the play test on 12/24, going back after a dodge was late and every shot fired on the way missed, yet the player went to the
+    # corner as planned, waited there, was cornered by the descending zako and used a bomb
+    COLLAPSE_CHECK = True
+    COLLAPSE_DELAYS = (6, 12, 18, 24)
+    COLLAPSE_LEAD = 60         # if the hit or the deadline is further away than this, do not give up yet; check again COLLAPSE_EVERY frames later
+    COLLAPSE_EVERY = 8
+    COLLAPSE_WITHIN = 6        # if there is not enough time, put it off to the next frame for up to this many frames
+
+    def _collapsed(self, s, key, ctl, entry, t):
+        """The reason if the plan has collapsed, else None (see above). If delaying the shots fixes it, delay them and return None"""
+        ram = s.ram
+        if t < self.collapse_at:
+            return None
+        t0, self.collapse_at = self.collapse_at, None
+        if (self.plan_sim is None or s.regs is None or self.evaluator is None or ram[S2 + 0x50F]
+                or ram[S2 + 0x50E] > len(P.Env.zako(ram))):
+            return None
+        if self._time_left() <= 0.006 and t - t0 < self.COLLAPSE_WITHIN:
+            self.collapse_at = t0
+            return None
+        self.det_stats["collapse_checked"] += 1
+        limit = self._det_limit(entry)
+        if limit is None:
+            return None
+        # 1P does not dodge in the look-ahead, so with little life left it would be K.O.ed and every zako on the field would vanish: check with full life
+        s = copy.copy(s)
+        ram = bytearray(ram)
+        ram[LIFE1] = 40
+        s.ram = bytes(ram)
+        try:
+            r = self._plan_until_detonation(s, key, ctl, entry, t, limit)
+            if r is None:
+                return None
+            shots = [i for i, _f in plan_shots(ctl, t)]
+            delays = self.COLLAPSE_DELAYS if shots else ()
+            while self.collapse_i < len(delays):
+                if self._time_left() <= 0.004 and r[1] - t > self.COLLAPSE_WITHIN:
+                    self.collapse_at = t + 1              # out of time: go on from here in the next frame
+                    return None
+                dl = delays[self.collapse_i]
+                self.collapse_i += 1
+                c = self._full_check(s, key, ctl, entry, t, None, shots, dl)
+                if c == "timeout" and self.collapse_to < len(delays):
+                    self.collapse_i -= 1                  # ran out of time midway: same delay again in the next frame
+                    self.collapse_to += 1
+                    self.collapse_at = t + 1
+                    return None
+                if c and c != "timeout" and c[0]:
+                    self.active[1] = shift_shot_targets(entry, ctl, t, self.st_used, shots, dl, shot_char(self))
+                    shift_shots(ctl, shots, dl, t)
+                    self.det_extra += dl
+                    self.det_stats["collapse_delayed"] += 1
+                    self.log(f"[perfect] formation {key}: t={t} the plan would not detonate after the dodge ({r[0]}): "
+                             f"delay the {len(shots)} remaining shots by {dl} ({c[2]})")
+                    return None
+            self.collapse_i = self.collapse_to = 0
+            if r[1] - t > self.COLLAPSE_LEAD:
+                self.collapse_at = t + self.COLLAPSE_EVERY     # still far away: go on with the plan and check again later (it may recover by then)
+                return None
+            return f"it would not detonate any more ({r[0]})"
+        except Exception as e:
+            self.log(f"[perfect] collapse check failed ({e})")
+            return None
+
+    def _plan_until_detonation(self, s, key, ctl, entry, t, limit):
+        """Look ahead along the rest of the plan until the detonation (any zako destroyed by the chain, or gone). None if it detonates; (description, time) if it does
+        not detonate after all remaining shots and the limit passes or the player is hit. None if hit before the last shot or with a shot in flight (left to the dodging)"""
+        from tss_dodge import clone_controller
+        sim = self.plan_sim
+        c = clone_controller(ctl)
+        c.sim = sim
+        fp = self._fire_ns()
+        life0 = s.ram[LIFE]
+        shots = plan_shots(ctl, t)
+        last = max((f for _i, f in shots), default=t)
+        st = {"res": None}
+
+        def inp(i):
+            tt = t + i - 1
+            ram = bytes(sim.u.mem_read(0x100000, 0x6000))
+            s2 = bytes(sim.u.mem_read(0x100000 + S2, 0x520))
+            if s2[0x14] < life0:
+                st["res"] = (f"hit at t={tt}", tt) if tt > last and not PerfectPlayer._shots_up(ram) else None
+                raise _LureStop()
+            alive = sum(1 for o in range(0, 30 * 0x100, 0x100)
+                        if ram[P.P2F + o + 0x28] and ram[P.P2F + o + 0x7B] in P.ZAKO_KINDS)
+            if s2[0x50F] or s2[0x50E] > alive:
+                raise _LureStop()
+            if tt > limit:
+                st["res"] = (f"nothing destroyed by t={limit}", limit)
+                raise _LureStop()
+            b_, u_ = plan_bits(c, tt)
+            return PerfectPlayer._filter_fire(fp, b_, u_, key, entry, ram)
+        try:
+            sim.predict_run(s.ram, s.regs, max(1, limit - t + 3), p2_input=inp)
+        except _LureStop:
+            pass
+        return st["res"]
 
     def _perfect_lost(self, ram, t):
         """The perfect condition is "destroyed by explosions + 1 = appeared". If 2 or more zako disappeared other than by the chain (destroyed by shots, left the screen),

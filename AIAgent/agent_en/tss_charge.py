@@ -102,6 +102,8 @@ FIRE = 16
 GAUGE, GAUGE_MAX = 0xD088, 0xD08A      # charge gauge / its max ($1000 per level)
 MY_CHAR, MY_L = 0xD007, 0xD212         # own character / base speed L
 MY_SPEED_CORR = 0xD22C                 # own side's speed correction value (0-24; changes with perfects and as time passes). The larger, the faster a released extra attack moves after its hit detection starts
+MY_FIELD, MY_FEVER = 0x3400, 0xD252     # objects on our own field / fever time left (nonzero = fever)
+MY_SCRIPT, MY_SCRIPT_STATE, MY_ORB = 0xD509, 0xD50A, 0xD240   # our script number, its state (3 = warning), and orb ready (1 = comes in this formation; the next byte tells with which zako)
 MY_STATE = 0x5940                      # player state (5 knocked back, 6 stunned)
 OPP_CHAR = 0xC007                      # opponent's character
 # opponent's script state (0 = spawning, 1 = finished spawning, 2 = next chosen, 3 = warning), number, speed, direction
@@ -175,6 +177,10 @@ class ChargeEX:
     RECHARGE_NEAR = 4 * STEP_RATE   # this close to level 2, check whether reaching level 2 now would be too early (if so, release at level 1 and charge again)
     COOLDOWN = 30         # after a release, wait this long before planning again
     WARN_BIAS_N = 8       # offset added to the estimate before a warning: the median over this many recent warnings in this match
+    ORB_FIRST = True      # The orb on our own field comes first (disable with --no-orb-over-charge; 2026-12-24): from when we know that our next
+                          # formation brings an orb (start of the warning; $10D240 = 1) until the orb is destroyed or escapes, do not start charging.
+                          # If already charging, release at level 1 and stop if not at level 2 yet; if at level 2, release before our formation starts.
+                          # While charging, no plan can start and no shot can be fired, so the orb was missed (play test on 12/24, formation 25)
     PLAN_GUARD = 120      # do not start a perfect plan for own formations when charging is likely to start within this (it would be stopped midway)
 
     def __init__(self, path=CONFIG_PATH, log=None):
@@ -199,7 +205,7 @@ class ChargeEX:
         self.prev_gauge = 0
         self.rel_left = 0
         self.stats = {"planned": 0, "fired": 0, "late": 0, "skipped_late": 0, "broken": 0, "early_l3": 0, "timeout": 0,
-                      "not_target": 0, "pre_warning": 0, "recharge": 0, "cancelled": 0}
+                      "not_target": 0, "pre_warning": 0, "recharge": 0, "cancelled": 0, "orb_first": 0}
         self.errors = 0
         self.now = 0
         self.prev_dir = None      # opponent's direction (a change means the next formation was chosen)
@@ -363,6 +369,9 @@ class ChargeEX:
             elif self.state == "idle" and now >= self.cool_until and (self.watch is None or self.watch["f0"] not in (None, now)):
                 self._react(st, now, ch, gmax)          # do not charge again if a shot was released before the start (watch f0 is None or this start)
 
+        if self.ORB_FIRST and self._own_orb(ram, perfect):
+            if self.state == "idle" or self._yield_to_orb(st, agent, now, gauge):
+                return
         if self.state == "hold":
             self._hold(st, agent, now, gauge, gmax)
             return
@@ -678,6 +687,33 @@ class ChargeEX:
             self.log(f"[charge] f{st.frame}: start charging (character {st.ram[MY_CHAR]}, gauge max {gmax:#06x}): "
                      f"release at +{max(p['release'], now + p['cf']) - now}")
         agent.charge_fire = "hold"
+
+    def _own_orb(self, ram, perfect):
+        """Whether an orb is on our own field, or will come in the current (warned) formation. False during a fever"""
+        if _u16(ram, MY_FEVER):
+            return False
+        if any(ram[MY_FIELD + i * 0x100 + 0x28] and ram[MY_FIELD + i * 0x100 + 0x7B] == 3 for i in range(30)):
+            return True
+        sc, orb = ram[MY_SCRIPT], (ram[MY_ORB], ram[MY_ORB + 1])
+        if sc == 0xFF or orb[0] != 1:
+            return False
+        return perfect.orb_k(sc, orb) is not None if hasattr(perfect, "orb_k") else True
+
+    def _yield_to_orb(self, st, agent, now, gauge):
+        """Our orb formation is coming: drop a planned charge. If already charging, release below level 2 and stop. At level 2, keep waiting
+        for the aimed time until just before our formation starts (the warning state ends). True if released or dropped"""
+        if self.state == "planned":
+            self.state, self.plan = "idle", None
+            return True
+        lv = gauge // LEVEL
+        if lv >= self.level and st.ram[MY_SCRIPT_STATE] == WARN_STATE:
+            return False
+        self.stats["orb_first"] += 1
+        self.log(f"[charge] f{st.frame}: release at level {lv} (gauge {gauge:#06x}): an orb comes on our own field, and it comes first")
+        self.state, self.plan = "release", None
+        self.rel_left = self.RELEASE_FRAMES - 1
+        agent.charge_fire = "release"
+        return True
 
     def _hold(self, st, agent, now, gauge, gmax):
         """While charging: whether to release"""

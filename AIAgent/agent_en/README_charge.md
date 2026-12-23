@@ -29,6 +29,7 @@ Everything is decided by reading a little RAM every frame.
 | Option | Meaning |
 |---|---|
 | `--no-charge-ex` | do not use it |
+| `--no-orb-over-charge` | keep charging even when an orb comes on our own field (by default the orb comes first; see "Our own orb comes first" below) |
 | `--charge-config FILE` | another settings file (default `perfect/charge_ex.json`) |
 
 ## How charging works (game)
@@ -242,6 +243,17 @@ While charging, perfect plans are not used (a running plan is stopped, and no pl
 meanwhile; no new plan starts when charging is likely to start within 120 frames).
 Movement comes from the normal movement (dodging danger); only A is kept pressed. If the charge is lost (e.g. stun), it
 stops.
+
+### Our own orb comes first (`ORB_FIRST`, 2026-12-24)
+
+While charging, no plan can start and no shot can be fired. In the play test on 12/24 (`20261224_011843`, frame 9531, formation 25), the agent was
+charging in case the opponent got a bubble formation, so it did not start the plan of the orb formation and the orb escaped. Now, from when we know
+that our own formation brings an orb (start of the warning) until the orb is destroyed or escapes, the agent does not charge.
+
+- A planned charge is dropped.
+- If it is already charging and not at level 2 yet, it releases and stops (no extra attack, and the gauge maximum does not drop).
+- If it is already at level 2, it waits for the aimed time until our formation starts, and releases then.
+- During a fever it charges as before.
 
 ## Settings (perfect/charge_ex.json)
 

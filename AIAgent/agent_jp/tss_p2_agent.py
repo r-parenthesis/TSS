@@ -3004,6 +3004,8 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                   file=sys.stderr)
             if getattr(perfect, "det_stats", None) is not None:
                 print(f"[agent] detonation check: gave up {perfect.det_stats['aborted']} plans", file=sys.stderr)
+                print(f"[agent] plan check after dodges: checked {perfect.det_stats['collapse_checked']}, "
+                      f"delayed the shots {perfect.det_stats['collapse_delayed']}, gave up {perfect.det_stats['collapsed']}", file=sys.stderr)
             if getattr(perfect, "os_stats", None) is not None:
                 o_ = perfect.os_stats
                 print(f"[agent] one-shot check: checked {o_['checked']}, kept the plan {o_['kept']}, switched {o_['switched']}; "
@@ -3230,6 +3232,11 @@ def main():
                     help="先読みで、はじかれた硬直・気絶（$105940 = 5・6）に入るのを被弾とみなさない（体力が減るときだけ被弾）")
     ap.add_argument("--no-inv-death", action="store_true",
                     help="気絶が解けた後の無敵時間（$10597C）を、死神の到達予測に反映しない")
+    ap.add_argument("--no-orb-over-charge", action="store_true",
+                    help="自分のフィールドにオーブが来るときも、溜め撃ち（段階 2）のエキストラアタックを優先する（既定ではオーブを優先し、"
+                         "溜めるのをやめる。tss_charge.ChargeEX.ORB_FIRST）")
+    ap.add_argument("--no-collapse-check", action="store_true",
+                    help="かわした後に手順へ戻るとき、手順がもう起爆しないかを先読みで確かめて、だめならやめる処理を止める（COLLAPSE_CHECK）")
     ap.add_argument("--no-charge-ex", action="store_true",
                     help="溜め撃ち（段階 2）のエキストラアタックを送らない（既定では、相手に perfect/charge_ex.json の編隊"
                          "（今は編隊 12 と泡の編隊 32〜39）が出るときに送る。README_charge.md）")
@@ -3360,6 +3367,7 @@ def main():
         PERFECT.DEATH_RUN = not a.no_death_run
         PERFECT.BUBBLE12 = not a.no_bubble12
         PERFECT.DET_DEADLINE = not a.no_det_deadline
+        PERFECT.COLLAPSE_CHECK = not a.no_collapse_check
         PERFECT.ONE_SHOT = not a.no_one_shot
         PERFECT.FEVER_BRIDGE = not a.no_fever_bridge
         PERFECT.FEVER_SPAWN = not a.no_fever_spawn
@@ -3388,6 +3396,7 @@ def main():
         from tss_charge import ChargeEX, CONFIG_PATH
         cpath = a.charge_config or CONFIG_PATH
         CHARGE = ChargeEX(cpath)
+        CHARGE.ORB_FIRST = not a.no_orb_over_charge
         print(f"[agent] charge attacks: level {CHARGE.level} extra attacks for the opponent's formations "
               f"{sorted(CHARGE.targets)} ({cpath})", file=sys.stderr)
     global ORB_CHARGE

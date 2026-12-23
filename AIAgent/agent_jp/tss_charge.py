@@ -91,6 +91,8 @@ FIRE = 16
 GAUGE, GAUGE_MAX = 0xD088, 0xD08A      # 溜めゲージ / その上限（$1000 で 1 段階）
 MY_CHAR, MY_L = 0xD007, 0xD212         # 自分のキャラクター / 基本の速さ L
 MY_SPEED_CORR = 0xD22C                 # 自分の側の速度補正値（0〜24。パーフェクトと時間の経過で増減する）。大きいほど、放したエキストラアタックが当たり判定の出た後に速く動く
+MY_FIELD, MY_FEVER = 0x3400, 0xD252     # 自分のフィールドの物体 / フィーバーの残り（0 でなければフィーバー中）
+MY_SCRIPT, MY_SCRIPT_STATE, MY_ORB = 0xD509, 0xD50A, 0xD240   # 自分の台本の番号・状態（3 = 警告）・オーブの準備（1 = この編隊で出る。次の 1 バイトが何匹目か）
 MY_STATE = 0x5940                      # 自機の状態（5 はじかれた硬直、6 気絶）
 OPP_CHAR = 0xC007                      # 相手のキャラクター
 # 相手の台本の状態（0 = 出している最中、1 = 出し終わり、2 = 次を選んだ、3 = 警告）・番号・速さ・向き
@@ -164,6 +166,10 @@ class ChargeEX:
     RECHARGE_NEAR = 4 * STEP_RATE   # 段階 2 のこれだけ手前で、このまま段階 2 になると早すぎるかを見る（早すぎれば段階 1 で放して溜め直す）
     COOLDOWN = 30         # 放した後、次を考え始めるまで
     WARN_BIAS_N = 8       # 警告の前の見込みに足すずれ: この対戦の、最近のこれだけの警告の真ん中の値
+    ORB_FIRST = True      # 自分のフィールドのオーブを優先する（--no-orb-over-charge で止める。2026-12-24）: 自分の次の編隊でオーブが出ると分かって
+                          # から（警告の始まり。$10D240 = 1）オーブが壊れる・逃げるまで、溜め始めない。溜めている途中なら、段階 2 になる前なら
+                          # 段階 1 で放してやめ、段階 2 になっていれば、自分の編隊が始まる前に放す。溜めている間は手順を始められず、
+                          # ショットも撃てないので、オーブを取り逃した（12/24 のテストプレイ、編隊 25）
     PLAN_GUARD = 120      # 溜め始めるのがこれ以内になりそうなら、自分の編隊のパーフェクトの手順を始めない（途中でやめることになる）
 
     def __init__(self, path=CONFIG_PATH, log=None):
@@ -188,7 +194,7 @@ class ChargeEX:
         self.prev_gauge = 0
         self.rel_left = 0
         self.stats = {"planned": 0, "fired": 0, "late": 0, "skipped_late": 0, "broken": 0, "early_l3": 0, "timeout": 0,
-                      "not_target": 0, "pre_warning": 0, "recharge": 0, "cancelled": 0}
+                      "not_target": 0, "pre_warning": 0, "recharge": 0, "cancelled": 0, "orb_first": 0}
         self.errors = 0
         self.now = 0
         self.prev_dir = None      # 相手の向き（変わったら、次の編隊を選んだ）
@@ -352,6 +358,9 @@ class ChargeEX:
             elif self.state == "idle" and now >= self.cool_until and (self.watch is None or self.watch["f0"] not in (None, now)):
                 self._react(st, now, ch, gmax)          # 始まる前に放したもの（watch の f0 が None か、今始まった）があれば、溜め直さない
 
+        if self.ORB_FIRST and self._own_orb(ram, perfect):
+            if self.state == "idle" or self._yield_to_orb(st, agent, now, gauge):
+                return
         if self.state == "hold":
             self._hold(st, agent, now, gauge, gmax)
             return
@@ -662,6 +671,33 @@ class ChargeEX:
             self.log(f"[charge] f{st.frame}: start charging (character {st.ram[MY_CHAR]}, gauge max {gmax:#06x}): "
                      f"release at +{max(p['release'], now + p['cf']) - now}")
         agent.charge_fire = "hold"
+
+    def _own_orb(self, ram, perfect):
+        """自分のフィールドにオーブがいるか、今の（警告の）編隊でこれから出るか。フィーバー中は False"""
+        if _u16(ram, MY_FEVER):
+            return False
+        if any(ram[MY_FIELD + i * 0x100 + 0x28] and ram[MY_FIELD + i * 0x100 + 0x7B] == 3 for i in range(30)):
+            return True
+        sc, orb = ram[MY_SCRIPT], (ram[MY_ORB], ram[MY_ORB + 1])
+        if sc == 0xFF or orb[0] != 1:
+            return False
+        return perfect.orb_k(sc, orb) is not None if hasattr(perfect, "orb_k") else True
+
+    def _yield_to_orb(self, st, agent, now, gauge):
+        """自分のオーブの編隊が来た: 溜める予定をやめる。溜めている途中なら、段階 2 の手前では段階 1 以下で放してやめる。
+        段階 2 なら、自分の編隊が始まる直前（警告の状態が終わる）までは、狙った時刻を待つ。放した・やめたら True"""
+        if self.state == "planned":
+            self.state, self.plan = "idle", None
+            return True
+        lv = gauge // LEVEL
+        if lv >= self.level and st.ram[MY_SCRIPT_STATE] == WARN_STATE:
+            return False
+        self.stats["orb_first"] += 1
+        self.log(f"[charge] f{st.frame}: release at level {lv} (gauge {gauge:#06x}): an orb comes on our own field, and it comes first")
+        self.state, self.plan = "release", None
+        self.rel_left = self.RELEASE_FRAMES - 1
+        agent.charge_fire = "release"
+        return True
 
     def _hold(self, st, agent, now, gauge, gmax):
         """溜めている間: 放すかどうか"""
