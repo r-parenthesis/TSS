@@ -90,6 +90,19 @@ SKIP_DISPLAY = (
 )
 
 
+def _or_input(fn, mask):
+    """2P input fn (function, integer sequence, integer or None) with the buttons in mask added every frame (FastSim.p2_or)"""
+    if not mask:
+        return fn
+    if fn is None:
+        return mask
+    if isinstance(fn, int):
+        return fn | mask
+    if callable(fn):
+        return lambda t: fn(t) | mask
+    return [b | mask for b in fn]
+
+
 class FastSim:
     def __init__(self, rom_zip: str, bios_zip: Optional[str] = None, bios_name: str = "sp-s2.sp1",
                  skip_display: bool = True):
@@ -181,6 +194,10 @@ class FastSim:
     # Inputs may be given as integer sequences or integers, and stop_on_hit is available (not in tss_sim.GameSim)
     FAST_INPUTS = True
 
+    # Buttons added to 2P's input every frame (0: none). While the orb charge (tss_orb_charge) holds A during a plan, the plan's
+    # lookahead (whose input does not press A) also treats A as held (a release would fire a charged shot only in the lookahead)
+    p2_or = 0
+
     def predict_run(self, ram: bytes, regs, frames: int, kinds=None,
                     p2_input: Optional[Callable[[int], int]] = None,
                     p1_input: Optional[Callable[[int], int]] = None, stop_on_hit: bool = False):
@@ -188,6 +205,7 @@ class FastSim:
         and integers (the same value throughout). With sequences or integers, Python is not called during the lookahead, so it is faster.
         stop_on_hit: stop at the frame where 2P's life ($10D014) decreases (the return value lists frames up to that frame)"""
         c = self.core
+        p2_input = _or_input(p2_input, self.p2_or)
         cap = self.max_insn_per_frame * max(1, frames)
         if self._stuck_hit(ram, regs, cap):
             self.last_player_path, self.last_boxes = [], []
@@ -245,6 +263,8 @@ class FastSim:
             # (the same as score_reset and score_result in C)
             return [(frames + 1, params[1], False, False, 0, 0.0, frames + 1, 0) for _ in plans]
         c.mem_write(RAM_BASE, bytes(ram))
+        if self.p2_or:
+            plans = [_or_input(list(pl), self.p2_or) for pl in plans]
         return c.score(tuple(regs), frames, kinds, plans, p1_input, ram[0xFD96], ram[0xFD9C],
                        self.max_insn_per_frame, ram[0xD014] if stop_on_hit else -1, params, share, float(budget))
 
@@ -296,6 +316,9 @@ class FastSim:
                       p2_input: Optional[Callable[[int], int]] = None,
                       p1_input: Optional[Callable[[int], int]] = None):
         c = self.core
+        if self.p2_or:
+            fn0, mask = p2_input, self.p2_or
+            p2_input = lambda t: (fn0(t) if fn0 else 0) | mask
         c.mem_write(RAM_BASE, bytes(ram))
         prev = {1: ram[0xFD96], 2: ram[0xFD9C]}
         res, ppos, boxes = [], [], []

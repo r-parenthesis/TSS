@@ -2310,3 +2310,132 @@ Computing the guess takes 0.05-0.07 ms on average while a plan runs, and 0.004 m
 
 - It took 3-5 ms per frame in the dangerous cases.
 - In the MAME smoke run (still running), the `[freeze]` lines show the agent switching moves. No errors so far.
+
+## One-shot, Fever chain bridge and spawn shot (`ONE_SHOT`, `FEVER_BRIDGE`, `FEVER_SPAWN`, 2026-12-19 to 20)
+
+All three are in `PerfectPlayer` (`tss_perfect_play.py`) and on by default. Turn them off with `--no-one-shot`, `--no-fever-bridge` and `--no-fever-spawn`.
+At the end of a match, the `[agent] one-shot check: …` line shows how often each was checked and used.
+
+**One-shot (`ONE_SHOT`, `OneShotController`)**
+- A perfect needs "blast kills + 1 = zako that came". When blasts of the previous formation are still on the field and take this whole formation, there is no perfect (11 times in five records of 12/19).
+- While a plan runs, before its detonation, check when a blast is on the field or the blast kills go up.
+  - Look ahead with one-shot candidates (chase a target zako, or wait at an X on the zako's way; at most `ONE_SHOT_CANDS`) until the formation ends.
+  - Switch only when a candidate ends in a perfect and the plan would not.
+- Fire only while fewer shots are in the air than the target's health. Once one zako is lost outside the chain, stop firing.
+- Test (8 cases that happened while a plan ran): perfects neither went up nor down. Where the record had the whole formation taken by blasts, the blasts sat where the zako come in (top of the screen), and no candidate's shot got there in time.
+
+**Fever chain bridge (`FEVER_BRIDGE`)**
+- A zako killed by a shot during a chain does not count as a hit. But its blast joins the chain, and zako it catches add hits (`docs/zako_and_blasts.md`, chapter 3).
+- In a Fever, every hit from the 2nd sends a fast attack. Its level is set by the hit count when sent (2-5: 1, 6-10: 2, 11-15: 3, 16 or more: 4; health is level + 1; `attack_level`).
+- In a Fever, while a plan runs and the 2P chain is going, check every `BRIDGE_EVERY` frames (at most `BRIDGE_TRIES` times).
+  - Look ahead, until the formation ends, with the plan and with candidates that shoot one more zako of this formation.
+  - Switch to a candidate that is not hit and raises the top hit count by `BRIDGE_MIN` or more (`BRIDGE_MIN_PERFECT`, and still a perfect, when the plan is expected to be a perfect).
+- The look-ahead of the plan matches the real plan run.
+  - It cancels shots the same way (`_filter_fire`).
+  - If it gets hit, it dodges `BRIDGE_DODGE_LEAD` frames before, with candidates from the dodge table. If it is still hit, no comparison is made.
+  - Only candidates that shoot into the running chain are used, and they must meet the same conditions with 1P idle (`BRIDGE_VERIFY`).
+- Test (34 Fever scenes × 2): attacks sent 522 → 542, perfects 40 → 41, no damage.
+
+**Spawn shot (`FEVER_SPAWN`, `SpawnShotController`)**
+- All zako of a formation group are made on top of each other at the spawn point (outside the top of the screen, e.g. X $D000, Y $B800) and leave onto their path one at a time.
+- Shots cannot reach the spawn point itself (shots vanish around Y $B250, and the player can only go to X $CFA0).
+- But killing a zako that has just left, near the spawn point, makes its blast catch the rest still there, and the whole group joins the chain (the three yellow zako from frame 2137 of 20261219_230746: two shots right after they come out give 3 hits).
+- During a spawn shot, no perfect is wanted. Shots are not cancelled by `_filter_fire` (to move as in the look-ahead).
+- There are two uses.
+
+*Spawn shot within a formation* (`_spawn_search`, when there is no chain-bridge candidate)
+- Find the group's zako movement and the chain end frame with a look-ahead where the player does not move or fire (`_spawn_tracks`).
+- Make candidates that hit a zako when it reaches shot height, before the chain ends (`_spawn_cands`; from the current height, or after moving up to `SPAWN_UP_Y`).
+- Among those that shoot into the running chain, are not hit, send `SPAWN_MIN_SENT` or more attacks than the plan, and do not lower the top hit count, pick the one that sends the most (at most `SPAWN_MAX_TARGETS` targets).
+- In the 34 test scenes it was never picked. The chain usually ended 3-12 frames after the check, and the plan keeps the chain going anyway.
+
+*Spawn shot into the next formation* (`_xs_job`, `_xs_step`, 2026-12-20)
+- Checked in a Fever when a formation ends with the 2P chain still going.
+- After a formation ends, the next formation's zako are made at the spawn point about 20 logic frames later, and the chain lasts until the last blast is gone (about 33 logic frames). Shots take 7-20 logic frames to get there, so firing starts under that spawn point before the next formation comes out.
+- The next formation's script, direction and spawn positions are known from the simulator look-ahead at formation over (all 22 places matched in record 231840; during slowdown the game logic advances only every other frame, so compare in logic frames).
+- How it picks:
+  1. From the state at formation over, find the next formation's zako movement and the chain end frame with a look-ahead where the player does not move or fire.
+  2. Try candidates that hit before the chain ends, in look-aheads with 1P idle (`_chain_sim(after_over=True)`).
+  3. Among those that shoot into the running chain and are not hit, pick the one with the largest total health of attacks sent, if it beats the estimate "if the next formation's plan is a perfect" (what the current chain sends + what the new chain sends at hits 2-n) by `SPAWN_NEXT_MIN_HP` or more.
+  4. Check that it is not hit with the simulator's 1P either, and that the state now, after the checks, still meets the same conditions.
+- Attacks are compared by total health, not count. Bridging sends at high hit counts, so even a few fewer attacks can be much tougher in total.
+- Not used when the Fever is over `SPAWN_NEXT_FEVER_AT` logic frames after the next formation's zako appear (take the next formation's perfect bonus instead).
+- Once picked, the next formation's plan is not started (survey outcome "skip"). After shooting, wait in place until the shot zako dies, then leave it to normal play.
+- When something dangerous comes near, continue only when a look-ahead says `DODGE_H` more frames are not hit (`_xs_safe`); otherwise stop at once.
+- Test: 55 places with "in a Fever, chain going, formation over" in three records, each run freely for 400 frames (sent attacks not removed).
+  - Used at 2 places, no damage.
+
+| Scene | Not used (top hits / attacks sent / total health) | Used |
+|---|---|---|
+| 230746 f=13844 | 18 / 13 / 44 | 18 / 15 / 52 |
+| 231840 f=63194 | 15 / 17 / 53 | 21 / 19 / 73 |
+
+**Test note (`tss_perfect.Env.step`)**
+- With `QUIET_P1 = True`, `Env.step` removes attacks sent to 2P every frame (for building plans).
+- Tests that run the agent freely in the simulator from record scenes with it have no attacks from 1P. Chains also get shorter than real, since they cannot catch sent attacks.
+- The tests of the spawn shot into the next formation used `QUIET_P1 = False`. The earlier tests of one-shot, chain bridge and the spawn shot within a formation were made with attacks removed.
+- The agent itself does not use `Env.step`, so real matches are not affected.
+
+## Detonating the orb to get the Fever (aim at the orb first when clearing, `ORB_FIRST`; detonate with a charged shot, `tss_orb_charge.py`, 2026-12-20)
+
+The orb is not destroyed by shots, only by blasts or bombs. Of the 40 orbs on 2P's side in 7 records, the 7 missed were all cases where the plan was stopped for danger or the reaper and the remaining time was not enough to reach the orb. Bombs are used only in danger, as before (never just to destroy the orb).
+
+**Aiming first at a zako whose chain also takes the orb when clearing (`tss_zako_paths.ZakoClear.ORB_FIRST`, `--no-orb-first`)**
+- When clearing the remaining zako, a zako whose chain takes the orb is chosen before any other candidate (before, its chain end was only treated as 60 frames earlier).
+- In a test running freely from the frame the orb came (40 orbs), both on and off destroyed 33 and let 6 escape; only 2 scenes differed (both destroyed it a little earlier). No harm, but the misses did not decrease.
+
+**Shooting a zako near the orb with a level-1 charged shot and detonating the orb with its blast (`tss_orb_charge.py`, `--no-orb-charge`)**
+- A level-1 charged shot counts as a shot, and a zako it hits gives a blast. Released at level 1, it sends no extra attack and does not lower the gauge's maximum.
+- In an orb formation (at the start of the warning, the orb preparation $10D240 = 1 is set and an orb comes in this formation), after the formation's zako come, A is held to keep a level-1 charge ready.
+  - During a plan, A is held when the plan has no shots left (`PerfectPlayer.plan_fire_done`). The lookahead of the rest of the plan holds A too (`FastSim.p2_or`, `GameSim.p2_or`, `Agent.fire_hold`). Without this, a charged shot came out only in the lookahead and removed sent attacks, and the plan missed a danger.
+  - In normal play, A is held without firing shots (dodging stays as it is). While zako clearing aims at a zako whose chain takes the orb, that takes over.
+- While the orb is there, "release now" is looked ahead every 3 frames, and A is released if the orb goes within 100 frames with no hit for 60 frames after that. While waiting, the goal position is the one that destroys it soonest in a coarse X/Y grid of candidates.
+- If the orb is expected to go anyway (the plan's chain etc.) when holding and staying, A is not released (an early release detonates it with fewer hits and the Fever is shorter).
+- With no chance before just below level 2 ($1F80), A is released at level 1 and charged again. During a plan, it waits until the lookahead shows a release loses no zako outside the plan.
+- `--no-orb-plan-hold` stops holding during a plan.
+
+**Test** (40 orbs on 2P's side in 7 records. Free play from the start of the warning to 1600 frames after the orb's outcome. 1P uses the recorded input; sent attacks are kept)
+
+| | Orbs destroyed / escaped | Fever frames | Perfects | Hits on 2P | 1P's K.O. (compared with no orb charge) |
+|---|---|---|---|---|---|
+| No orb charge (`--no-orb-charge`) | 30 / 10 | 31826 | 55 | 0 | — |
+| Default (also holds during a plan) | 33 / 7 | 36918 | 50 | 0 | earlier in 12 scenes, later in 5, 2440 frames earlier in total, one more K.O. |
+| `--no-orb-plan-hold` | 31 / 9 | 35527 | 54 | 0 | earlier in 8 scenes, later in 2, 780 frames earlier in total |
+
+- No normal shots are fired while holding, so the total hits went down (1238 -> 1058). Still, with the extra Fever, 1P was K.O.'d sooner.
+- Waiting until the expected escape before releasing (to detonate after more hits) did not raise the hits and let more orbs escape, so it is not used (31 destroyed).
+- **Remaining issue**: when a level-1 charge that is no longer needed (after the orb went by the plan's chain or escaped) is released, Yan's charged shot comes out about 44 frames after the release and stays for 100 frames or more, rising slowly. It destroyed zako of the next formation and broke the perfect twice (of the 40, 3 releases were at level 1 or more). Choosing the release position and time by lookahead was also tried, but it did not work, because the next formation is not decided yet and the later moves differ from the lookahead.
+
+## Luring returned reverse attacks into blasts to send a boss attack (`tss_boss_lure.py`, `--no-boss-lure`, 2026-12-22)
+
+Destroying 3 reverse attacks by blasts within one chain turns the third one into a boss attack (while our boss is not out; `docs/attacks.md`). When the opponent destroys 3 or more of our normal attacks, 3 or more reverse attacks come back, and we lure them into zako blasts. When a boss attack can be sent, a perfect plan is given up midway.
+
+- **When**: our boss is not out, and "reverse attacks on the field and in the queue + those destroyed in the current chain (`$10D8F3`)" is 3 or more. While the opponent's chain is running, our normal attacks on the opponent's field are counted too (`EARLY`). A reverse attack aims at our position at the moment it leaves the opponent's field, so it is easier to lure if we choose our position before that.
+- **Search**: random moves "go to a position, from some time on go to the next one, and from some time on shoot until a chain starts" are simulated (up to 2 per frame). When a move sends a boss attack and is not hit for 45 frames after it, it is simulated once more with 1P holding its current input (`CONFIRM`); if the result is the same, we switch to that move.
+- **During a plan**: if continuing the plan is predicted to send a boss attack, the plan goes on. It is given up only when it is not.
+- **While moving**: every 4 frames the rest of the move is simulated again from the real state. If the boss attack is not predicted any more, we search again, and go back to the usual play if nothing is found. Bombs are not used for this.
+- Not used while a level-2 charge for an extra attack is held, or without the fast simulator (`_tss_fastsim`).
+
+**Test 1** (104 scenes in 7 records where 3 or more reverse attacks came back. 1P uses the recorded input)
+
+| | Scenes with a boss attack | Perfects (judged by the game) | Hits on 2P |
+|---|---|---|---|
+| Off (`--no-boss-lure`) | 26 | 29 | 0 |
+| Default | 55 | 24 | 0 |
+| Do not count normal attacks on the opponent's field (`EARLY = False`) | 50 | 22 | 0 |
+| Give up a plan only once 3 reverse attacks are there (`PLAN_N = 3`) | 53 | 25 | 1 |
+| About 5 times more simulation (24 ms per frame on average, too slow in practice) | 63 | 22 | 0 |
+
+- The simulation takes 5 ms per frame on average.
+- Most of the remaining scenes have only 3 to 5 reverse attacks, or no zako on the field.
+
+**Test 2** (MAME matches. 1P is the version used for comparison tests. Two runs of 25 in-game minutes each, about 48 minutes in total each)
+
+| | Boss attacks (by chains) | Perfects | Bombs used by 2P | Hits on 2P | Bombs used by 1P |
+|---|---|---|---|---|---|
+| Off (`--no-boss-lure`) | 25 | 44 | 8 | 0 | 5 |
+| Default | 47 (45 of them by lure moves) | 48 | 10 | 1 | 10 |
+
+- 58 lure moves were started; 45 sent a boss attack, and 13 were stopped because it was not predicted any more. A plan was given up 17 times. No reply was late in the part where they were counted (about 52,000 frames of the first run).
+- The one hit on 2P (a K.O. by a reaper) came about 10,000 frames after the last lure move had started, when the opponent's boss and a reaper drove us into a corner (no bombs left).
+- 1P took no damage in any of the matches, so the effect on winning has not been confirmed.

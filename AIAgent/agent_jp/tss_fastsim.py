@@ -90,6 +90,19 @@ SKIP_DISPLAY = (
 )
 
 
+def _or_input(fn, mask):
+    """2P の入力 fn（関数・整数の並び・整数・None）に、毎フレーム mask のボタンを足したもの（FastSim.p2_or）"""
+    if not mask:
+        return fn
+    if fn is None:
+        return mask
+    if isinstance(fn, int):
+        return fn | mask
+    if callable(fn):
+        return lambda t: fn(t) | mask
+    return [b | mask for b in fn]
+
+
 class FastSim:
     def __init__(self, rom_zip: str, bios_zip: Optional[str] = None, bios_name: str = "sp-s2.sp1",
                  skip_display: bool = True):
@@ -180,6 +193,10 @@ class FastSim:
     # 入力に整数の並び・整数を渡せることと、stop_on_hit を使えること（tss_sim.GameSim にはない）
     FAST_INPUTS = True
 
+    # 2P の入力に、毎フレーム足すボタン（0 なら足さない）。オーブの溜め撃ち（tss_orb_charge）が、手順の実行中に A を押し続けて
+    # いる間、手順の側の先読み（手順の入力は A を押さない）でも A を押し続けたことにする（放すと、先読みの中だけで溜め撃ちが出る）
+    p2_or = 0
+
     def predict_run(self, ram: bytes, regs, frames: int, kinds=None,
                     p2_input: Optional[Callable[[int], int]] = None,
                     p1_input: Optional[Callable[[int], int]] = None, stop_on_hit: bool = False):
@@ -187,6 +204,7 @@ class FastSim:
         整数（ずっと同じ値）も受け付ける。並びや整数なら、先読みの途中で Python を呼ばないので速い。
         stop_on_hit: 2P の体力（$10D014）が減ったフレームまでで止める（戻り値はそのフレームまでの一覧）"""
         c = self.core
+        p2_input = _or_input(p2_input, self.p2_or)
         cap = self.max_insn_per_frame * max(1, frames)
         if self._stuck_hit(ram, regs, cap):
             self.last_player_path, self.last_boxes = [], []
@@ -240,6 +258,8 @@ class FastSim:
             # 1 フレームも進まない: どの候補も、評価を始めたときの値のまま（C の score_reset と score_result と同じ）
             return [(frames + 1, params[1], False, False, 0, 0.0, frames + 1, 0) for _ in plans]
         c.mem_write(RAM_BASE, bytes(ram))
+        if self.p2_or:
+            plans = [_or_input(list(pl), self.p2_or) for pl in plans]
         return c.score(tuple(regs), frames, kinds, plans, p1_input, ram[0xFD96], ram[0xFD9C],
                        self.max_insn_per_frame, ram[0xD014] if stop_on_hit else -1, params, share, float(budget))
 
@@ -291,6 +311,9 @@ class FastSim:
                       p2_input: Optional[Callable[[int], int]] = None,
                       p1_input: Optional[Callable[[int], int]] = None):
         c = self.core
+        if self.p2_or:
+            fn0, mask = p2_input, self.p2_or
+            p2_input = lambda t: (fn0(t) if fn0 else 0) | mask
         c.mem_write(RAM_BASE, bytes(ram))
         prev = {1: ram[0xFD96], 2: ram[0xFD9C]}
         res, ppos, boxes = [], [], []

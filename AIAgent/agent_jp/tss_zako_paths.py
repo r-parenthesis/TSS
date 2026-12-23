@@ -409,7 +409,8 @@ class ZakoClear:
       - 倒れたザコの爆風が届くザコも倒れるものとして、連爆をたどる（爆風は 9〜11 フレーム目に大きい箱、12〜29 フレーム目に
         小さい箱。もとのザコの半分の速さで動く。威力 = もとのレベル + 1 がザコの体力以上なら倒れる。docs/zako_and_blasts.md の 4 章）。
       - 残ったザコは、表で分かる画面から出ていく時刻（分からなければ LATE_END）までいるものとして、編隊が終わる時刻を見込む。
-      - 連爆でオーブも倒れるなら、少し有利にする（フィーバーが始まる。ORB_BONUS）。
+      - 連爆でオーブも倒れる相手を、ほかのどの相手よりも先に選ぶ（フィーバーが始まる。ORB_FIRST。オーブはショットでは倒れず、
+        ふだんの動きの間に逃がすと、フィーバーを取り逃す）。間に合う相手の中に、そういう相手がなければ、編隊が終わる見込みで選ぶ。
     撃つ位置は、その相手に初めて当てられる時刻のザコの X と、撃つ高さ（今の高さ、またはザコの SHOOT_DY 下。SHOOT_Y_MAX まで。
     同じ時刻に当てられるなら、上下に動く量の少ない方）。向かう高さは、それより低くなければ、そのときのザコの STAND_DY 下
     （SHOOT_Y_MAX まで。近くから撃つほど早く当たり、次の相手にも早く当てられる）。
@@ -432,7 +433,13 @@ class ZakoClear:
     LATE_END = 600               # 出ていく時刻が分からないザコは、この先まで残るものとする
     LIN_EXTEND = 20              # 表で分からなくなった先を、まっすぐ延ばすフレーム数
     SHOT_GAP = 4                 # 同じザコに続けて当てる間隔（フレーム。押して放すのと、同時に 2 発までの分）
-    ORB_BONUS = 60               # 連爆でオーブも倒れるとき、編隊が終わる見込みからこれだけ引いて比べる
+    # オーブを先に（ORB_FIRST。--no-orb-first で止める。2026-12-20）: 記録 7 本（12/18・12/19）で、2P に出たオーブ 40 個のうち
+    # 7 個を逃がしていた（1P の人は 47 個のうち 2 個）。7 個とも、手順をやめた・始めなかった・失敗した後のふだんの動きの間だった。
+    # 前は ORB_BONUS（編隊が終わる見込みを 60 フレーム早く見る）だけで、編隊を早く終わらせる相手を選んでいた。
+    # 比べるときの見込みの組の最初を、連爆でオーブも倒れる相手 0・ほかの間に合う相手 1・間に合わない相手 2 にして、
+    # オーブを倒せる相手を先に選ぶ（今の相手を続ける・切り替えを待つ決まりも、同じ組の中でだけ働く）
+    ORB_FIRST = True
+    ORB_BONUS = 60               # ORB_FIRST = False のとき: 連爆でオーブも倒れるなら、編隊が終わる見込みからこれだけ引いて比べる
     # 撃つ相手を続ける（2026-12-17）: 毎フレーム相手を選び直すと、見込みが同じ相手どうしや、余裕 0 フレームで間に合う相手が
     # 1 フレームごとに入れ替わり、目標の X が左右に往復していた（シミュレーターで片付けの 8700 フレームのうち、X が 16 ドット
     # 以上跳んだのが 175 回、3 フレーム以内の往復が 29 回）。新しく選ぶ相手には KEEP_SLACK フレームの余裕を求め、
@@ -676,13 +683,14 @@ class ZakoClear:
             th, tf, zx, late, zy = h
             if late > 0:
                 # 今からでは間に合わない: 間に合わなさのいちばん小さい相手の位置へ寄っておく（撃つ予定は立てない）
-                return (1, late, th), (i, zx, None, th, None, 0, zy)
+                return (2, late, th), (i, zx, None, th, None, 0, zy)
             tk = th + (need - 1) * self.SHOT_GAP
             dead = self.chain(i, tk)
             end = max([t for t in dead.values()] + [e for j, e in ends.items() if j not in dead])
-            if any(self.info[j][0] == 3 for j in dead):
+            orb = any(self.info[j][0] == 3 for j in dead)
+            if orb and not self.ORB_FIRST:
                 end -= self.ORB_BONUS
-            return (0, end, tk), (i, zx, tf, th, end, len(dead), zy)
+            return (0 if orb and self.ORB_FIRST else 1, end, tk), (i, zx, tf, th, end, len(dead), zy)
 
         best = keep = None
         for i, need, half in self.tg:
@@ -727,11 +735,13 @@ class ZakoClear:
             self.miss = 0
         if best is None:
             self.cur = self.last = None
+            self.orb_aim = False
             return None
         i = best[1][0]
         z = self.zp.track.get(i)
         self.cur = (i, z["t0"], now + best[1][3]) if z is not None else None
         self.last = best[1]
+        self.orb_aim = best[0][0] == 0      # 連爆でオーブも倒れる相手を選んだか
         return best[1]
 
 

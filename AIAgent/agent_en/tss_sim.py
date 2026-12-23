@@ -183,6 +183,9 @@ def _read_zip(path: str, name: str) -> bytes:
 
 
 class GameSim:
+    # Buttons added to 2P's input every frame (0: none. The same as tss_fastsim.FastSim.p2_or)
+    p2_or = 0
+
     def __init__(self, rom_zip: str, bios_zip: Optional[str] = None, bios_name: str = "sp-s2.sp1"):
         p = _p1_to_cpu(_read_zip(rom_zip, "224-p1.p1"))
         u = self.u = Uc(UC_ARCH_M68K, UC_MODE_BIG_ENDIAN)
@@ -381,6 +384,9 @@ class GameSim:
         Returns: [list of objects at t=1, ...]. Each list is [(slot, kind, x, y, hp), ...].
                 2P player's position can be read with self.player_pos() (after each frame)."""
         u = self.u
+        if self.p2_or:
+            fn0, mask = p2_input, self.p2_or
+            p2_input = lambda t: (fn0(t) if fn0 else 0) | mask
         u.mem_write(RAM_BASE, ram)
         prev = {1: ram[0xFD96], 2: ram[0xFD9C]}
         res = []
@@ -421,6 +427,9 @@ class GameSim:
         Return value is the same as predict_field. 2P player's position after each frame goes into self.last_player_path.
         """
         u = self.u
+        if self.p2_or:
+            fn0, mask = p2_input, self.p2_or
+            p2_input = lambda t: (fn0(t) if fn0 else 0) | mask
         u.mem_write(RAM_BASE, ram)
         d, a, sp, sr, pc = regs[0:8], regs[8:15], regs[15], regs[16], regs[17]
         u.reg_write(UC_M68K_REG_SR, sr | 0x2000)

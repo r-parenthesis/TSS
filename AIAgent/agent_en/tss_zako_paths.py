@@ -417,7 +417,9 @@ class ZakoClear:
         the original level + 1 is at least the zako's HP; chapter 4 of docs/zako_and_blasts.md).
       - The remaining zako are assumed to stay until the time the table says they leave the screen (LATE_END if unknown),
         which gives the expected end of the formation.
-      - If the chain also destroys the orb, the target is favored a little (the fever starts; ORB_BONUS).
+      - A target whose chain also destroys the orb is picked before any other target (the fever starts; ORB_FIRST. Shots do
+        not destroy the orb, and if it escapes during normal play the fever is lost). Among the reachable targets, if no such
+        target exists, pick by the expected end of the formation.
     The shooting position is the zako's X at the first time it can be hit, and the shooting height (the current height, or
     SHOOT_DY below the zako, up to SHOOT_Y_MAX; for the same time, the one with less vertical movement). The height to head for
     is, unless lower than that, STAND_DY below the zako at that time (up to SHOOT_Y_MAX; shooting from closer hits sooner,
@@ -441,7 +443,15 @@ class ZakoClear:
     LATE_END = 600               # a zako whose exit time is unknown is assumed to stay this long
     LIN_EXTEND = 20              # frames the path is extended in a straight line beyond what the table knows
     SHOT_GAP = 4                 # interval between hits on the same zako (frames; for pressing and releasing, and up to 2 shots at a time)
-    ORB_BONUS = 60               # when the chain also destroys the orb, subtract this from the expected end of the formation
+    # Orb first (ORB_FIRST; off with --no-orb-first; 2026-12-20): in 7 records (12/18, 12/19), 7 of the 40 orbs on 2P's side
+    # escaped (the human on 1P: 2 of 47). All 7 escaped during normal play, after a plan was stopped, not started, or failed.
+    # Before, only ORB_BONUS (seeing the formation end 60 frames sooner) applied, and the target that ends the formation sooner
+    # was picked. The first item of the compared tuple is now 0 for a target whose chain also destroys the orb, 1 for other
+    # reachable targets and 2 for unreachable ones, so the orb target comes first (the rules for keeping the current target
+    # and confirming a switch also work only within the same group)
+    ORB_FIRST = True
+    ORB_BONUS = 60               # with ORB_FIRST = False: when the chain also destroys the orb, subtract this from the
+                                 # expected end of the formation
     # Keep the target (2026-12-17): choosing the target anew every frame made targets with the same expected end, and targets
     # reachable with 0 frames to spare, swap every frame, and the goal X went back and forth (in the simulator, in 8700 frames of
     # clearing, the X jumped by 16 dots or more 175 times and went back within 3 frames 29 times). A new target must leave
@@ -691,13 +701,14 @@ class ZakoClear:
             th, tf, zx, late, zy = h
             if late > 0:
                 # cannot be reached in time from here: move toward the target with the smallest lateness (no firing plan)
-                return (1, late, th), (i, zx, None, th, None, 0, zy)
+                return (2, late, th), (i, zx, None, th, None, 0, zy)
             tk = th + (need - 1) * self.SHOT_GAP
             dead = self.chain(i, tk)
             end = max([t for t in dead.values()] + [e for j, e in ends.items() if j not in dead])
-            if any(self.info[j][0] == 3 for j in dead):
+            orb = any(self.info[j][0] == 3 for j in dead)
+            if orb and not self.ORB_FIRST:
                 end -= self.ORB_BONUS
-            return (0, end, tk), (i, zx, tf, th, end, len(dead), zy)
+            return (0 if orb and self.ORB_FIRST else 1, end, tk), (i, zx, tf, th, end, len(dead), zy)
 
         best = keep = None
         for i, need, half in self.tg:
@@ -743,11 +754,13 @@ class ZakoClear:
             self.miss = 0
         if best is None:
             self.cur = self.last = None
+            self.orb_aim = False
             return None
         i = best[1][0]
         z = self.zp.track.get(i)
         self.cur = (i, z["t0"], now + best[1][3]) if z is not None else None
         self.last = best[1]
+        self.orb_aim = best[0][0] == 0      # the chosen target's chain also destroys the orb
         return best[1]
 
 

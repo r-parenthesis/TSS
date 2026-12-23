@@ -183,6 +183,9 @@ def _read_zip(path: str, name: str) -> bytes:
 
 
 class GameSim:
+    # 2P の入力に、毎フレーム足すボタン（0 なら足さない。tss_fastsim.FastSim.p2_or と同じ）
+    p2_or = 0
+
     def __init__(self, rom_zip: str, bios_zip: Optional[str] = None, bios_name: str = "sp-s2.sp1"):
         p = _p1_to_cpu(_read_zip(rom_zip, "224-p1.p1"))
         u = self.u = Uc(UC_ARCH_M68K, UC_MODE_BIG_ENDIAN)
@@ -381,6 +384,9 @@ class GameSim:
         戻り値: [t=1 の物体の一覧, ...]。各一覧は [(slot, kind, x, y, hp), ...]。
                 2P の自機の位置は self.player_pos() で読める（各フレームの後に）。"""
         u = self.u
+        if self.p2_or:
+            fn0, mask = p2_input, self.p2_or
+            p2_input = lambda t: (fn0(t) if fn0 else 0) | mask
         u.mem_write(RAM_BASE, ram)
         prev = {1: ram[0xFD96], 2: ram[0xFD9C]}
         res = []
@@ -421,6 +427,9 @@ class GameSim:
         戻り値は predict_field と同じ。各フレームの後の 2P の自機の位置は self.last_player_path に入る。
         """
         u = self.u
+        if self.p2_or:
+            fn0, mask = p2_input, self.p2_or
+            p2_input = lambda t: (fn0(t) if fn0 else 0) | mask
         u.mem_write(RAM_BASE, ram)
         d, a, sp, sr, pc = regs[0:8], regs[8:15], regs[15], regs[16], regs[17]
         u.reg_write(UC_M68K_REG_SR, sr | 0x2000)
