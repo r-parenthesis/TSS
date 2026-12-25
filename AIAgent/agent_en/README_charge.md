@@ -255,6 +255,59 @@ that our own formation brings an orb (start of the warning) until the orb is des
 - If it is already at level 2, it waits for the aimed time until our formation starts, and releases then.
 - During a fever it charges as before.
 
+## Charging during the idle time of a warning (`tss_idle_charge.py`, 2026-12-24)
+
+This is separate from the charge above. It is not timed to the opponent's formations: it charges **while our own warning is on and no zako come**,
+and sends extra attacks (level 2) or a boss attack (level 3).
+
+In 5 records (26.5 minutes) there were 2.3 warnings per minute, and the gauge maximum was full (`$3000`) 38% of the time. While it is full, chains
+do not raise it any more, so that part was wasted.
+
+**The time available**
+
+- If our formation ends while our warning counter (`$10D250`) is 0, a warning always comes next (all 96 times in 3 records).
+- The next formation starts 121 frames after the start of the warning, and about 140 frames after the end of the previous formation.
+- Level 2 takes 105 frames with Yan and 129 frames with the character whose gauge grows slowest. Level 3 takes 64 frames more.
+
+**What it does**
+
+- It starts when we know that a warning comes and there are no zako on our field. While a plan runs, it keeps holding from the plan's last shot.
+- It does not start if level 2 would not be reached before the next formation starts.
+- It releases at level 2. If the maximum is full, our own boss is not out and there is time, it waits for level 3.
+- For level 3 only, it may keep holding up to 45 frames into the next formation (until before the first shot of its plan).
+  It does not do so if the next formation brings an orb (the orb comes first).
+- Before releasing, it looks ahead to make sure that the charged shot destroys no zako outside the plan.
+- The charge timed to the opponent's formations, the orb charge and the boss lure come first when they act.
+- It is not used during a fever, while stunned, or while shooting the opponent's boss.
+
+Dodging and bombs work as usual while charging. It is not used without the fast look-ahead (`_tss_fastsim`).
+
+**How to go back**
+
+| Option | Meaning |
+|---|---|
+| `--no-idle-charge` | do not use it (the behavior before this feature) |
+| `--no-idle-boss` | level 2 only (no boss attacks) |
+| `--no-idle-boss-ext` | always finish before the next formation starts, for level 3 too |
+| `--idle-reserve N` | gauge maximum to keep after a level-2 shot (default 0; `0x1000` keeps one charge for the shots timed to the opponent) |
+
+The log lines start with `[idle-charge]`. At the end of a match, `[agent] idle charge: {...}` gives the counts.
+
+**Tests (simulator; Yan only; not checked in MAME)**
+
+Agent against agent (1P is the version before this feature; 14 starts x 2 random seeds, 2 minutes each, 56 minutes per row):
+
+| 2P side | extra attacks from charges per min | boss attacks from charges (total) | all attacks per min | hits | bombs | orbs destroyed / escaped |
+|---|---|---|---|---|---|---|
+| before | 4.2 | 0 | 114.2 | 0 | 9 | 63 / 5 |
+| level 3 too (default) | 7.2 | 9 | 116.6 | 0 | 8 | 68 / 2 |
+| level 2 only (`--no-idle-boss`) | 8.0 | 0 | 115.5 | 1 | 14 | 65 / 2 |
+
+- The extra attacks from charges clearly increased (+3.0 ± 0.4 per minute). The difference in all attacks (+2.5 ± 3.2 per minute) is within the noise.
+- "Level 3 too" is the default because hits and bombs did not increase. The difference in bombs (8 and 14) may be noise, though.
+- Perfects in the formation right after a warning went from 57/120 to 50/126 in these matches. Comparing the same scenes (62 warnings cut from
+  records), the 27 scenes that used the charge lost 4 perfects and gained 3, so no difference was seen.
+
 ## Settings (perfect/charge_ex.json)
 
 ```json
