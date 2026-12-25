@@ -534,6 +534,7 @@ CHARGE = None            # extra attacks with a charged shot (tss_charge.ChargeE
 ORB_CHARGE = None        # hold a level-1 charge in orb formations and detonate the orb with it (tss_orb_charge.OrbCharge). Made in main() (off with --no-orb-charge)
 BOSS_CHARGE = None       # time level-2 charged extra attacks to the attack of the boss we sent (tss_boss_charge.BossCharge). Made in main() (--no-boss-charge turns it off)
 BOSS_LURE = None         # lure returned reverse attacks into zako blasts to send a boss attack (tss_boss_lure.BossLure). Made in main() (off with --no-boss-lure)
+REVERSE_SHOT = None      # Tinker & Linker's charge shot destroys reverse attacks and sends extra attacks (tss_reverse_shot.ReverseShot). Made in main() (--no-reverse-shot turns it off)
 ZAKO_CLEAR = None        # shooting down the remaining zako (tss_zako_paths.ZakoClear). main() loads the path table (off with --no-zako-clear)
 
 
@@ -2704,6 +2705,8 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
     orbc = ORB_CHARGE
     bossc = BOSS_CHARGE
     bossc_err = 0
+    revs = REVERSE_SHOT
+    revs_err = 0
     blure = BOSS_LURE
     attach_perfect(agent, perfect)
     seq = None
@@ -2938,7 +2941,28 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                                         import traceback
                                         print(f"[boss-charge] ERROR at frame {st.frame} (#{bossc_err}):\n{traceback.format_exc()}",
                                               file=sys.stderr, flush=True)
-                            pb = perfect.step(st) if perfect is not None and lb is None else None
+                            if revs is not None:
+                                # Tinker & Linker: destroy reverse attacks with the charge shot (after the other charges, before the plan)
+                                try:
+                                    if lb is None:
+                                        revs.update(st, agent, perfect, (charge is not None and charge.busy())
+                                                    or (orbc is not None and orbc.want is not None)
+                                                    or (bossc is not None and bossc.want is not None) or agent.charge_fire is not None, blure)
+                                        revs.begin_plan(st)
+                                    else:
+                                        revs.interrupted()
+                                except Exception:
+                                    revs.interrupted()
+                                    revs_err += 1
+                                    if revs_err == 1 or revs_err % 100 == 0:
+                                        import traceback
+                                        print(f"[reverse-shot] ERROR at frame {st.frame} (#{revs_err}):\n{traceback.format_exc()}",
+                                              file=sys.stderr, flush=True)
+                            try:
+                                pb = perfect.step(st) if perfect is not None and lb is None else None
+                            finally:
+                                if revs is not None:
+                                    revs.end_plan(st)
                             # when the game is stopped (e.g. the practice menu is open; the game logic count $10BB0A does not increase),
                             # return at once without lookahead (lookahead in a stopped state is slow, and late replies would overflow MAME's send queue)
                             # when the count from the Lua (st.ticks) is sent, use it (tells whether the game is stopped even after the 999.98 s cap)
@@ -2990,6 +3014,13 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                             if bossc is not None:
                                 bits = bossc.filter(bits, pb is not None)
                                 if hint is not None and bossc.want is not None:
+                                    hint = (hint & ~FIRE) | (bits & FIRE)
+                            if revs is not None:
+                                b0 = bits
+                                bits = revs.filter(st, bits, pb is not None)
+                                if bossc is not None:
+                                    bossc.last_fire = bool(bits & FIRE)
+                                if hint is not None and (revs.want is not None or bits != b0):
                                     hint = (hint & ~FIRE) | (bits & FIRE)
                             last_bits = bits
                         except Exception:
@@ -3053,6 +3084,8 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
             print(f"[agent] orb charge: {orbc.summary()}", file=sys.stderr)
         if bossc is not None:
             print(f"[agent] boss charge: {bossc.summary()}", file=sys.stderr)
+        if revs is not None:
+            print(f"[agent] reverse shot: {revs.summary()}", file=sys.stderr)
         if blure is not None:
             print(f"[agent] boss lure: {blure.summary()}", file=sys.stderr)
         if perfect is not None and hasattr(perfect, "aim_stats"):
@@ -3321,6 +3354,9 @@ def main():
                     help="do not time the arrival exactly to the flames of Realy Till's boss (time it like the other attacks)")
     ap.add_argument("--boss-charge-fever", action="store_true",
                     help="also use that charge during our own fever (more shots are timed, but the total number of attacks drops)")
+    ap.add_argument("--no-reverse-shot", action="store_true",
+                    help="turn off aiming Tinker & Linker's charge shot in 8 directions to destroy reverse attacks and send extra attacks "
+                         "(tss_reverse_shot.py)")
     ap.add_argument("--no-orb-plan-hold", action="store_true",
                     help="in orb formations, do not hold during a plan (after its last shot); charge only in normal play")
     ap.add_argument("--charge-config", default=None, metavar="JSON",
@@ -3492,6 +3528,11 @@ def main():
         BOSS_CHARGE = BossCharge(GAME_SIM, _CEX(a.charge_config or _CP), log=lambda m: print(m, file=sys.stderr, flush=True))
         print("[agent] boss charge: time level-2 extra attacks to our boss's attack"
               + (" (perfect plans come first)" if BossCharge.PLAN_FIRST else ""), file=sys.stderr)
+    global REVERSE_SHOT
+    if not (a.no_reverse_shot or a.practice_1p or a.perfect_demo or a.perfect_menu) and hasattr(GAME_SIM, "core"):   # only with the fast look-ahead (_tss_fastsim)
+        from tss_reverse_shot import ReverseShot
+        REVERSE_SHOT = ReverseShot(GAME_SIM, log=lambda m: print(m, file=sys.stderr, flush=True))
+        print("[agent] reverse shot: as Tinker & Linker, destroy reverse attacks with the 8-way charge shot", file=sys.stderr)
     global BOSS_LURE
     if not (a.no_boss_lure or a.practice_1p or a.perfect_demo or a.perfect_menu) and hasattr(GAME_SIM, "core"):   # only with the fast simulator (_tss_fastsim)
         from tss_boss_lure import BossLure

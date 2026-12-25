@@ -530,6 +530,7 @@ CHARGE = None            # 溜め撃ちのエキストラアタック（tss_char
 ORB_CHARGE = None        # オーブの編隊で溜め撃ち（段階 1）を溜めておき、オーブを起爆する（tss_orb_charge.OrbCharge）。main() で作る（--no-orb-charge で止める）
 BOSS_CHARGE = None       # 自分が送ったボスの攻撃に合わせて、溜め撃ち（段階 2）のエキストラアタックを届かせる（tss_boss_charge.BossCharge）。main() で作る（--no-boss-charge で止める）
 BOSS_LURE = None         # 返ってきたリバースアタックをザコの爆風に誘い込み、ボスアタックを送る（tss_boss_lure.BossLure）。main() で作る（--no-boss-lure で止める）
+REVERSE_SHOT = None      # ティンカー＆リンカーの溜め撃ちでリバースアタックを壊し、エキストラアタックを送る（tss_reverse_shot.ReverseShot）。main() で作る（--no-reverse-shot で止める）
 ZAKO_CLEAR = None        # 残ったザコを撃って片付ける（tss_zako_paths.ZakoClear）。main() で経路の表を読み込む（--no-zako-clear で止める）
 
 
@@ -2670,6 +2671,8 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
     orbc = ORB_CHARGE
     bossc = BOSS_CHARGE
     bossc_err = 0
+    revs = REVERSE_SHOT
+    revs_err = 0
     blure = BOSS_LURE
     attach_perfect(agent, perfect)
     seq = None
@@ -2904,7 +2907,28 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                                         import traceback
                                         print(f"[boss-charge] ERROR at frame {st.frame} (#{bossc_err}):\n{traceback.format_exc()}",
                                               file=sys.stderr, flush=True)
-                            pb = perfect.step(st) if perfect is not None and lb is None else None
+                            if revs is not None:
+                                # ティンカー＆リンカー: 溜め撃ちでリバースアタックを壊す（ほかの溜め撃ちの後、手順より先）
+                                try:
+                                    if lb is None:
+                                        revs.update(st, agent, perfect, (charge is not None and charge.busy())
+                                                    or (orbc is not None and orbc.want is not None)
+                                                    or (bossc is not None and bossc.want is not None) or agent.charge_fire is not None, blure)
+                                        revs.begin_plan(st)
+                                    else:
+                                        revs.interrupted()
+                                except Exception:
+                                    revs.interrupted()
+                                    revs_err += 1
+                                    if revs_err == 1 or revs_err % 100 == 0:
+                                        import traceback
+                                        print(f"[reverse-shot] ERROR at frame {st.frame} (#{revs_err}):\n{traceback.format_exc()}",
+                                              file=sys.stderr, flush=True)
+                            try:
+                                pb = perfect.step(st) if perfect is not None and lb is None else None
+                            finally:
+                                if revs is not None:
+                                    revs.end_plan(st)
                             # ゲームが止まっている（練習メニューを開いている間など。$10BB0A のゲームの処理の回数が増えない）ときは、
                             # 先読みをせずにすぐ返す（止まった局面の先読みは遅く、返事が遅れて MAME 側の送り待ちがあふれるのを防ぐ）
                             # Lua が数えた回数（st.ticks）が届いていれば、それで見る（999.98 秒の上限の後も、止まっているかが分かる）
@@ -2956,6 +2980,13 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                             if bossc is not None:
                                 bits = bossc.filter(bits, pb is not None)
                                 if hint is not None and bossc.want is not None:
+                                    hint = (hint & ~FIRE) | (bits & FIRE)
+                            if revs is not None:
+                                b0 = bits
+                                bits = revs.filter(st, bits, pb is not None)
+                                if bossc is not None:
+                                    bossc.last_fire = bool(bits & FIRE)
+                                if hint is not None and (revs.want is not None or bits != b0):
                                     hint = (hint & ~FIRE) | (bits & FIRE)
                             last_bits = bits
                         except Exception:
@@ -3019,6 +3050,8 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
             print(f"[agent] orb charge: {orbc.summary()}", file=sys.stderr)
         if bossc is not None:
             print(f"[agent] boss charge: {bossc.summary()}", file=sys.stderr)
+        if revs is not None:
+            print(f"[agent] reverse shot: {revs.summary()}", file=sys.stderr)
         if blure is not None:
             print(f"[agent] boss lure: {blure.summary()}", file=sys.stderr)
         if perfect is not None and hasattr(perfect, "aim_stats"):
@@ -3281,6 +3314,9 @@ def main():
                     help="リアリーのボスの炎に、エキストラアタックの到達をぴったり合わせるしくみを止める（ほかの攻撃と同じ合わせ方にする）")
     ap.add_argument("--boss-charge-fever", action="store_true",
                     help="その溜め撃ちを、自分のフィーバー中にも使う（合う回数は増えるが、攻撃の合計は減る）")
+    ap.add_argument("--no-reverse-shot", action="store_true",
+                    help="ティンカー＆リンカーの溜め撃ちを 8 方向に撃ち分けて、リバースアタックを壊し、エキストラアタックを送るしくみを止める"
+                         "（tss_reverse_shot.py）")
     ap.add_argument("--no-orb-plan-hold", action="store_true",
                     help="オーブの編隊で、手順の実行中（最後のショットの後）は押し続けない（ふだんの動きの間だけ溜める）")
     ap.add_argument("--charge-config", default=None, metavar="JSON",
@@ -3452,6 +3488,11 @@ def main():
         BOSS_CHARGE = BossCharge(GAME_SIM, _CEX(a.charge_config or _CP), log=lambda m: print(m, file=sys.stderr, flush=True))
         print("[agent] boss charge: time level-2 extra attacks to our boss's attack"
               + (" (perfect plans come first)" if BossCharge.PLAN_FIRST else ""), file=sys.stderr)
+    global REVERSE_SHOT
+    if not (a.no_reverse_shot or a.practice_1p or a.perfect_demo or a.perfect_menu) and hasattr(GAME_SIM, "core"):   # 速い先読み（_tss_fastsim）があるときだけ
+        from tss_reverse_shot import ReverseShot
+        REVERSE_SHOT = ReverseShot(GAME_SIM, log=lambda m: print(m, file=sys.stderr, flush=True))
+        print("[agent] reverse shot: as Tinker & Linker, destroy reverse attacks with the 8-way charge shot", file=sys.stderr)
     global BOSS_LURE
     if not (a.no_boss_lure or a.practice_1p or a.perfect_demo or a.perfect_menu) and hasattr(GAME_SIM, "core"):   # 速い先読み（_tss_fastsim）があるときだけ
         from tss_boss_lure import BossLure

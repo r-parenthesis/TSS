@@ -350,6 +350,54 @@ not stop on the way. "Shots" include those timed to the opponent's formations.
 - In 20 normal matches (50 minutes; Realy Till, Memory and Yan), compared with the previous version: all attacks 108.7 -> 109.3 per minute (within the
   noise), hits 0 -> 0, bombs 4 -> 6.
 
+## Tinker & Linker: destroy reverse attacks with the charge shot (`tss_reverse_shot.py`, 2026-12-25)
+
+This works only when our character is Tinker & Linker (character 6). The level-1 charge shot goes in **one of 8 directions, chosen by the
+direction input on the frame A is released** (`docs/06_tinker_linker.md`, chapter 4). It has power 5 and goes through, so it destroys a reverse
+attack of any level in one hit, and the reverse attack goes to the opponent as an extra attack. If it goes where no zako are, the perfect is
+not broken. Level 1 does not lower the gauge maximum.
+
+**When it charges**
+
+- During a perfect plan: when no shots are left, or when the next shot is at least 64 frames away.
+- Outside a plan: when there are no zako, or while waiting for the chain to take the zako that are left. In a formation whose perfect is already
+  lost, when the look-ahead finds a reverse attack that can be destroyed about when the charge is ready.
+- If the gauge maximum is level 2 or more, only when reverse attacks are likely (our normal attacks are on the opponent's field, or some are
+  already coming back).
+
+**When it releases**
+
+- From the path of the charge shot and the movement of the reverse attacks, it compares the release times up to 18 frames ahead in all 8
+  directions. If waiting destroys more, it waits.
+- If now is best, it looks ahead with a release in that direction (during a plan, until the formation is over). It releases only if all of these hold:
+  - more extra attacks are sent than without the release
+  - the perfect is kept (while the plan has shots left, the same zako must also be left)
+  - we are not hit, and no boss attack is lost
+- Just before level 2, or before the next shot of the plan, it discards the charge in a direction that keeps the perfect. It prefers a direction
+  that destroys a normal attack (which goes back to the opponent as a reverse attack).
+
+**Priority**: our own orb, the charges for formation 12 and others, the charge for our boss's attack, and the moves for a boss attack come first.
+When one of them releases a charge shot, a direction that keeps the perfect is chosen as well.
+
+`--no-reverse-shot` turns it off. The log lines start with `[reverse-shot]`. At the end of a match, `[agent] reverse shot: {...}` gives the counts
+(`reverses`: reverse attacks that came, `rev_ready`: those that came while we were charged, `aimed`: aimed shots, `predicted`: additional extra
+attacks expected, `dumped`: discarded charges, `not_ready`: frames we could not shoot, by reason).
+
+**Tests** (simulator. 2P is Tinker & Linker, 1P is Realy Till played by the agent before this change. The same 24 cases (12 starts x 2 random seeds), 6000 frames each)
+
+| Per minute | off | on | difference (± standard error) |
+|---|---|---|---|
+| extra attacks sent (without those of level-2 charges) | 8.2 | 10.7 | +2.4 ± 1.1 |
+| all attacks sent | 95.0 | 97.1 | +2.1 ± 4.0 |
+| perfects | 7.5 | 7.4 | −0.1 ± 0.2 |
+
+- 2P was never hit in either case, and used 5 bombs (off) and 4 bombs (on).
+- There were 73 aimed shots, with 93 additional extra attacks expected in total.
+- Of 586 reverse attacks that came, 108 came while we were charged. Most of the others came while charging, between the shots of a plan, during
+  another charge, or while shooting the opponent's boss.
+- A version that also charged in normal play whenever a reverse attack was coming fired fewer normal shots and sent fewer attacks (not used).
+- Not tested in MAME.
+
 ## Settings (perfect/charge_ex.json)
 
 ```json
