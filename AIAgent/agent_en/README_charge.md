@@ -350,52 +350,50 @@ not stop on the way. "Shots" include those timed to the opponent's formations.
 - In 20 normal matches (50 minutes; Realy Till, Memory and Yan), compared with the previous version: all attacks 108.7 -> 109.3 per minute (within the
   noise), hits 0 -> 0, bombs 4 -> 6.
 
-## Tinker & Linker: destroy reverse attacks with the charge shot (`tss_reverse_shot.py`, 2026-12-25)
+## Tinker & Linker: destroy reverse attacks below the bottom edge with the charge shot (`tss_reverse_shot.py`, rewritten 2026-12-26)
 
-This works only when our character is Tinker & Linker (character 6). The level-1 charge shot goes in **one of 8 directions, chosen by the
-direction input on the frame A is released** (`docs/06_tinker_linker.md`, chapter 4). It has power 5 and goes through, so it destroys a reverse
-attack of any level in one hit, and the reverse attack goes to the opponent as an extra attack. If it goes where no zako are, the perfect is
-not broken. Level 1 does not lower the gauge maximum.
+This works only when our character is Tinker & Linker (character 6). An extra attack that appears beyond the top or bottom edge of our field is
+the straight type, which needs **half the travel frames (double speed)** (`docs/06_tinker_linker.md`, chapter 5). So we hit a reverse attack with
+a level-1 charge shot (which goes in one of 8 directions) after it passes the bottom edge of our field (Y = `$5000`) and before it disappears
+(Y = `$3800`), and send a fast extra attack. Level 1 does not lower the gauge maximum.
 
-**When it charges**
+**No look-ahead is used.** All movements of reverse attacks (parabola, diagonal, vertical drop) are formulas, so we compute when a reverse attack
+crosses the bottom edge and the X there, and only check when and where the box of the charge shot meets it.
 
-- During a perfect plan: when no shots are left, or when the next shot is at least 64 frames away.
-- Outside a plan: when there are no zako, or while waiting for the chain to take the zako that are left. In a formation whose perfect is already
-  lost, when the look-ahead finds a reverse attack that can be destroyed about when the charge is ready.
-- If the gauge maximum is level 2 or more, only when reverse attacks are likely (our normal attacks are on the opponent's field, or some are
-  already coming back).
-
-**When it releases**
-
-- From the path of the charge shot and the movement of the reverse attacks, it compares the release times up to 18 frames ahead in all 8
-  directions. If waiting destroys more, it waits.
-- If now is best, it looks ahead with a release in that direction (during a plan, until the formation is over). It releases only if all of these hold:
-  - more extra attacks are sent than without the release
-  - the perfect is kept (while the plan has shots left, the same zako must also be left)
-  - we are not hit, and no boss attack is lost
-- Just before level 2, or before the next shot of the plan, it discards the charge in a direction that keeps the perfect. It prefers a direction
-  that destroys a normal attack (which goes back to the opponent as a reverse attack).
+- **Not aimed at**: reverse attacks that disappear beyond the side of the screen (X ≥ `$E800`) before the bottom edge, that disappear before the
+  charge shot hits, or that are on the opponent's side and cannot be destroyed. We do not charge for them either.
+- **When it charges**: only if the charge (57 frames) can be ready in time for a reverse attack and our hands are free: no shots of the plan are
+  left, the next shot is at least 64 frames away, there are no zako, we wait for the chain to take the zako that are left, or the perfect of the
+  formation is already lost. If nothing is left to aim at meanwhile, it goes back to normal shooting at once.
+- **When it moves**: outside a plan, it goes to the bottom row. From there, sideways and downward diagonal shots also reach below the edge.
+- **When it releases**: if a release now first hits below the bottom edge in some direction, it releases there. It does not release in a direction
+  that hits above the edge first.
+- **When it discards**: just before level 2, before the next shot of the plan, or when nothing is left to aim at. During a plan, it releases in a
+  direction without zako.
+- **Check to keep the perfect**: assuming the zako move on at their current speed, it estimates whether the charge shot, or the normal shot
+  fired when A is pressed, would hit them (a rough estimate).
 
 **Priority**: our own orb, the charges for formation 12 and others, the charge for our boss's attack, and the moves for a boss attack come first.
-When one of them releases a charge shot, a direction that keeps the perfect is chosen as well.
+When one of them releases a charge shot, a direction that hits a reverse attack below the edge, or else one without zako, is chosen as well.
 
 `--no-reverse-shot` turns it off. The log lines start with `[reverse-shot]`. At the end of a match, `[agent] reverse shot: {...}` gives the counts
-(`reverses`: reverse attacks that came, `rev_ready`: those that came while we were charged, `aimed`: aimed shots, `predicted`: additional extra
-attacks expected, `dumped`: discarded charges, `not_ready`: frames we could not shoot, by reason).
+(`reverses`: reverse attacks that came, `below`: those that crossed the bottom edge, `aimed`: aimed shots, `fast` / `slow`: extra attacks sent by
+destroying reverse attacks beyond the top or bottom edge / inside our field, normal shots included, `dumped`: discarded charges, `ms_sum`: total
+time used).
 
-**Tests** (simulator. 2P is Tinker & Linker, 1P is Realy Till played by the agent before this change. The same 24 cases (12 starts x 2 random seeds), 6000 frames each)
+**Tests** (simulator. 2P is Tinker & Linker, 1P is Realy Till. The same 24 cases (12 starts x 2 random seeds), 6000 frames each)
 
 | Per minute | off | on | difference (± standard error) |
 |---|---|---|---|
-| extra attacks sent (without those of level-2 charges) | 8.2 | 10.7 | +2.4 ± 1.1 |
-| all attacks sent | 95.0 | 97.1 | +2.1 ± 4.0 |
-| perfects | 7.5 | 7.4 | −0.1 ± 0.2 |
+| fast extra attacks | 0.4 | 1.2 | +0.8 ± 0.2 |
+| all extra attacks sent by destroying reverse attacks | 9.7 | 10.2 | +0.5 ± 1.1 |
+| all attacks sent | 98.4 | 96.6 | −1.7 ± 4.0 |
 
-- 2P was never hit in either case, and used 5 bombs (off) and 4 bombs (on).
-- There were 73 aimed shots, with 93 additional extra attacks expected in total.
-- Of 586 reverse attacks that came, 108 came while we were charged. Most of the others came while charging, between the shots of a plan, during
-  another charge, or while shooting the opponent's boss.
-- A version that also charged in normal play whenever a reverse attack was coming fired fewer normal shots and sent fewer attacks (not used).
+- The difference in perfects was −0.2 ± 0.3 per minute. 2P was never hit in either case, and used 8 bombs (off) and 5 bombs (on).
+- Of 365 reverse attacks that crossed the bottom edge, 30 aimed shots could be fired. Most of the others came when the charge could not be ready in
+  time, between the shots of a plan, during another charge, or while shooting the opponent's boss.
+- This part uses 0.02 ms per frame on average (0.15 ms in the previous version with look-aheads) and 10 ms at most (41 ms before).
+- A version that charged whenever our hands were free spent much time charging and fired fewer normal shots, so it is not used.
 - Not tested in MAME.
 
 ## Settings (perfect/charge_ex.json)

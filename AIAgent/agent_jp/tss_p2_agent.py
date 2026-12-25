@@ -2913,7 +2913,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                                     if lb is None:
                                         revs.update(st, agent, perfect, (charge is not None and charge.busy())
                                                     or (orbc is not None and orbc.want is not None)
-                                                    or (bossc is not None and bossc.want is not None) or agent.charge_fire is not None, blure)
+                                                    or (bossc is not None and bossc.want is not None) or agent.charge_fire is not None)
                                         revs.begin_plan(st)
                                     else:
                                         revs.interrupted()
@@ -2962,6 +2962,10 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                                     og = orbc.goal_for(st)      # 溜め撃ちでオーブを起爆できる位置（片付け・待つ位置より先）
                                     if og is not None:
                                         agent.goal = og
+                                if revs is not None:
+                                    rg = revs.goal_for(st, agent.goal)      # 下端を越えるリバースアタックをねらえる位置
+                                    if rg is not None:
+                                        agent.goal = rg
                                 g0 = agent.goal
                                 bits = agent.decide(st)
                                 if getattr(perfect, "survey", None) is not None:
@@ -3494,10 +3498,10 @@ def main():
         print("[agent] boss charge: time level-2 extra attacks to our boss's attack"
               + (" (perfect plans come first)" if BossCharge.PLAN_FIRST else ""), file=sys.stderr)
     global REVERSE_SHOT
-    if not (a.no_reverse_shot or a.practice_1p or a.perfect_demo or a.perfect_menu) and hasattr(GAME_SIM, "core"):   # 速い先読み（_tss_fastsim）があるときだけ
+    if not (a.no_reverse_shot or a.practice_1p or a.perfect_demo or a.perfect_menu):
         from tss_reverse_shot import ReverseShot
-        REVERSE_SHOT = ReverseShot(GAME_SIM, log=lambda m: print(m, file=sys.stderr, flush=True))
-        print("[agent] reverse shot: as Tinker & Linker, destroy reverse attacks with the 8-way charge shot", file=sys.stderr)
+        REVERSE_SHOT = ReverseShot(log=lambda m: print(m, file=sys.stderr, flush=True))
+        print("[agent] reverse shot: as Tinker & Linker, destroy reverse attacks below the bottom edge with the charge shot (fast extra attacks)", file=sys.stderr)
     global BOSS_LURE
     if not (a.no_boss_lure or a.practice_1p or a.perfect_demo or a.perfect_menu) and hasattr(GAME_SIM, "core"):   # 速い先読み（_tss_fastsim）があるときだけ
         from tss_boss_lure import BossLure
