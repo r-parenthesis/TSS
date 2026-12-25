@@ -528,6 +528,7 @@ HIT_STATES_REAL = True
 PERFECT = None           # 編隊のパーフェクトの手順（tss_perfect_play.PerfectPlayer）。main() の --perfect で読み込む
 CHARGE = None            # 溜め撃ちのエキストラアタック（tss_charge.ChargeEX）。main() で作る（--no-charge-ex で止める）
 ORB_CHARGE = None        # オーブの編隊で溜め撃ち（段階 1）を溜めておき、オーブを起爆する（tss_orb_charge.OrbCharge）。main() で作る（--no-orb-charge で止める）
+BOSS_CHARGE = None       # 自分が送ったボスの攻撃に合わせて、溜め撃ち（段階 2）のエキストラアタックを届かせる（tss_boss_charge.BossCharge）。main() で作る（--no-boss-charge で止める）
 BOSS_LURE = None         # 返ってきたリバースアタックをザコの爆風に誘い込み、ボスアタックを送る（tss_boss_lure.BossLure）。main() で作る（--no-boss-lure で止める）
 ZAKO_CLEAR = None        # 残ったザコを撃って片付ける（tss_zako_paths.ZakoClear）。main() で経路の表を読み込む（--no-zako-clear で止める）
 
@@ -2667,6 +2668,8 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
     perfect = PERFECT
     charge = CHARGE
     orbc = ORB_CHARGE
+    bossc = BOSS_CHARGE
+    bossc_err = 0
     blure = BOSS_LURE
     attach_perfect(agent, perfect)
     seq = None
@@ -2885,6 +2888,22 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                                         import traceback
                                         print(f"[orb-charge] ERROR at frame {st.frame} (#{orbc_err}):\n{traceback.format_exc()}",
                                               file=sys.stderr, flush=True)
+                            if bossc is not None:
+                                # 自分のボスの攻撃に合わせる溜め撃ち（ChargeEX・OrbCharge の後、手順より先）
+                                try:
+                                    if perfect is not None and charge is None:
+                                        perfect.charge_hold = False
+                                    if lb is None:
+                                        bossc.update(st, agent, perfect, charge, orbc)
+                                    else:
+                                        bossc.interrupted()
+                                except Exception:
+                                    bossc.interrupted()
+                                    bossc_err += 1
+                                    if bossc_err == 1 or bossc_err % 100 == 0:
+                                        import traceback
+                                        print(f"[boss-charge] ERROR at frame {st.frame} (#{bossc_err}):\n{traceback.format_exc()}",
+                                              file=sys.stderr, flush=True)
                             pb = perfect.step(st) if perfect is not None and lb is None else None
                             # ゲームが止まっている（練習メニューを開いている間など。$10BB0A のゲームの処理の回数が増えない）ときは、
                             # 先読みをせずにすぐ返す（止まった局面の先読みは遅く、返事が遅れて MAME 側の送り待ちがあふれるのを防ぐ）
@@ -2934,6 +2953,10 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                                     bits = orbc.filter(bits, False)   # 手順がこのフレームで終わった: 手順の間の押し続けを続ける
                                     if hint is not None and orbc.want is not None:
                                         hint = (hint & ~FIRE) | (bits & FIRE)
+                            if bossc is not None:
+                                bits = bossc.filter(bits, pb is not None)
+                                if hint is not None and bossc.want is not None:
+                                    hint = (hint & ~FIRE) | (bits & FIRE)
                             last_bits = bits
                         except Exception:
                             errors += 1
@@ -2994,6 +3017,8 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
             print(f"[agent] charge attacks: {charge.summary()}", file=sys.stderr)
         if orbc is not None:
             print(f"[agent] orb charge: {orbc.summary()}", file=sys.stderr)
+        if bossc is not None:
+            print(f"[agent] boss charge: {bossc.summary()}", file=sys.stderr)
         if blure is not None:
             print(f"[agent] boss lure: {blure.summary()}", file=sys.stderr)
         if perfect is not None and hasattr(perfect, "aim_stats"):
@@ -3246,6 +3271,12 @@ def main():
     ap.add_argument("--no-orb-charge", action="store_true",
                     help="オーブの編隊で、溜め撃ち（段階 1）を溜めておき、オーブの近くのザコを撃ってオーブを起爆するしくみを止める"
                          "（tss_orb_charge.py）")
+    ap.add_argument("--no-boss-charge", action="store_true",
+                    help="自分が送ったボスの攻撃に合わせて、溜め撃ち（段階 2）のエキストラアタックを送るしくみを止める（tss_boss_charge.py）")
+    ap.add_argument("--boss-charge-plan-first", action="store_true",
+                    help="その溜め撃ちがパーフェクトの手順とぶつかるとき、手順をやめずに、溜め撃ちをあきらめる")
+    ap.add_argument("--no-boss-charge-early", action="store_true",
+                    help="その溜め撃ちを、ボスの攻撃の種類が分かる（送ってから 56 フレーム）前には溜め始めない")
     ap.add_argument("--no-orb-plan-hold", action="store_true",
                     help="オーブの編隊で、手順の実行中（最後のショットの後）は押し続けない（ふだんの動きの間だけ溜める）")
     ap.add_argument("--charge-config", default=None, metavar="JSON",
@@ -3406,6 +3437,15 @@ def main():
         ORB_CHARGE = OrbCharge(GAME_SIM, log=lambda m: print(m, file=sys.stderr, flush=True))
         print(f"[agent] orb charge: hold a level-1 charge in orb formations"
               + (" (also after the plan's last shot)" if OrbCharge.PLAN_HOLD else ""), file=sys.stderr)
+    global BOSS_CHARGE
+    if not (a.no_boss_charge or a.practice_1p or a.perfect_demo or a.perfect_menu) and hasattr(GAME_SIM, "core"):   # 速い先読み（_tss_fastsim）があるときだけ
+        from tss_boss_charge import BossCharge
+        from tss_charge import ChargeEX as _CEX, CONFIG_PATH as _CP
+        BossCharge.PLAN_FIRST = a.boss_charge_plan_first
+        BossCharge.EARLY_LIST = not a.no_boss_charge_early
+        BOSS_CHARGE = BossCharge(GAME_SIM, _CEX(a.charge_config or _CP), log=lambda m: print(m, file=sys.stderr, flush=True))
+        print("[agent] boss charge: time level-2 extra attacks to our boss's attack"
+              + (" (perfect plans come first)" if BossCharge.PLAN_FIRST else ""), file=sys.stderr)
     global BOSS_LURE
     if not (a.no_boss_lure or a.practice_1p or a.perfect_demo or a.perfect_menu) and hasattr(GAME_SIM, "core"):   # 速い先読み（_tss_fastsim）があるときだけ
         from tss_boss_lure import BossLure

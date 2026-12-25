@@ -255,6 +255,58 @@ that our own formation brings an orb (start of the warning) until the orb is des
 - If it is already at level 2, it waits for the aimed time until our formation starts, and releases then.
 - During a fever it charges as before.
 
+## Charging for our own boss's attack (`tss_boss_charge.py`, 2026-12-25)
+
+This is separate from the charge above. It makes level-2 charged extra attacks reach the opponent's player **while the boss we sent is attacking**
+on the opponent's field. In the test play of 12/25 (3 records), 1P was hit 2.1 times per minute while 2P's boss was out, and 0.7 times per minute
+while it was not.
+
+**How the timing is decided**
+
+- When a boss appears, the game picks one action list from the ROM and then follows it exactly (`docs/boss_attacks.md`, chapter 6). The list is
+  known 56 frames after sending the boss, and the actions start at frame 97. The bosses in the records moved exactly like this.
+- The release is timed so that the extra attacks arrive when the bullets etc. of the attack become dangerous. The travel time comes from the table
+  above (`land`).
+- With free hands, it starts charging before the list is known. If the attack turns out to be out of reach, it stops before level 2.
+- If the opponent staggers the boss, the attack comes earlier. The timing is checked again every frame, and a level-2 charge is released at once.
+- If our boss is returned, it stops before level 2 (the gauge maximum does not drop).
+
+**When it is not used**
+
+- When the attacks cannot arrive before the end of the boss's attack. One third of Realy Till's bosses ram right after appearing, which is out of
+  reach (level 2 takes 143 frames with Realy Till and 167 with Memory).
+- When an orb comes on our own field, during a fever, while shooting the opponent's boss, or while another charge is acting.
+
+**Conflicts with a plan**
+
+- If there is time to wait for the last shot of the plan, it waits. If not, it stops the plan and charges (it gives up one perfect).
+- `--boss-charge-plan-first` never stops a plan. It then fires much less often.
+
+| Option | Meaning |
+|---|---|
+| `--no-boss-charge` | do not use it (the behavior before this feature) |
+| `--boss-charge-plan-first` | on a conflict with a plan, keep the plan and give up the charge |
+| `--no-boss-charge-early` | do not start before the action list is known |
+
+The log lines start with `[boss-charge]`. At the end of a match, `[agent] boss charge: {...}` gives the counts (`fired`: shots, `in_attack`: shots
+that arrived during the attack, `reach`: frames from the start of the attack until they arrived).
+
+**Tests (simulator; Realy Till, Memory and Yan; not checked in MAME)**
+
+Agent against agent (1P is the version before this feature; 32 runs of 2.5 minutes, 80 minutes per row):
+
+| 2P side | shots / boss attacks | arrived during the attack | extra attacks from charges per min | all attacks per min | perfects | hits | bombs | orbs destroyed / escaped |
+|---|---|---|---|---|---|---|---|---|
+| before | - | - | 4.1 | 109.5 | 515 | 0 | 7 | 87 / 11 |
+| charge first (default) | 52 / 143 | 37 | 5.8 | 108.8 | 507 | 0 | 7 | 82 / 12 |
+| plan first (`--boss-charge-plan-first`) | 26 / 153 | 20 | 4.8 | 105.4 | 510 | 0 | 7 | 84 / 12 |
+
+- The total number of attacks did not increase (-0.7 ± 3.1 per minute). What increased is the extra attacks that overlap with the boss's attack.
+- The most common reasons for no shot: a fever, shooting the opponent's boss or another charge kept us busy (40 times), and Realy Till's ram was
+  out of reach (22 times).
+- All 11 shots that arrived after the attack were cases where the opponent staggered the boss and the attack came earlier.
+- The 1P agent was not hit in these matches either, so it is not known whether the opponent gets hit more often.
+
 ## Settings (perfect/charge_ex.json)
 
 ```json
