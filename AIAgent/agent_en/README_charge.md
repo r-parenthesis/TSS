@@ -271,11 +271,33 @@ while it was not.
 - If the opponent staggers the boss, the attack comes earlier. The timing is checked again every frame, and a level-2 charge is released at once.
 - If our boss is returned, it stops before level 2 (the gauge maximum does not drop).
 
+**The flames of Realy Till (timed exactly)**
+
+- In the flames attack of Realy Till's boss (stage 12), the boss reaches the position where it starts the flames (the edge of the field) in frame 32
+  and makes flames from frame 36. The release is timed so that **the first extra attack falls to the height of the opponent's player in frame 32**.
+- The fall time comes from a formula, not from the `land` table (63 frames + a time proportional to the square root of the distance; within 2 frames
+  of the simulator). The opponent keeps moving after the release, so its height is taken as halfway between the current height and `$6400`.
+- If waiting for a shot of the plan would make us more than 4 frames late, the plan is stopped.
+- The timing can be missed when the opponent staggers the boss (the attack starts at once), when the opponent moves far up or down after the release,
+  when an orb or a fever keeps us busy, or when formation 12 comes first.
+- The height at which an extra attack stops is random, so sometimes all 3 stop above the opponent and never come down to it.
+
+**Priority of level-2 charges**
+
+1. The charge for the opponent's formation 12
+2. The charge for our own boss's attack (this section)
+3. Others (the charge for bubble formations)
+
+- If it is time to start charging for formation 12 while we charge for the boss, that charge gets our gauge as it is. If formation 12 comes next and a
+  shot would leave less gauge maximum than formation 12 needs (`$2000`), we do not charge for the boss.
+- If we learn of the boss's attack while charging for a bubble formation, that gauge is taken over. If it is too early, it is released and charged again.
+- An orb on our own field still comes before every charge.
+
 **When it is not used**
 
 - When the attacks cannot arrive before the end of the boss's attack. One third of Realy Till's bosses ram right after appearing, which is out of
   reach (level 2 takes 143 frames with Realy Till and 167 with Memory).
-- When an orb comes on our own field, during a fever, while shooting the opponent's boss, or while another charge is acting.
+- When an orb comes on our own field, during a fever, while shooting the opponent's boss, or while the charge for formation 12 is acting.
 
 **Conflicts with a plan**
 
@@ -287,9 +309,12 @@ while it was not.
 | `--no-boss-charge` | do not use it (the behavior before this feature) |
 | `--boss-charge-plan-first` | on a conflict with a plan, keep the plan and give up the charge |
 | `--no-boss-charge-early` | do not start before the action list is known |
+| `--no-boss-charge-exact` | time the flames of Realy Till like the other attacks |
+| `--boss-charge-fever` | also use it during our own fever (more shots are timed, but the total number of attacks drops) |
 
 The log lines start with `[boss-charge]`. At the end of a match, `[agent] boss charge: {...}` gives the counts (`fired`: shots, `in_attack`: shots
-that arrived during the attack, `reach`: frames from the start of the attack until they arrived).
+that arrived during the attack, `reach`: frames from the start of the attack until they arrived, `exact`: how far the flames of Realy Till were from the time we aimed at, `taken`: charges
+for bubble formations taken over or restarted, `given`: charges handed to formation 12).
 
 **Tests (simulator; Realy Till, Memory and Yan; not checked in MAME)**
 
@@ -306,6 +331,24 @@ Agent against agent (1P is the version before this feature; 32 runs of 2.5 minut
   out of reach (22 times).
 - All 11 shots that arrived after the attack were cases where the opponent staggered the boss and the attack came earlier.
 - The 1P agent was not hit in these matches either, so it is not known whether the opponent gets hit more often.
+
+**Tests: the flames of Realy Till and the priority (simulator; not checked in MAME)**
+
+69 scenes in which Realy Till (2P) sent a boss were cut from the records of 12/25. The boss was made to always use the flames, and the recorded human
+input played the opponent. "Error" is the time at which the extra attacks fall to the opponent's height minus the frame aimed at (32), as if they did
+not stop on the way. "Shots" include those timed to the opponent's formations.
+
+| The opponent cannot stagger the boss | flames | shots | error within 4 | error within 10 | median size of the error |
+|---|---|---|---|---|---|
+| previous version | 42 | 24 | 2 | 7 | 17.5 |
+| this version | 41 | 24 | 7 | 13 | 8.5 |
+
+- Most of the 17 flames without a shot were during a fever or an orb.
+- With staggers (the normal rules), the opponent staggered the boss in 18 of 42 flames. The attack then starts too soon to be matched.
+- In 69 scenes where every formation of the opponent was made formation 12, 56 shots were timed to it without the boss charge, and 57 with it.
+- With `--boss-charge-fever`, 18 shots were within 10 frames, but the total number of attacks dropped by about 9%.
+- In 20 normal matches (50 minutes; Realy Till, Memory and Yan), compared with the previous version: all attacks 108.7 -> 109.3 per minute (within the
+  noise), hits 0 -> 0, bombs 4 -> 6.
 
 ## Settings (perfect/charge_ex.json)
 

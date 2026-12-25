@@ -3317,6 +3317,10 @@ def main():
                     help="when that charge conflicts with a perfect plan, keep the plan and give up the charge")
     ap.add_argument("--no-boss-charge-early", action="store_true",
                     help="do not start that charge before the attack of the boss is known (56 frames after sending it)")
+    ap.add_argument("--no-boss-charge-exact", action="store_true",
+                    help="do not time the arrival exactly to the flames of Realy Till's boss (time it like the other attacks)")
+    ap.add_argument("--boss-charge-fever", action="store_true",
+                    help="also use that charge during our own fever (more shots are timed, but the total number of attacks drops)")
     ap.add_argument("--no-orb-plan-hold", action="store_true",
                     help="in orb formations, do not hold during a plan (after its last shot); charge only in normal play")
     ap.add_argument("--charge-config", default=None, metavar="JSON",
@@ -3483,6 +3487,8 @@ def main():
         from tss_charge import ChargeEX as _CEX, CONFIG_PATH as _CP
         BossCharge.PLAN_FIRST = a.boss_charge_plan_first
         BossCharge.EARLY_LIST = not a.no_boss_charge_early
+        BossCharge.EXACT_ON = not a.no_boss_charge_exact
+        BossCharge.FEVER_OK = a.boss_charge_fever
         BOSS_CHARGE = BossCharge(GAME_SIM, _CEX(a.charge_config or _CP), log=lambda m: print(m, file=sys.stderr, flush=True))
         print("[agent] boss charge: time level-2 extra attacks to our boss's attack"
               + (" (perfect plans come first)" if BossCharge.PLAN_FIRST else ""), file=sys.stderr)

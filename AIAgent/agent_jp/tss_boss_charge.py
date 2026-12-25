@@ -13,6 +13,13 @@ Twinkle Star Sprites  自分が送ったボスの攻撃に合わせて、溜め�
     間に合わない攻撃だと分かったら、段階 2 の前にやめる。
   - 相手がボスをひるませると、残りの待機が飛ばされて攻撃が早まる。毎フレーム見直して、段階 2 になっていればすぐ放す。
   - 攻撃の終わり + TAIL までに届かないなら、溜めない。
+  - リアリーの炎（段階 12）だけは、ボスが炎を出し始める位置に着いた瞬間（EXACT）に、最初のエキストラアタックが相手の自機の高さまで
+    落ちてくるように、ぴったり合わせる。落ちてくるまでは式で計算し（_fall）、手順は待たずにやめる。
+
+段階 2 の溜め撃ちの優先順位（高い順）: 相手の編隊 12 に合わせるもの（ChargeEX）、ボスの攻撃に合わせるもの（ここ）、そのほか（ChargeEX の泡の編隊）
+  - 編隊 12 が来るとき（_first）は、ChargeEX を止めない。溜めている途中で ChargeEX が溜め始めたら、溜めたゲージごと渡す。
+    編隊 12 の分のゲージの上限が残らないなら、溜め始めない。
+  - 泡の編隊のために ChargeEX が先に溜めていれば、引き継ぐか、放して溜め直す（_take_over）。
   - ボスが返された・倒されたら、段階 2 になる前なら放してやめる（ゲージの上限は減らない）。段階 2 になっていれば放す。
   - 段階 3 になる前に放す（段階 3 は、上限を $2000 使う）。
 
@@ -27,6 +34,7 @@ Twinkle Star Sprites  自分が送ったボスの攻撃に合わせて、溜め�
 import math
 
 import tss_perfect as P
+from tss_charge import OPP_SCRIPT, opp_next
 from tss_perfect_play import plan_shots
 
 GAUGE, GAUGE_MAX = 0xD088, 0xD08A
@@ -70,11 +78,22 @@ LISTS = {
 }
 
 
+# ボスのキャラクター → 攻撃の段階 → ぴったり合わせるフレーム（攻撃が始まったフレームを 0 とする）。
+# リアリーの炎: ボスは 32 フレーム目に、炎を出し始める位置（画面の端）に着き、36 フレーム目から 4 フレームごとに 8 つの炎を出す
+EXACT = {5: {12: 32}}
+FIRST = (12,)                                  # ボスの攻撃より先に溜め撃ちを使う、相手の編隊
+
+
 def _u16(ram, a):
     return (ram[a] << 8) | ram[a + 1]
 
 
 class BossCharge:
+    EXACT_ON = True          # EXACT の攻撃は、ぴったり合わせる（--no-boss-charge-exact で、ほかの攻撃と同じにする）
+    EXACT_TOL = 4            # EXACT のとき、手順や爆発を待って遅れてよいフレーム数（早く放してよいフレーム数も同じ）
+    OPP_Y = 0x6400           # EXACT のとき、相手の高さは、今の高さとこの高さの真ん中とみる（放した後も上下に動くので。記録の人間の動きで、
+                             # 落ちてくるまでの見込みの誤差が平均 9.3 → 7.6 フレーム）
+    FEVER_OK = False         # フィーバー中も溜める（--boss-charge-fever。合う回数は増えるが、攻撃の合計は減る）
     PLAN_FIRST = False       # 手順とぶつかったら、手順を続ける（--boss-charge-plan-first）
     TAIL = 20                # 攻撃の段階が終わってから、これだけ後までに届けばよい（弾がまだ残っている）
     EARLY = 40               # 自分のフィールドが空いていれば、これだけ早く溜め始めてよい（段階 2 のまま待つ）
@@ -106,8 +125,9 @@ class BossCharge:
         self.t0 = self.now = 0
         self.items = {}
         self.reach = []                   # 届いた時刻 − 攻撃の始まり
+        self.exact = []                   # EXACT の攻撃: 相手の高さまで落ちてきた時刻 − 狙った時刻
         self.stats = {"bosses": 0, "attacks": 0, "started": 0, "early": 0, "fired": 0, "in_attack": 0, "too_late": 0, "orb": 0, "plan": 0,
-                      "plans_stopped": 0, "returned": 0, "cancelled": 0, "lost": 0, "sims": 0}
+                      "plans_stopped": 0, "returned": 0, "cancelled": 0, "lost": 0, "sims": 0, "taken": 0, "given": 0}
 
     # --- ボスの行動 ----------------------------------------------------------------------------------------
     def _list(self, addr):
@@ -150,6 +170,9 @@ class BossCharge:
                 return
             b["stage"] = it[b["i"]][0]
             b["hit"], b["len"] = ATTACKS.get(ram[MY_CHAR], {}).get(b["stage"], (30, RAM_LEN))
+            b["exact"] = self._exact(ram[MY_CHAR], b["stage"])
+            if b["exact"] is not None:
+                b["hit"] = b["exact"]
             b["at"] = now + LIST_LEAD + sum(v[1] + 1 for v in it[:b["i"]])
             self.stats["attacks"] += 1
             self.log(f"[boss-charge] f{st.frame}: our boss will attack (stage {b['stage']}) in {b['at'] - now} frames")
@@ -169,8 +192,71 @@ class BossCharge:
             elif s in (2, 3, 4):
                 b["returned"] = True
 
-    def _land(self, ram):
+    def _exact(self, ch, stage):
+        return EXACT.get(ch, {}).get(stage) if self.EXACT_ON else None
+
+    def _fall(self, ram):
+        """リアリー: 放してから、3 発のどれかが、相手の自機の高さ（$1000 上）まで落ちてくるまでのフレーム数。
+        9 フレームごとに 1 発出て、63 フレーム後から、画面の上端（$A800）から一定の加速度（2 * $3000 / T / T）で落ちる。
+        T は docs/05_realy_till.md の 5 章の式（Hit 数 4・6・8）。シミュレーターの 1 万回の実測との差は 2 フレーム以内"""
+        d = math.sqrt(max(0, 0xA800 - 0x1000 - (_u16(ram, OPP_P1) + self.OPP_Y) / 2) / 0x3000)
+        lp = ram[MY_L] + ram[MY_SPEED_CORR]
+        return round(min(9 * k + 63 + d * max(42, 90 - 4 * (4 + 2 * k) - lp) for k in range(3)))
+
+    @staticmethod
+    def _first(ram, charge):
+        """相手の編隊 12 に合わせる溜め撃ち（ChargeEX）が、予定されている・動いている、または相手の次の編隊が 12 か"""
+        if charge is None:
+            return False
+        if charge.plan is not None and charge.state in ("planned", "hold"):
+            return charge.plan.get("script") in FIRST
+        nx = opp_next(ram)
+        return ram[OPP_SCRIPT] in FIRST or (nx is not None and nx[0] in FIRST and nx[3] != 0)
+
+    def _take_over(self, st, agent, perfect, charge, b, now, gauge, gmax, n, fever):
+        """相手の泡の編隊に合わせる溜め撃ち（ChargeEX）より優先する。溜め始める前ならやめさせ、溜めている途中なら、
+        ボスの攻撃に合わせて放せるなら引き継ぎ、早すぎるなら段階 2 の前に放して溜め直す。このフレームの A を決めたら True"""
+        ram = st.ram
+        exact = b.get("exact") is not None
+        land = self._land(ram, exact)
+        if land is None or self.tab._own_orb(ram, perfect):
+            return False
+        rel = b["at"] + b["hit"] - land
+        last = rel + self.EXACT_TOL if exact else b["at"] + b["len"] + self.TAIL - land
+        if now + n > last and charge.state != "hold":
+            return False
+        p = charge.plan or {}
+        if charge.state == "hold" and not p.get("recharge_left"):
+            m = self.frames_to(gauge, ram[MY_CHAR])
+            keep = self.HOLD_FULL if gmax >= 3 * LEVEL else self.HOLD_EXTRA
+            if now + m <= last and rel <= now + m + keep:
+                charge.state, charge.plan = "idle", None
+                charge.cool_until = max(charge.cool_until, now + self.COOLDOWN)
+                self.state, self.t0, self.prev_gauge = "hold", now, gauge
+                self.stats["started"] += 1
+                self.stats["taken"] += 1
+                self.log(f"[boss-charge] f{st.frame}: take over the charge for the opponent's formation (gauge {gauge:#06x}): our boss "
+                         f"attacks (stage {b['stage']}) in {b['at'] - now} frames, release at +{max(m, rel - now)}")
+                self._press(agent, "hold")
+                return True
+            if fever or gauge >= 2 * LEVEL or now + n + self.RELEASE_FRAMES + 1 > last:
+                return False
+            charge.state, charge.plan, charge.rel_left = "release", None, self.RELEASE_FRAMES - 1
+            agent.charge_fire = "release"
+            self.stats["taken"] += 1
+            self.log(f"[boss-charge] f{st.frame}: release the charge for the opponent's formation (gauge {gauge:#06x}) and charge again: "
+                     f"our boss attacks (stage {b['stage']}) in {b['at'] - now} frames")
+            return True
+        if charge.state == "planned":
+            charge.state, charge.plan = "idle", None
+        if charge.state == "idle":
+            charge.cool_until = max(charge.cool_until, now + 2)
+        return False
+
+    def _land(self, ram, exact=False):
         """放してから、相手の自機の今の位置に届くまでのフレーム数"""
+        if exact:
+            return self._fall(ram)
         ch = ram[MY_CHAR]
         c = self.tab._char(ch)
         if not c or not c.get("land"):
@@ -233,39 +319,59 @@ class BossCharge:
             return
         b = self.boss
         gauge, gmax = _u16(ram, GAUGE), _u16(ram, GAUGE_MAX)
+        first = self._first(ram, charge)
+        fever = not self.FEVER_OK and bool(ram[FEVER_ON] or _u16(ram, FEVER))
+        b_ = b if self.state == "idle" and b is not None and not b["done"] and not b["returned"] and b["at"] is not None and not first else None
+        if (b_ is not None and not b_.get("seen") and charge is not None and (orbc is None or orbc.want is None) and gmax >= 2 * LEVEL
+                and (not fever or charge.state == "hold") and ram[MY_STATE] not in (5, 6)
+                and self._take_over(st, agent, perfect, charge, b_, now, gauge, gmax, self.frames_to(0, ram[MY_CHAR]) + self.START_PAD, fever)):
+            return
         other = ((charge is not None and (charge.busy() if self.state == "idle" else charge.state in ("hold", "release")))
                  or (orbc is not None and orbc.want is not None) or agent.charge_fire is not None)
         if self.state == "hold":
-            self._hold(st, agent, perfect, charge, plan, b, now, gauge, gmax, other)
+            self._hold(st, agent, perfect, charge, plan, b, now, gauge, gmax, other, first)
             return
         # --- 溜め始めるか ---
         if b is None or b["done"] or gmax < 2 * LEVEL:
+            return
+        if first and gmax < 3 * LEVEL:
+            b["why"] = "the opponent's formation 12"       # 撃つと、編隊 12 に合わせる分のゲージの上限が残らない
+            if b["at"] is not None and now > b["at"] + b["len"]:
+                b["done"] = True
+                self.stats["too_late"] += 1
             return
         if b["at"] is None and not self.EARLY_LIST:
             return
         if b["returned"]:
             b["done"] = True
             return
-        land = self._land(ram)
+        exact = b.get("exact") is not None
+        land = self._land(ram, exact)
         if land is None:
             b["done"] = True
             return
         n = self.frames_to(0, ram[MY_CHAR]) + self.START_PAD
         blocked = ("another charge" if other or now < self.cool else "stunned" if ram[MY_STATE] in (5, 6) else
-                   "a fever" if ram[FEVER_ON] or _u16(ram, FEVER) else
+                   "a fever" if fever else
                    "shooting the opponent's boss" if getattr(agent, "boss_mode", False) else None)
         zako = any(ram[P.P2F + k * 0x100 + 0x28] and ram[P.P2F + k * 0x100 + 0x7B] in (1, 2, 3) for k in range(30))
         free = self.last_fire and perfect.plan_fire_done() if plan else not zako
         if b["at"] is None:
             # 一覧はまだ分からない: 間に合う攻撃のどれになっても、段階 3 になる前に放せる時刻から、手が空いていれば溜め始める
-            if blocked or not free or self.tab._own_orb(ram, perfect):
+            if blocked or (plan and not free) or self.tab._own_orb(ram, perfect):
                 return
-            rels = []
+            rels, need = [], []
             for s, w in LISTS.get(ram[MY_CHAR], ()):
                 at = b["t0"] + self.LIST_AT + (w + 1 if w else 0)
                 hit, ln = ATTACKS[ram[MY_CHAR]][s]
-                if now + n <= at + ln + self.TAIL - land:
+                ex = self._exact(ram[MY_CHAR], s)
+                if ex is not None:
+                    rels.append(at + ex - self._fall(ram))
+                    need.append(rels[-1] - n)
+                elif now + n <= at + ln + self.TAIL - land:
                     rels.append(at + hit - land)
+            if not free and not (need and now >= min(need)):
+                return                             # ザコがいる間は、待つと EXACT の攻撃に間に合わなくなるときだけ
             if not rels or now < max(rels) - n - (self.HOLD_FULL if gmax >= 3 * LEVEL else self.HOLD_EXTRA):
                 return
             self.state, self.t0, self.prev_gauge = "hold", now, 0
@@ -274,6 +380,8 @@ class BossCharge:
             self.log(f"[boss-charge] f{st.frame}: start charging (character {ram[MY_CHAR]}, gauge max {gmax:#06x}) {now - b['t0']} "
                      f"frames after we sent the boss, before its attack is known; level 2 in {n}")
             self._press(agent, "hold")
+            if charge is not None and not first:
+                charge.cool_until = max(charge.cool_until, now + self.COOLDOWN)
             return
         rel = b["at"] + b["hit"] - land
         last = b["at"] + b["len"] + self.TAIL - land
@@ -299,7 +407,7 @@ class BossCharge:
             sh = plan_shots(perfect.active[2], t) if t is not None else []
             wait = max(f for _i, f in sh) - t if sh else 0
             b["why"] = "plan"
-            if self.PLAN_FIRST or (sh and now + wait + n <= last):
+            if self.PLAN_FIRST or (sh and now + wait + n <= (rel + self.EXACT_TOL if exact else last)):
                 return                             # 最後のショットまで待つ
             self._stop_plan(st, perfect)
         self.state, self.t0, self.prev_gauge = "hold", now, 0
@@ -308,6 +416,8 @@ class BossCharge:
         self.log(f"[boss-charge] f{st.frame}: start charging (character {ram[MY_CHAR]}, gauge max {gmax:#06x}): our boss attacks "
                  f"(stage {b['stage']}) in {b['at'] - now} frames; level 2 in {n}, release at +{max(n, rel - now)}, land {land}")
         self._press(agent, "hold")
+        if charge is not None and not first:
+            charge.cool_until = max(charge.cool_until, now + self.COOLDOWN)
 
     # --- 内部 ---------------------------------------------------------------------------------------------
     def _press(self, agent, w):
@@ -332,24 +442,27 @@ class BossCharge:
             self.stats["fired"] += 1
             ram = st.ram
             self.watch = {"rel": self.now, "at": self.boss["at"] if self.boss else None, "len": self.boss["len"] if self.boss else 0,
+                          "exact": self.boss.get("exact") if self.boss and not self.boss["returned"] else None,
                           "old": {i for i in range(30) if ram[i * 0x100 + 0x28] and ram[i * 0x100 + 0x7B] == 12}}
         else:
             self.stats["cancelled"] += 1
         self.state, self.rel_left = "release", self.RELEASE_FRAMES - 1
         self._press(agent, "release")
 
-    def _hold(self, st, agent, perfect, charge, plan, b, now, gauge, gmax, other):
+    def _hold(self, st, agent, perfect, charge, plan, b, now, gauge, gmax, other, first=False):
         ram = st.ram
         if other or (gauge < self.prev_gauge and now - self.t0 > 2):
             self.stats["lost"] += 1
-            self.log(f"[boss-charge] f{st.frame}: {'another charge takes over' if other else 'the charge was lost'} "
+            self.stats["given"] += bool(other and first)
+            self.log(f"[boss-charge] f{st.frame}: "
+                     f"{'the charge for formation 12 takes over' if other and first else 'another charge takes over' if other else 'the charge was lost'} "
                      f"(gauge {self.prev_gauge:#06x} -> {gauge:#06x}): stop")
             self.state, self.cool = "idle", now + self.COOLDOWN
             if b is not None:
                 b["done"] = True
             return
         self.prev_gauge = gauge
-        if charge is not None:
+        if charge is not None and not first:
             charge.cool_until = max(charge.cool_until, now + self.COOLDOWN)     # 溜めている間、ChargeEX は溜め始めない
         lv = gauge // LEVEL
         if b is None or b["returned"]:
@@ -358,8 +471,17 @@ class BossCharge:
         if self.tab._own_orb(ram, perfect) and lv < 2:
             self._release(st, agent, gauge, "an orb comes on our own field, and it comes first")
             return
+        if first and gmax < 3 * LEVEL and not plan:
+            # 溜めている間に、次が編隊 12 だと分かった: 撃つと、編隊 12 の分のゲージの上限が残らない
+            if lv < 2:
+                self._release(st, agent, gauge, "keep the gauge maximum for the opponent's formation 12")
+                return
+            if now - b.setdefault("ready12", now) < self.HOLD_EXTRA:
+                self._press(agent, "hold")             # ChargeEX が溜め始めたら、このゲージを渡す
+                return
         n = self.frames_to(gauge, ram[MY_CHAR])
-        land = self._land(ram) or 0
+        exact = b.get("exact") is not None
+        land = self._land(ram, exact) or 0
         if b["at"] is None:
             rel = now + 999                    # 一覧がまだ分からない
         else:
@@ -377,7 +499,9 @@ class BossCharge:
             sh = plan_shots(ctl, t) if t is not None else []
             if sh:
                 left = min(f for _i, f in sh) - t - (45 if isinstance(ctl, P.TimedController) else 0) - self.SHOT_MARGIN
-                if lv >= 2 and left <= 1:
+                if lv >= 2 and left <= 1 and exact and rel - now > self.EXACT_TOL and not self.PLAN_FIRST:
+                    self._stop_plan(st, perfect)
+                elif lv >= 2 and left <= 1:
                     self._release(st, agent, gauge, f"the plan shoots next ({rel - now} frames early)")
                     return
                 if lv < 2 and n + 1 > left:
@@ -393,7 +517,7 @@ class BossCharge:
                 zako = any(ram[P.P2F + k * 0x100 + 0x28] and ram[P.P2F + k * 0x100 + 0x7B] in (1, 2, 3) for k in range(30))
                 ok = not (self.plan_mode and zako)
                 b.setdefault("ready", now)
-                if not ok and now - b["ready"] < self.CHECK_WAIT:
+                if not ok and now - b["ready"] < (self.EXACT_TOL if exact else self.CHECK_WAIT):
                     if now - self.last_check >= self.CHECK_EVERY:
                         self.last_check = now
                         ok = self._harmless(st)
@@ -428,15 +552,24 @@ class BossCharge:
         py, px = _u16(ram, OPP_P1), _u16(ram, OPP_P1 + 2)
         if self.boss is not None and self.boss.get("seen"):
             w["at"] = self.boss["at"]
-        t = None
+        t = fell = None
         for i in range(30):
             o = i * 0x100
             ex = ram[o + 0x28] and ram[o + 0x7B] == 12
             if i in w["old"]:
                 if not ex:
                     w["old"].discard(i)
-            elif ex and ram[o + 0x96] and ram[o + 0x34] and abs(_u16(ram, o) - py) <= 0x1000 and abs(_u16(ram, o + 2) - px) <= 0x1800:
-                t = now
+            elif ex and ram[o + 0x96] and ram[o + 0x34]:
+                if _u16(ram, o) <= py + 0x1000:
+                    fell = now
+                if abs(_u16(ram, o) - py) <= 0x1000 and abs(_u16(ram, o + 2) - px) <= 0x1800:
+                    t = now
+        if fell is not None and w["exact"] is not None and w["at"] is not None:
+            d = fell - w["at"]
+            self.exact.append(d - w["exact"])
+            self.log(f"[boss-charge] f{st.frame}: the first extra attack fell to the height of the opponent's player {fell - w['rel']} frames "
+                     f"after the release, {d:+d} frames into our boss's attack (aimed at {w['exact']:+d})")
+            w["exact"] = None
         if t is None and now - w["rel"] < 260:
             return
         self.watch = None
@@ -459,4 +592,4 @@ class BossCharge:
         return bits
 
     def summary(self):
-        return dict(self.stats, reach=self.reach)
+        return dict(self.stats, reach=self.reach, exact=self.exact)

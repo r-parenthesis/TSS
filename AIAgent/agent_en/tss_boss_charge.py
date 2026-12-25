@@ -14,8 +14,15 @@ How it works:
   - If the opponent staggers the boss, the rest of the wait is skipped and the attack comes earlier. The timing is checked again every frame, and
     the charge is released at once if it is at level 2.
   - Do not charge if the extra attacks cannot arrive within TAIL frames after the end of the attack.
+  - Only the flames of Realy Till (stage 12) are timed exactly (EXACT): the first extra attack falls to the height of the opponent's player at the
+    moment the boss reaches the position where it starts the flames. The fall time comes from a formula (_fall), and plans are stopped at once.
   - If our boss is returned or destroyed, release before level 2 (the gauge maximum does not drop). At level 2, release anyway.
   - Release before level 3 (level 3 costs $2000 of the maximum).
+
+Priority of level-2 charges (highest first): for the opponent's formation 12 (ChargeEX), for our boss's attack (this file), others (ChargeEX, bubbles)
+  - When formation 12 comes (_first), ChargeEX is not held back. If it starts charging while we charge, it gets our gauge as it is.
+    If too little gauge maximum would be left for formation 12, we do not start.
+  - If ChargeEX is already charging for a bubble formation, take its charge over, or release it and charge again (_take_over).
 
 Conflicts with the plan of our own formation:
   - If the plan still has shots to fire and there is time to wait for the last one, wait, and keep holding from that shot.
@@ -28,6 +35,7 @@ Log: "[boss-charge] ...". At the end of the match: "[agent] boss charge: {...}".
 import math
 
 import tss_perfect as P
+from tss_charge import OPP_SCRIPT, opp_next
 from tss_perfect_play import plan_shots
 
 GAUGE, GAUGE_MAX = 0xD088, 0xD08A
@@ -71,11 +79,22 @@ LISTS = {
 }
 
 
+# the boss's character -> stage of the attack -> frame to hit exactly (0 = the frame in which the attack starts).
+# The flames of Realy Till: in frame 32 the boss reaches the position where it starts the flames (the edge of the field); from frame 36 it makes 8 flames, one every 4 frames
+EXACT = {5: {12: 32}}
+FIRST = (12,)                                  # opponent's formations that get the charge before our boss's attack
+
+
 def _u16(ram, a):
     return (ram[a] << 8) | ram[a + 1]
 
 
 class BossCharge:
+    EXACT_ON = True          # time the attacks in EXACT exactly (--no-boss-charge-exact times them like the others)
+    EXACT_TOL = 4            # EXACT: how many frames we may be late when waiting for a plan or a blast (also how early we may release)
+    OPP_Y = 0x6400           # EXACT: take the opponent's height as halfway between the current one and this one (the player keeps moving after the release. With the
+                             # recorded human play, the mean error of the fall time drops from 9.3 to 7.6 frames)
+    FEVER_OK = False         # also charge during a fever (--boss-charge-fever. More shots are timed, but the total number of attacks drops)
     PLAN_FIRST = False       # on a conflict with a plan, keep the plan (--boss-charge-plan-first)
     TAIL = 20                # arriving this long after the end of the attack stage is still fine (its bullets are still there)
     EARLY = 40               # with free hands, charging may start this much earlier (and wait at level 2)
@@ -107,8 +126,9 @@ class BossCharge:
         self.t0 = self.now = 0
         self.items = {}
         self.reach = []                   # time of arrival - start of the attack
+        self.exact = []                   # EXACT attacks: when it fell to the opponent's height - the time we aimed at
         self.stats = {"bosses": 0, "attacks": 0, "started": 0, "early": 0, "fired": 0, "in_attack": 0, "too_late": 0, "orb": 0, "plan": 0,
-                      "plans_stopped": 0, "returned": 0, "cancelled": 0, "lost": 0, "sims": 0}
+                      "plans_stopped": 0, "returned": 0, "cancelled": 0, "lost": 0, "sims": 0, "taken": 0, "given": 0}
 
     # --- actions of the boss ----------------------------------------------------------------------------------------
     def _list(self, addr):
@@ -151,6 +171,9 @@ class BossCharge:
                 return
             b["stage"] = it[b["i"]][0]
             b["hit"], b["len"] = ATTACKS.get(ram[MY_CHAR], {}).get(b["stage"], (30, RAM_LEN))
+            b["exact"] = self._exact(ram[MY_CHAR], b["stage"])
+            if b["exact"] is not None:
+                b["hit"] = b["exact"]
             b["at"] = now + LIST_LEAD + sum(v[1] + 1 for v in it[:b["i"]])
             self.stats["attacks"] += 1
             self.log(f"[boss-charge] f{st.frame}: our boss will attack (stage {b['stage']}) in {b['at'] - now} frames")
@@ -170,8 +193,71 @@ class BossCharge:
             elif s in (2, 3, 4):
                 b["returned"] = True
 
-    def _land(self, ram):
+    def _exact(self, ch, stage):
+        return EXACT.get(ch, {}).get(stage) if self.EXACT_ON else None
+
+    def _fall(self, ram):
+        """Realy Till: frames from the release until one of the 3 extra attacks falls to the height of the opponent's player ($1000 above it).
+        One comes every 9 frames. 63 frames later it falls from the top ($A800) with a constant acceleration (2 * $3000 / T / T).
+        T is the formula in docs/05_realy_till.md, chapter 5 (hits 4, 6, 8). Within 2 frames of 10,000 simulated shots"""
+        d = math.sqrt(max(0, 0xA800 - 0x1000 - (_u16(ram, OPP_P1) + self.OPP_Y) / 2) / 0x3000)
+        lp = ram[MY_L] + ram[MY_SPEED_CORR]
+        return round(min(9 * k + 63 + d * max(42, 90 - 4 * (4 + 2 * k) - lp) for k in range(3)))
+
+    @staticmethod
+    def _first(ram, charge):
+        """Whether a charge for the opponent's formation 12 (ChargeEX) is planned or acting, or the opponent's next formation is 12"""
+        if charge is None:
+            return False
+        if charge.plan is not None and charge.state in ("planned", "hold"):
+            return charge.plan.get("script") in FIRST
+        nx = opp_next(ram)
+        return ram[OPP_SCRIPT] in FIRST or (nx is not None and nx[0] in FIRST and nx[3] != 0)
+
+    def _take_over(self, st, agent, perfect, charge, b, now, gauge, gmax, n, fever):
+        """Comes before the charge for the opponent's bubble formations (ChargeEX). If that is only planned, drop it. If it is charging, take it over
+        when we can release in time for our boss's attack, or release it before level 2 and charge again if it is too early. True if A is decided"""
+        ram = st.ram
+        exact = b.get("exact") is not None
+        land = self._land(ram, exact)
+        if land is None or self.tab._own_orb(ram, perfect):
+            return False
+        rel = b["at"] + b["hit"] - land
+        last = rel + self.EXACT_TOL if exact else b["at"] + b["len"] + self.TAIL - land
+        if now + n > last and charge.state != "hold":
+            return False
+        p = charge.plan or {}
+        if charge.state == "hold" and not p.get("recharge_left"):
+            m = self.frames_to(gauge, ram[MY_CHAR])
+            keep = self.HOLD_FULL if gmax >= 3 * LEVEL else self.HOLD_EXTRA
+            if now + m <= last and rel <= now + m + keep:
+                charge.state, charge.plan = "idle", None
+                charge.cool_until = max(charge.cool_until, now + self.COOLDOWN)
+                self.state, self.t0, self.prev_gauge = "hold", now, gauge
+                self.stats["started"] += 1
+                self.stats["taken"] += 1
+                self.log(f"[boss-charge] f{st.frame}: take over the charge for the opponent's formation (gauge {gauge:#06x}): our boss "
+                         f"attacks (stage {b['stage']}) in {b['at'] - now} frames, release at +{max(m, rel - now)}")
+                self._press(agent, "hold")
+                return True
+            if fever or gauge >= 2 * LEVEL or now + n + self.RELEASE_FRAMES + 1 > last:
+                return False
+            charge.state, charge.plan, charge.rel_left = "release", None, self.RELEASE_FRAMES - 1
+            agent.charge_fire = "release"
+            self.stats["taken"] += 1
+            self.log(f"[boss-charge] f{st.frame}: release the charge for the opponent's formation (gauge {gauge:#06x}) and charge again: "
+                     f"our boss attacks (stage {b['stage']}) in {b['at'] - now} frames")
+            return True
+        if charge.state == "planned":
+            charge.state, charge.plan = "idle", None
+        if charge.state == "idle":
+            charge.cool_until = max(charge.cool_until, now + 2)
+        return False
+
+    def _land(self, ram, exact=False):
         """Frames from the release until the attacks reach the current position of the opponent's player"""
+        if exact:
+            return self._fall(ram)
         ch = ram[MY_CHAR]
         c = self.tab._char(ch)
         if not c or not c.get("land"):
@@ -234,39 +320,59 @@ class BossCharge:
             return
         b = self.boss
         gauge, gmax = _u16(ram, GAUGE), _u16(ram, GAUGE_MAX)
+        first = self._first(ram, charge)
+        fever = not self.FEVER_OK and bool(ram[FEVER_ON] or _u16(ram, FEVER))
+        b_ = b if self.state == "idle" and b is not None and not b["done"] and not b["returned"] and b["at"] is not None and not first else None
+        if (b_ is not None and not b_.get("seen") and charge is not None and (orbc is None or orbc.want is None) and gmax >= 2 * LEVEL
+                and (not fever or charge.state == "hold") and ram[MY_STATE] not in (5, 6)
+                and self._take_over(st, agent, perfect, charge, b_, now, gauge, gmax, self.frames_to(0, ram[MY_CHAR]) + self.START_PAD, fever)):
+            return
         other = ((charge is not None and (charge.busy() if self.state == "idle" else charge.state in ("hold", "release")))
                  or (orbc is not None and orbc.want is not None) or agent.charge_fire is not None)
         if self.state == "hold":
-            self._hold(st, agent, perfect, charge, plan, b, now, gauge, gmax, other)
+            self._hold(st, agent, perfect, charge, plan, b, now, gauge, gmax, other, first)
             return
         # --- start charging? ---
         if b is None or b["done"] or gmax < 2 * LEVEL:
+            return
+        if first and gmax < 3 * LEVEL:
+            b["why"] = "the opponent's formation 12"       # firing would leave too little gauge maximum for formation 12
+            if b["at"] is not None and now > b["at"] + b["len"]:
+                b["done"] = True
+                self.stats["too_late"] += 1
             return
         if b["at"] is None and not self.EARLY_LIST:
             return
         if b["returned"]:
             b["done"] = True
             return
-        land = self._land(ram)
+        exact = b.get("exact") is not None
+        land = self._land(ram, exact)
         if land is None:
             b["done"] = True
             return
         n = self.frames_to(0, ram[MY_CHAR]) + self.START_PAD
         blocked = ("another charge" if other or now < self.cool else "stunned" if ram[MY_STATE] in (5, 6) else
-                   "a fever" if ram[FEVER_ON] or _u16(ram, FEVER) else
+                   "a fever" if fever else
                    "shooting the opponent's boss" if getattr(agent, "boss_mode", False) else None)
         zako = any(ram[P.P2F + k * 0x100 + 0x28] and ram[P.P2F + k * 0x100 + 0x7B] in (1, 2, 3) for k in range(30))
         free = self.last_fire and perfect.plan_fire_done() if plan else not zako
         if b["at"] is None:
             # the list is not known yet: with free hands, start from the time at which we can release before level 3 whichever reachable attack comes
-            if blocked or not free or self.tab._own_orb(ram, perfect):
+            if blocked or (plan and not free) or self.tab._own_orb(ram, perfect):
                 return
-            rels = []
+            rels, need = [], []
             for s, w in LISTS.get(ram[MY_CHAR], ()):
                 at = b["t0"] + self.LIST_AT + (w + 1 if w else 0)
                 hit, ln = ATTACKS[ram[MY_CHAR]][s]
-                if now + n <= at + ln + self.TAIL - land:
+                ex = self._exact(ram[MY_CHAR], s)
+                if ex is not None:
+                    rels.append(at + ex - self._fall(ram))
+                    need.append(rels[-1] - n)
+                elif now + n <= at + ln + self.TAIL - land:
                     rels.append(at + hit - land)
+            if not free and not (need and now >= min(need)):
+                return                             # with zako on the field, only when waiting would be too late for an EXACT attack
             if not rels or now < max(rels) - n - (self.HOLD_FULL if gmax >= 3 * LEVEL else self.HOLD_EXTRA):
                 return
             self.state, self.t0, self.prev_gauge = "hold", now, 0
@@ -275,6 +381,8 @@ class BossCharge:
             self.log(f"[boss-charge] f{st.frame}: start charging (character {ram[MY_CHAR]}, gauge max {gmax:#06x}) {now - b['t0']} "
                      f"frames after we sent the boss, before its attack is known; level 2 in {n}")
             self._press(agent, "hold")
+            if charge is not None and not first:
+                charge.cool_until = max(charge.cool_until, now + self.COOLDOWN)
             return
         rel = b["at"] + b["hit"] - land
         last = b["at"] + b["len"] + self.TAIL - land
@@ -300,7 +408,7 @@ class BossCharge:
             sh = plan_shots(perfect.active[2], t) if t is not None else []
             wait = max(f for _i, f in sh) - t if sh else 0
             b["why"] = "plan"
-            if self.PLAN_FIRST or (sh and now + wait + n <= last):
+            if self.PLAN_FIRST or (sh and now + wait + n <= (rel + self.EXACT_TOL if exact else last)):
                 return                             # wait for the last shot
             self._stop_plan(st, perfect)
         self.state, self.t0, self.prev_gauge = "hold", now, 0
@@ -309,6 +417,8 @@ class BossCharge:
         self.log(f"[boss-charge] f{st.frame}: start charging (character {ram[MY_CHAR]}, gauge max {gmax:#06x}): our boss attacks "
                  f"(stage {b['stage']}) in {b['at'] - now} frames; level 2 in {n}, release at +{max(n, rel - now)}, land {land}")
         self._press(agent, "hold")
+        if charge is not None and not first:
+            charge.cool_until = max(charge.cool_until, now + self.COOLDOWN)
 
     # --- internal ---------------------------------------------------------------------------------------------
     def _press(self, agent, w):
@@ -333,24 +443,27 @@ class BossCharge:
             self.stats["fired"] += 1
             ram = st.ram
             self.watch = {"rel": self.now, "at": self.boss["at"] if self.boss else None, "len": self.boss["len"] if self.boss else 0,
+                          "exact": self.boss.get("exact") if self.boss and not self.boss["returned"] else None,
                           "old": {i for i in range(30) if ram[i * 0x100 + 0x28] and ram[i * 0x100 + 0x7B] == 12}}
         else:
             self.stats["cancelled"] += 1
         self.state, self.rel_left = "release", self.RELEASE_FRAMES - 1
         self._press(agent, "release")
 
-    def _hold(self, st, agent, perfect, charge, plan, b, now, gauge, gmax, other):
+    def _hold(self, st, agent, perfect, charge, plan, b, now, gauge, gmax, other, first=False):
         ram = st.ram
         if other or (gauge < self.prev_gauge and now - self.t0 > 2):
             self.stats["lost"] += 1
-            self.log(f"[boss-charge] f{st.frame}: {'another charge takes over' if other else 'the charge was lost'} "
+            self.stats["given"] += bool(other and first)
+            self.log(f"[boss-charge] f{st.frame}: "
+                     f"{'the charge for formation 12 takes over' if other and first else 'another charge takes over' if other else 'the charge was lost'} "
                      f"(gauge {self.prev_gauge:#06x} -> {gauge:#06x}): stop")
             self.state, self.cool = "idle", now + self.COOLDOWN
             if b is not None:
                 b["done"] = True
             return
         self.prev_gauge = gauge
-        if charge is not None:
+        if charge is not None and not first:
             charge.cool_until = max(charge.cool_until, now + self.COOLDOWN)     # ChargeEX does not start while we charge
         lv = gauge // LEVEL
         if b is None or b["returned"]:
@@ -359,8 +472,17 @@ class BossCharge:
         if self.tab._own_orb(ram, perfect) and lv < 2:
             self._release(st, agent, gauge, "an orb comes on our own field, and it comes first")
             return
+        if first and gmax < 3 * LEVEL and not plan:
+            # while charging, we learned that formation 12 comes next: firing would leave too little gauge maximum for it
+            if lv < 2:
+                self._release(st, agent, gauge, "keep the gauge maximum for the opponent's formation 12")
+                return
+            if now - b.setdefault("ready12", now) < self.HOLD_EXTRA:
+                self._press(agent, "hold")             # ChargeEX gets this gauge when it starts charging
+                return
         n = self.frames_to(gauge, ram[MY_CHAR])
-        land = self._land(ram) or 0
+        exact = b.get("exact") is not None
+        land = self._land(ram, exact) or 0
         if b["at"] is None:
             rel = now + 999                    # the list is not known yet
         else:
@@ -378,7 +500,9 @@ class BossCharge:
             sh = plan_shots(ctl, t) if t is not None else []
             if sh:
                 left = min(f for _i, f in sh) - t - (45 if isinstance(ctl, P.TimedController) else 0) - self.SHOT_MARGIN
-                if lv >= 2 and left <= 1:
+                if lv >= 2 and left <= 1 and exact and rel - now > self.EXACT_TOL and not self.PLAN_FIRST:
+                    self._stop_plan(st, perfect)
+                elif lv >= 2 and left <= 1:
                     self._release(st, agent, gauge, f"the plan shoots next ({rel - now} frames early)")
                     return
                 if lv < 2 and n + 1 > left:
@@ -394,7 +518,7 @@ class BossCharge:
                 zako = any(ram[P.P2F + k * 0x100 + 0x28] and ram[P.P2F + k * 0x100 + 0x7B] in (1, 2, 3) for k in range(30))
                 ok = not (self.plan_mode and zako)
                 b.setdefault("ready", now)
-                if not ok and now - b["ready"] < self.CHECK_WAIT:
+                if not ok and now - b["ready"] < (self.EXACT_TOL if exact else self.CHECK_WAIT):
                     if now - self.last_check >= self.CHECK_EVERY:
                         self.last_check = now
                         ok = self._harmless(st)
@@ -429,15 +553,24 @@ class BossCharge:
         py, px = _u16(ram, OPP_P1), _u16(ram, OPP_P1 + 2)
         if self.boss is not None and self.boss.get("seen"):
             w["at"] = self.boss["at"]
-        t = None
+        t = fell = None
         for i in range(30):
             o = i * 0x100
             ex = ram[o + 0x28] and ram[o + 0x7B] == 12
             if i in w["old"]:
                 if not ex:
                     w["old"].discard(i)
-            elif ex and ram[o + 0x96] and ram[o + 0x34] and abs(_u16(ram, o) - py) <= 0x1000 and abs(_u16(ram, o + 2) - px) <= 0x1800:
-                t = now
+            elif ex and ram[o + 0x96] and ram[o + 0x34]:
+                if _u16(ram, o) <= py + 0x1000:
+                    fell = now
+                if abs(_u16(ram, o) - py) <= 0x1000 and abs(_u16(ram, o + 2) - px) <= 0x1800:
+                    t = now
+        if fell is not None and w["exact"] is not None and w["at"] is not None:
+            d = fell - w["at"]
+            self.exact.append(d - w["exact"])
+            self.log(f"[boss-charge] f{st.frame}: the first extra attack fell to the height of the opponent's player {fell - w['rel']} frames "
+                     f"after the release, {d:+d} frames into our boss's attack (aimed at {w['exact']:+d})")
+            w["exact"] = None
         if t is None and now - w["rel"] < 260:
             return
         self.watch = None
@@ -460,4 +593,4 @@ class BossCharge:
         return bits
 
     def summary(self):
-        return dict(self.stats, reach=self.reach)
+        return dict(self.stats, reach=self.reach, exact=self.exact)

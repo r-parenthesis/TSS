@@ -3277,6 +3277,10 @@ def main():
                     help="その溜め撃ちがパーフェクトの手順とぶつかるとき、手順をやめずに、溜め撃ちをあきらめる")
     ap.add_argument("--no-boss-charge-early", action="store_true",
                     help="その溜め撃ちを、ボスの攻撃の種類が分かる（送ってから 56 フレーム）前には溜め始めない")
+    ap.add_argument("--no-boss-charge-exact", action="store_true",
+                    help="リアリーのボスの炎に、エキストラアタックの到達をぴったり合わせるしくみを止める（ほかの攻撃と同じ合わせ方にする）")
+    ap.add_argument("--boss-charge-fever", action="store_true",
+                    help="その溜め撃ちを、自分のフィーバー中にも使う（合う回数は増えるが、攻撃の合計は減る）")
     ap.add_argument("--no-orb-plan-hold", action="store_true",
                     help="オーブの編隊で、手順の実行中（最後のショットの後）は押し続けない（ふだんの動きの間だけ溜める）")
     ap.add_argument("--charge-config", default=None, metavar="JSON",
@@ -3443,6 +3447,8 @@ def main():
         from tss_charge import ChargeEX as _CEX, CONFIG_PATH as _CP
         BossCharge.PLAN_FIRST = a.boss_charge_plan_first
         BossCharge.EARLY_LIST = not a.no_boss_charge_early
+        BossCharge.EXACT_ON = not a.no_boss_charge_exact
+        BossCharge.FEVER_OK = a.boss_charge_fever
         BOSS_CHARGE = BossCharge(GAME_SIM, _CEX(a.charge_config or _CP), log=lambda m: print(m, file=sys.stderr, flush=True))
         print("[agent] boss charge: time level-2 extra attacks to our boss's attack"
               + (" (perfect plans come first)" if BossCharge.PLAN_FIRST else ""), file=sys.stderr)
