@@ -532,7 +532,6 @@ HIT_STATES_REAL = True
 PERFECT = None           # formation perfect plans (tss_perfect_play.PerfectPlayer). Loaded with --perfect in main()
 CHARGE = None            # extra attacks with a charged shot (tss_charge.ChargeEX). Made in main() (off with --no-charge-ex)
 ORB_CHARGE = None        # hold a level-1 charge in orb formations and detonate the orb with it (tss_orb_charge.OrbCharge). Made in main() (off with --no-orb-charge)
-IDLE_CHARGE = None       # charge during the idle time of a warning and send extra / boss attacks (tss_idle_charge.IdleCharge). Made in main() (--no-idle-charge turns it off)
 BOSS_LURE = None         # lure returned reverse attacks into zako blasts to send a boss attack (tss_boss_lure.BossLure). Made in main() (off with --no-boss-lure)
 ZAKO_CLEAR = None        # shooting down the remaining zako (tss_zako_paths.ZakoClear). main() loads the path table (off with --no-zako-clear)
 
@@ -2702,8 +2701,6 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
     perfect = PERFECT
     charge = CHARGE
     orbc = ORB_CHARGE
-    idle = IDLE_CHARGE
-    idle_err = 0
     blure = BOSS_LURE
     attach_perfect(agent, perfect)
     seq = None
@@ -2922,20 +2919,6 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                                         import traceback
                                         print(f"[orb-charge] ERROR at frame {st.frame} (#{orbc_err}):\n{traceback.format_exc()}",
                                               file=sys.stderr, flush=True)
-                            if idle is not None:
-                                # charging in the idle time of a warning (after ChargeEX and OrbCharge, before the plan)
-                                try:
-                                    if lb is None:
-                                        idle.update(st, agent, perfect, charge, orbc)
-                                    else:
-                                        idle.interrupted()
-                                except Exception:
-                                    idle.interrupted()
-                                    idle_err += 1
-                                    if idle_err == 1 or idle_err % 100 == 0:
-                                        import traceback
-                                        print(f"[idle-charge] ERROR at frame {st.frame} (#{idle_err}):\n{traceback.format_exc()}",
-                                              file=sys.stderr, flush=True)
                             pb = perfect.step(st) if perfect is not None and lb is None else None
                             # when the game is stopped (e.g. the practice menu is open; the game logic count $10BB0A does not increase),
                             # return at once without lookahead (lookahead in a stopped state is slow, and late replies would overflow MAME's send queue)
@@ -2985,10 +2968,6 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                                     bits = orbc.filter(bits, False)   # the plan ended this frame: keep the hold from the plan
                                     if hint is not None and orbc.want is not None:
                                         hint = (hint & ~FIRE) | (bits & FIRE)
-                            if idle is not None:
-                                bits = idle.filter(bits, pb is not None)
-                                if hint is not None and idle.want is not None:
-                                    hint = (hint & ~FIRE) | (bits & FIRE)
                             last_bits = bits
                         except Exception:
                             errors += 1
@@ -3049,8 +3028,6 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
             print(f"[agent] charge attacks: {charge.summary()}", file=sys.stderr)
         if orbc is not None:
             print(f"[agent] orb charge: {orbc.summary()}", file=sys.stderr)
-        if idle is not None:
-            print(f"[agent] idle charge: {idle.summary()}", file=sys.stderr)
         if blure is not None:
             print(f"[agent] boss lure: {blure.summary()}", file=sys.stderr)
         if perfect is not None and hasattr(perfect, "aim_stats"):
@@ -3309,15 +3286,6 @@ def main():
     ap.add_argument("--no-orb-charge", action="store_true",
                     help="stop holding a level-1 charge in orb formations to shoot a zako near the orb and detonate it"
                          " (tss_orb_charge.py)")
-    ap.add_argument("--no-idle-charge", action="store_true",
-                    help="do not charge during the idle time of a warning to send extra / boss attacks (back to the behavior before this feature; "
-                         "tss_idle_charge.py)")
-    ap.add_argument("--no-idle-boss", action="store_true",
-                    help="in that charging, use only level 2 (extra attacks), not level 3 (a boss attack)")
-    ap.add_argument("--no-idle-boss-ext", action="store_true",
-                    help="in that charging, always finish before the next formation starts, for level 3 too")
-    ap.add_argument("--idle-reserve", type=lambda v: int(v, 0), default=None, metavar="N",
-                    help="gauge maximum to keep after a level-2 shot of that charging (default 0; 0x1000 keeps one charge for the shots timed to the opponent)")
     ap.add_argument("--no-orb-plan-hold", action="store_true",
                     help="in orb formations, do not hold during a plan (after its last shot); charge only in normal play")
     ap.add_argument("--charge-config", default=None, metavar="JSON",
@@ -3478,21 +3446,6 @@ def main():
         ORB_CHARGE = OrbCharge(GAME_SIM, log=lambda m: print(m, file=sys.stderr, flush=True))
         print(f"[agent] orb charge: hold a level-1 charge in orb formations"
               + (" (also after the plan's last shot)" if OrbCharge.PLAN_HOLD else ""), file=sys.stderr)
-    global IDLE_CHARGE
-    if not (a.no_idle_charge or a.practice_1p or a.perfect_demo or a.perfect_menu) and hasattr(GAME_SIM, "core"):   # only with the fast look-ahead (_tss_fastsim)
-        import json
-        from tss_idle_charge import IdleCharge
-        from tss_charge import CONFIG_PATH as _CP
-        IdleCharge.BOSS = not a.no_idle_boss
-        if a.no_idle_boss_ext:
-            IdleCharge.BOSS_EXT = 0
-        if a.idle_reserve is not None:
-            IdleCharge.RESERVE = a.idle_reserve
-        with open(a.charge_config or _CP, encoding="utf-8") as _f:
-            _rates = {int(k): v["rate"] for k, v in json.load(_f).get("chars", {}).items() if isinstance(v, dict) and "rate" in v}
-        IDLE_CHARGE = IdleCharge(GAME_SIM, _rates, log=lambda m: print(m, file=sys.stderr, flush=True))
-        print("[agent] idle charge: charge during warnings to send extra attacks"
-              + (" or a boss attack" if IdleCharge.BOSS else ""), file=sys.stderr)
     global BOSS_LURE
     if not (a.no_boss_lure or a.practice_1p or a.perfect_demo or a.perfect_menu) and hasattr(GAME_SIM, "core"):   # only with the fast simulator (_tss_fastsim)
         from tss_boss_lure import BossLure
