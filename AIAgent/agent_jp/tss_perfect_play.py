@@ -572,7 +572,7 @@ class PerfectPlayer:
         self.frame_deadline = None   # このフレームの返事の締め切り（time.time()。FRAME_BUDGET が None なら無し）
         self.soft_deadline = None    # このフレームの目安の締め切り（FRAME_SOFT。後回しにできる計算に使う）
         self.soft_on = False         # True の間は、_time_left が目安の締め切りまでの時間を返す
-        self.rescue_resume = None    # 時間切れで救済の候補を調べ切れなかったとき: (キー, 最後に調べた t, 候補の番号, 使った時間)
+        self.rescue_resume = {}      # 時間切れで救済の候補を調べ切れなかったとき: only_dodges -> (キー, 最後に調べた t, 候補の番号, 使った時間)
         self.aim_stats = {"checked": 0, "danger": 0, "shift": 0, "no_shift": 0, "cancelled": 0, "deferred": 0,
                           "prefiltered": 0}
         # 式のふるいの見比べ（AIM_PRE_DRY のとき）: (式の見込みの区分, 先読みで AIM_SAFE より近づいたか) -> 回数。
@@ -2869,7 +2869,9 @@ class PerfectPlayer:
     # 救済の先読みはこの締め切りで打ち切り、候補が残っていれば、手順どおりでの被弾が RESCUE_CARRY_MIN フレームより先なら
     # 手順を 1 フレーム続け、次のフレームで続きの候補から調べる（合わせて RESCUE_BUDGET 秒まで）
     FRAME_BUDGET = None
-    RESCUE_CARRY_MIN = 6
+    # 2026-12-26: 6 → 16。6 では、当たると分かってから、かわせる動きが見つからないまま手順を続け、やめたときには逃げ道がなくなって
+    # ボムを使った（12/26 の記録 3 本目、編隊 13。逃げ道は、やめる 4 フレーム前まであった）。--rescue-carry で変えられる
+    RESCUE_CARRY_MIN = 16
     # FRAME_SOFT: 1 フレームの目安の時間（秒。2026-12-09）。次のフレームへ持ち越せる計算（手順どおりでの被弾がまだ先のときの
     # 救済の先読み、攻撃の狙いをそらす検討、端へ動いて攻撃を誘う動きの確認）は、この時間で区切る。FRAME_BUDGET まで使うと、
     # 返事が 1 フレーム（16.7 ms）に間に合わず、ゲームの進みが遅れるため。FRAME_BUDGET が None なら使わない
@@ -3025,9 +3027,10 @@ class PerfectPlayer:
         # 前のフレームで時間切れになった続きか（同じ編隊・同じ種類の救済・前のフレームから続いている）
         rk = (key, only_dodges)
         start, spent = 0, 0.0
-        rr = self.rescue_resume
-        self.rescue_resume = None
-        if rr is not None and rr[0] == rk and 0 < t - rr[1] <= 2:
+        # （2026-12-26: 続きの場所は、救済の種類ごとに覚える。1 フレームに 2 回調べることもあるので、同じ t からの続きも認める。
+        # 以前は場所が 1 つだけで、2 種類を交互に調べると、毎フレーム最初の候補からやり直していた）
+        rr = self.rescue_resume.pop(only_dodges, None)
+        if rr is not None and rr[0] == rk and 0 <= t - rr[1] <= 2:
             start, spent = rr[2], rr[3]
         else:
             self.rescue_stats["dodge_checked" if only_dodges else "tried"] += 1
@@ -3063,7 +3066,7 @@ class PerfectPlayer:
                 break
         ms = int((time.time() - t0) * 1000)
         if found is None and timed_out and i < len(cands) and time.time() - t0 + spent <= self.RESCUE_BUDGET:
-            self.rescue_resume = (rk, t, i, spent + time.time() - t0)
+            self.rescue_resume[only_dodges] = (rk, t, i, spent + time.time() - t0)
             self.rescue_stats["out_of_time"] += 1
             if self.RESCUE_DEBUG:
                 self.log(f"[perfect] formation {key}: t={t} rescue ({why}): out of time after {i} of {len(cands)} ({ms} ms)")

@@ -789,6 +789,33 @@ fired on the way missed. It still followed the plan into the bottom left corner 
 - 97 scenes cut every 1500 frames from 5 records: the plan was given up 6 times. In 5 of them the version before the change did not get a perfect in that
   formation either (in the other one that version did not meet the same formation, so it cannot be compared). No hits, before or after.
 
+## Stopping the plan earlier when there is no safe dodge (`RESCUE_CARRY_MIN`, `--rescue-carry`, 2026-12-26)
+
+In the play test on 12/26 (`20261226_004029`, from frame 79141, formation 13), 2P used a bomb. After it was predicted that the plan would be hit in
+22 frames, the plan went on while a move that keeps the perfect was searched for. When it was stopped 6 frames before the hit, there was no way out
+(the simulator shows that there was one until 4 frames before the plan was stopped).
+
+- **When to stop**: while the search is not finished, the plan now goes on only until **16 frames before the hit** (it was 6).
+- **Resuming the search**: after running out of time, the search should go on from the next candidate in the next frame, but it started over almost
+  every frame. Only one place to resume was kept, and it was lost when both kinds of rescue were checked in turn or when a frame checked twice.
+  The place is now kept for each kind.
+- `--rescue-carry 6` restores only the old time to stop.
+
+**Checked (simulator)**
+- The scene above (8 ways of starting, with the recorded inputs of 1P): before the change, a bomb was used in 7 of them. After it, none, and no hit.
+  With only the search fixed, it was still 7.
+- Matches between agents (12 starts x 2P as characters 5 and 6, 6000 frames each, 24 matches):
+
+| 2P | before | 16 (used) | 12 |
+|---|---|---|---|
+| bombs used | 8 | 3 | 4 |
+| hits taken | 0 | 0 | 0 |
+| perfects per minute | 7.0 | 6.9 (−0.1 ± 0.4) | 7.4 (+0.4 ± 0.5) |
+| attacks sent per minute | 99.5 | 99.9 (+0.4 ± 3.7) | 98.2 (−1.3 ± 3.1) |
+
+- The differences in perfects and attacks are within the error. In the scene above, 12 stops just before the way out closes, so 16 was chosen to
+  allow for late replies. Not tested in MAME.
+
 ## Checking whether the star coin was collected, and going to get it (formations 32-39, 2026-11-29)
 
 **Checking collection**

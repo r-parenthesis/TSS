@@ -3293,6 +3293,9 @@ def main():
     ap.add_argument("--no-orb-over-charge", action="store_true",
                     help="自分のフィールドにオーブが来るときも、溜め撃ち（段階 2）のエキストラアタックを優先する（既定ではオーブを優先し、"
                          "溜めるのをやめる。tss_charge.ChargeEX.ORB_FIRST）")
+    ap.add_argument("--rescue-carry", type=int, default=None, metavar="N",
+                    help="手順どおりでは当たると分かり、かわし方を調べ切れていないとき、当たる N フレーム前には手順をやめて、"
+                         "ふだんの避け方に戻る（既定 16。2026-12-26 より前は 6）")
     ap.add_argument("--no-collapse-check", action="store_true",
                     help="かわした後に手順へ戻るとき、手順がもう起爆しないかを先読みで確かめて、だめならやめる処理を止める（COLLAPSE_CHECK）")
     ap.add_argument("--no-charge-ex", action="store_true",
@@ -3439,6 +3442,8 @@ def main():
         PERFECT.BUBBLE12 = not a.no_bubble12
         PERFECT.DET_DEADLINE = not a.no_det_deadline
         PERFECT.COLLAPSE_CHECK = not a.no_collapse_check
+        if a.rescue_carry is not None:
+            PERFECT.RESCUE_CARRY_MIN = a.rescue_carry
         PERFECT.ONE_SHOT = not a.no_one_shot
         PERFECT.FEVER_BRIDGE = not a.no_fever_bridge
         PERFECT.FEVER_SPAWN = not a.no_fever_spawn

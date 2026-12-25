@@ -579,7 +579,7 @@ class PerfectPlayer:
         self.frame_deadline = None   # reply deadline for this frame (time.time(); none if FRAME_BUDGET is None)
         self.soft_deadline = None    # this frame's soft deadline (FRAME_SOFT; used for work that can be put off)
         self.soft_on = False         # while True, _time_left returns the time left until the soft deadline
-        self.rescue_resume = None    # when rescue candidates could not all be checked in time: (key, last t checked, candidate number, time used)
+        self.rescue_resume = {}      # when rescue candidates could not all be checked in time: only_dodges -> (key, last t checked, candidate number, time used)
         self.aim_stats = {"checked": 0, "danger": 0, "shift": 0, "no_shift": 0, "cancelled": 0, "deferred": 0,
                           "prefiltered": 0}
         # Comparison for the formula filter (with AIM_PRE_DRY): (band of the formula's chance, whether the lookahead came within AIM_SAFE) -> count.
@@ -2905,7 +2905,9 @@ class PerfectPlayer:
     # The rescue lookahead is cut off at this deadline; if candidates remain and the hit when following the plan is more than RESCUE_CARRY_MIN frames away,
     # continue the plan for one frame and check the remaining candidates on the next frame (up to RESCUE_BUDGET seconds in total)
     FRAME_BUDGET = None
-    RESCUE_CARRY_MIN = 6
+    # 2026-12-26: 6 -> 16. With 6, the plan went on without a safe dodge after a hit was predicted, and when it was stopped there was no way
+    # out and a bomb was used (third record of 12/26, formation 13; there was a way out until 4 frames before). --rescue-carry changes it
+    RESCUE_CARRY_MIN = 16
     # FRAME_SOFT: the soft time for one frame (seconds; 2026-12-09). Work that can be carried to the next frame (rescue
     # lookaheads while the hit when following the plan is still some frames away, the aim-shift check, the check of moving
     # to the edge to lure attacks) is cut at this time. Using up to FRAME_BUDGET makes the reply miss the frame (16.7 ms)
@@ -3063,9 +3065,10 @@ class PerfectPlayer:
         # whether this continues one that timed out on the previous frame (same formation, same kind of rescue, continuing from the previous frame)
         rk = (key, only_dodges)
         start, spent = 0, 0.0
-        rr = self.rescue_resume
-        self.rescue_resume = None
-        if rr is not None and rr[0] == rk and 0 < t - rr[1] <= 2:
+        # (2026-12-26: the place to resume is kept for each kind of rescue. A frame can check twice, so resuming at the same t is also
+        # allowed. Before, there was only one place, and checking both kinds in turn started over from the first candidate every frame)
+        rr = self.rescue_resume.pop(only_dodges, None)
+        if rr is not None and rr[0] == rk and 0 <= t - rr[1] <= 2:
             start, spent = rr[2], rr[3]
         else:
             self.rescue_stats["dodge_checked" if only_dodges else "tried"] += 1
@@ -3101,7 +3104,7 @@ class PerfectPlayer:
                 break
         ms = int((time.time() - t0) * 1000)
         if found is None and timed_out and i < len(cands) and time.time() - t0 + spent <= self.RESCUE_BUDGET:
-            self.rescue_resume = (rk, t, i, spent + time.time() - t0)
+            self.rescue_resume[only_dodges] = (rk, t, i, spent + time.time() - t0)
             self.rescue_stats["out_of_time"] += 1
             if self.RESCUE_DEBUG:
                 self.log(f"[perfect] formation {key}: t={t} rescue ({why}): out of time after {i} of {len(cands)} ({ms} ms)")

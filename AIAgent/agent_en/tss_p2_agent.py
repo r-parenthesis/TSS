@@ -3333,6 +3333,9 @@ def main():
     ap.add_argument("--no-orb-over-charge", action="store_true",
                     help="keep charging for a level-2 extra attack even when an orb comes on our own field (by default the orb comes first "
                          "and the charge is stopped; tss_charge.ChargeEX.ORB_FIRST)")
+    ap.add_argument("--rescue-carry", type=int, default=None, metavar="N",
+                    help="when the plan is predicted to be hit and the ways to dodge are not all checked yet, stop the plan N frames before the hit "
+                         "and go back to normal dodging (default 16; 6 before 2026-12-26)")
     ap.add_argument("--no-collapse-check", action="store_true",
                     help="when going back to the plan after a dodge, do not look ahead whether the plan can still detonate and give it up if not (COLLAPSE_CHECK)")
     ap.add_argument("--no-charge-ex", action="store_true",
@@ -3479,6 +3482,8 @@ def main():
         PERFECT.BUBBLE12 = not a.no_bubble12
         PERFECT.DET_DEADLINE = not a.no_det_deadline
         PERFECT.COLLAPSE_CHECK = not a.no_collapse_check
+        if a.rescue_carry is not None:
+            PERFECT.RESCUE_CARRY_MIN = a.rescue_carry
         PERFECT.ONE_SHOT = not a.no_one_shot
         PERFECT.FEVER_BRIDGE = not a.no_fever_bridge
         PERFECT.FEVER_SPAWN = not a.no_fever_spawn
