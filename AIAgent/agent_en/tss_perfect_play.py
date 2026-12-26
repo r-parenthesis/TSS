@@ -3424,6 +3424,35 @@ class PerfectPlayer:
                                      cur_orb=getattr(self, "cur_orb", False),
                                      log=lambda *a: None)
 
+    def rest_inputs(self, s, sim, hold=0):
+        """The inputs if the running plan just goes on (a function that gives the input of lookahead frame i, from 1). hold:
+        buttons kept held. During a dodge, the dodge ends first and then the plan goes on. For looking ahead from outside the
+        plan (tss_boss_lure, tss_orb_charge)"""
+        from tss_dodge import clone_controller
+        key, entry, ctl = self.active[:3]
+        for c in (self.lure, self.oneshot):
+            if c is not None and not getattr(c, "done", False):
+                ctl = c
+                break
+        # the time of this state (called before step, so the count kept by step, cur_ticks, is still the previous state's)
+        ticks = getattr(s, "ticks", None)
+        t = ((self._logic(s.ram, s.frame) if ticks is None else ticks) - self.lc0) & 0xFFFF
+        c = clone_controller(ctl)
+        c.sim = sim
+        fp = self._fire_ns()
+        dg = self.dodging
+        keep = 16 if ctl is self.oneshot else 0     # a one-shot is not tied to the plan's targets: never called off (as in step)
+        rd = sim.u.mem_read
+
+        def fn(i):
+            tt = t + i - 1
+            if dg is not None and tt < dg[2]:
+                return dg[0] if tt < dg[1] else 0
+            b_, u_ = plan_bits(c, tt)
+            return (PerfectPlayer._filter_fire(fp, b_ & ~keep, u_, key, entry, rd(0x100000 + P.P2F, 30 * 0x100), P.P2F)
+                    | (b_ & keep) | hold)
+        return fn
+
     def _plan_chain_sim(self, s, key, ctl, entry, t, dodges=(), p1=None):
         """Look-ahead going on with the plan (drops shots as _full_check does). dodges = [(time, direction, k), ...]:
         from that time move that way for k frames (no fire). The same dict as _chain_sim, plus hit_t (plan time of a hit)"""

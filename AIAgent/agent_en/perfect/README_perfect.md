@@ -2455,6 +2455,29 @@ The orb is not destroyed by shots, only by blasts or bombs. Of the 40 orbs on 2P
 - Waiting until the expected escape before releasing (to detonate after more hits) did not raise the hits and let more orbs escape, so it is not used (31 destroyed).
 - **Remaining issue**: when a level-1 charge that is no longer needed (after the orb went by the plan's chain or escaped) is released, Yan's charged shot comes out about 44 frames after the release and stays for 100 frames or more, rising slowly. It destroyed zako of the next formation and broke the perfect twice (of the 40, 3 releases were at level 1 or more). Choosing the release position and time by lookahead was also tried, but it did not work, because the next formation is not decided yet and the later moves differ from the lookahead.
 
+**Stopping a plan bound to fail and detonating the orb (`OrbCharge.PLAN_STOP`, `--no-orb-plan-stop`, 2026-12-26)**
+- **Why**: in the test play of 2026-12-26 16:52, 3 of 8 orbs escaped. For 2 of them, the chain had ended after the plan's last shot, and neither the perfect nor the orb could be reached any more. But the plan went on for 53 to 72 more frames until it judged that it had failed, and by then the orb was out of reach (0 of 90 positions tried). A level-1 release while it was waiting would have detonated the orb.
+- **How**: with no shots left in the plan and the orb on the field, the lookahead shows every 6 frames what happens if the plan just goes on (0.7 ms each on average). If neither the perfect nor the orb is reached, the plan is stopped at once to detonate the orb (zako clearing shoots a zako whose chain also takes the orb with normal shots, or the charged shot destroys a zako near it). If either is expected, the plan goes on as before.
+- After stopping, it is left to zako clearing only while clearing aims at a zako whose chain takes the orb right now. When it no longer does, the charge is held again.
+- **Care taken in the judgement**: at first, some plans that would have succeeded were judged as failing, for two reasons: (1) the moment when a shot just fired is not an object yet was taken as the end of the chain, and (2) when 1P was K.O.'d in the lookahead, all zako disappear, and this was counted as a failure. Now the chain is over after 10 frames with neither blasts nor our own shots, and nothing is decided when 1P is K.O.'d. After that, in a test that did not stop the plans (the 71 formations below, 4 times each), all 32 judged as failing did fail.
+- The lookahead of the rest of the plan is now in `PerfectPlayer.rest_inputs`, shared with the boss lure (`tss_boss_lure.py`). Its plan time was one frame late, and this was fixed as well, so "does continuing the plan send a boss attack?" is predicted more exactly too.
+- Not used without the fast lookahead (`_tss_fastsim`) or with `--no-orb-plan-hold`.
+
+**Test** (all 71 formations in which an orb came to 2P in the last 4 test plays. Free play for 700 frames from the start of the warning, 3 times each from different start frames: 211 runs, without 2 that could not run because they started from a mid-logic frame. 1P uses the recorded input)
+
+| | Orbs destroyed / escaped / 1P K.O.'d before either | Fever frames | Perfects | Hits on 2P / bombs | 1P's K.O. |
+|---|---|---|---|---|---|
+| Before | 175 / 27 / 9 | 56964 | 181 | 0 / 5 | 109 |
+| Now | 188 / 17 / 6 | 60690 | 179 | 0 / 2 | 114 |
+
+- The new version stopped the plan midway in 44 runs, and the orb was destroyed in 42 of them (33 by the shots of zako clearing, 6 by the charged shot, 3 otherwise; the median from the stop to the detonation is 40 frames).
+- **Test from the real situations**: reading the states of the real play in order, the plan would have been stopped in 18 of the 71 formations. Both versions were run 4 times each from just before that point: orbs destroyed 44 -> 64 of 72, 1P K.O.s 48 -> 64, hits on 2P 0 in both.
+  - Of the 13 orbs that escaped in the real play, 6 escaped all 4 times with the previous version and were destroyed all 4 times with the new one.
+  - In the 10 formations where the orb had been destroyed anyway, the mean length of the fever at its start is 538 -> 537 frames: not shorter.
+  - One scene got worse (formation 25). After the stop, zako clearing and the charge took turns several times, and the orb was not destroyed in any of the 4 runs (4 of 4 with the previous version; 1P was K.O.'d in all 4 with both versions).
+- **Effect elsewhere**: in 24 matches each at the real pace (16.9 ms per frame, 3,000 frames per match, `--workers 3`), previous / new version: hits 0 / 0, bombs 1 / 1, perfects 84 / 86, attacks sent 1603 / 1657, mean reply time 0.36 / 0.36 ms. Nothing got worse.
+- Not yet checked in real play with Windows and MAME.
+
 ## Luring returned reverse attacks into blasts to send a boss attack (`tss_boss_lure.py`, `--no-boss-lure`, 2026-12-22)
 
 Destroying 3 reverse attacks by blasts within one chain turns the third one into a boss attack (while our boss is not out; `docs/attacks.md`). When the opponent destroys 3 or more of our normal attacks, 3 or more reverse attacks come back, and we lure them into zako blasts. When a boss attack can be sent, a perfect plan is given up midway.

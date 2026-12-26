@@ -3371,6 +3371,34 @@ class PerfectPlayer:
                                      cur_orb=getattr(self, "cur_orb", False),
                                      log=lambda *a: None)
 
+    def rest_inputs(self, s, sim, hold=0):
+        """実行中の手順をこのまま続けた場合の入力（先読みの i フレーム目 = 1 からの入力を返す関数）。hold: ずっと押しておくボタン。
+        かわしている最中なら、その動きが終わってから手順に戻る。手順の外から先を見るときに使う（tss_boss_lure・tss_orb_charge）"""
+        from tss_dodge import clone_controller
+        key, entry, ctl = self.active[:3]
+        for c in (self.lure, self.oneshot):
+            if c is not None and not getattr(c, "done", False):
+                ctl = c
+                break
+        # 時刻は、この局面のもの（step より先に呼ばれるので、step が覚えている回数 cur_ticks は、まだ前の局面のもの）
+        ticks = getattr(s, "ticks", None)
+        t = ((self._logic(s.ram, s.frame) if ticks is None else ticks) - self.lc0) & 0xFFFF
+        c = clone_controller(ctl)
+        c.sim = sim
+        fp = self._fire_ns()
+        dg = self.dodging
+        keep = 16 if ctl is self.oneshot else 0     # 1 匹撃ちのショットは、手順の撃ち込み先と関係ないので、取りやめない（step と同じ）
+        rd = sim.u.mem_read
+
+        def fn(i):
+            tt = t + i - 1
+            if dg is not None and tt < dg[2]:
+                return dg[0] if tt < dg[1] else 0
+            b_, u_ = plan_bits(c, tt)
+            return (PerfectPlayer._filter_fire(fp, b_ & ~keep, u_, key, entry, rd(0x100000 + P.P2F, 30 * 0x100), P.P2F)
+                    | (b_ & keep) | hold)
+        return fn
+
     def _plan_chain_sim(self, s, key, ctl, entry, t, dodges=(), p1=None):
         """手順を続けた場合の先読み（_full_check と同じく、ショットの取りやめを入れる）。dodges = [(時刻, 方向, k), ...]:
         その時刻から k フレーム、その方向へ動く（撃たない）。_chain_sim と同じ dict に、hit_t（被弾した手順の時刻）を足す"""

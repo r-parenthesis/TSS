@@ -1264,7 +1264,7 @@ class Agent:
         zc = ZAKO_CLEAR
         ram = s.ram
         goal = None
-        self.clear_hold = False
+        self.clear_hold = self.clear_orb_now = False
         if zc is not None and ram is not None and ram[0x5928] and ram[0x597A] == 1 \
                 and not (perfect is not None and getattr(perfect, "active", None)):
             alive = sum(1 for i in range(30) if ram[0x3400 + i * 0x100 + 0x28] and ram[0x3400 + i * 0x100 + 0x7B] in (1, 2, 3))
@@ -1286,6 +1286,7 @@ class Agent:
                     self.clear_hold = zc.blast_chain(ram)[1] is not False
                 p = zc.plan(s.x, s.y, self.speed, self.shot_vy or self.SHOT_VY)
                 self.clear_plan = p
+                self.clear_orb_now = p is not None and getattr(zc, "orb_aim", False)
                 if p is not None:
                     goal = (min(max(p[1], FIELD_X[0]), FIELD_X[1]), min(max(p[6], FIELD_Y[0]), FIELD_Y[1]), "clear", p[0])
                     if self.clear_since is None and not self.clear_hold:
@@ -1297,7 +1298,7 @@ class Agent:
                                   + (f", hit in {p[3]} frames, formation over in ~{p[4]} frames ({p[5]} by the chain)" if p[2] is not None
                                      else " (cannot reach it in time yet)"), file=sys.stderr, flush=True)
                     self.clear_stats["frames"] += 1
-                    if getattr(zc, "orb_aim", False) and not self.clear_orb:
+                    if self.clear_orb_now and not self.clear_orb:
                         self.clear_orb = True
                         self.clear_stats["orb_aims"] += 1
                         if self.CLEAR_LOG:
@@ -1871,6 +1872,7 @@ class Agent:
         self.clear_errors = 0
         self.clear_stats = {"episodes": 0, "frames": 0, "shots": 0, "orb_aims": 0}
         self.clear_orb = False    # 片付けで、連爆でオーブも倒れる相手を選んだか（記録に 1 回だけ出す）
+        self.clear_orb_now = False   # 今（最後に clear_goal を呼んだフレームに）狙っている相手がそうか
         self.fire_hold = False    # オーブの溜め撃ち（tss_orb_charge）が、手順の実行中に A を押し続けている（手順の続きの先読みも押し続ける）
         if ZAKO_CLEAR is not None:
             ZAKO_CLEAR.zp.reset()
@@ -3585,6 +3587,9 @@ def main():
                          "（tss_reverse_shot.py）")
     ap.add_argument("--no-orb-plan-hold", action="store_true",
                     help="オーブの編隊で、手順の実行中（最後のショットの後）は押し続けない（ふだんの動きの間だけ溜める）")
+    ap.add_argument("--no-orb-plan-stop", action="store_true",
+                    help="オーブの編隊で、手順の失敗が決まったと先読みで分かっても、手順を途中でやめない"
+                         "（既定では、すぐにやめて、オーブの起爆をねらう）")
     ap.add_argument("--charge-config", default=None, metavar="JSON",
                     help="溜め撃ちの設定のファイル（既定 perfect/charge_ex.json。狙うフレーム・キャラクターごとの届くまでのフレーム数・調整）")
     ap.add_argument("--no-stun-mash", action="store_true",
@@ -3751,6 +3756,7 @@ def main():
     if not (a.no_orb_charge or a.practice_1p or a.perfect_demo) and GAME_SIM is not None:
         from tss_orb_charge import OrbCharge
         OrbCharge.PLAN_HOLD = not a.no_orb_plan_hold
+        OrbCharge.PLAN_STOP = not a.no_orb_plan_stop and hasattr(GAME_SIM, "core")   # 速い先読み（_tss_fastsim）があるときだけ
         ORB_CHARGE = OrbCharge(GAME_SIM, log=lambda m: print(m, file=sys.stderr, flush=True))
         print(f"[agent] orb charge: hold a level-1 charge in orb formations"
               + (" (also after the plan's last shot)" if OrbCharge.PLAN_HOLD else ""), file=sys.stderr)

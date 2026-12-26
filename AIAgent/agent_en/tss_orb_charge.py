@@ -20,8 +20,14 @@ How it works:
     is charging or about to.
   - During a plan: if the plan has no shots left (PerfectPlayer.plan_fire_done), hold A (charge from the plan's last shot;
     the plan's moves do not change). Release when the plan fires next.
+  - Stop a plan that is bound to fail (PLAN_STOP. Off with --no-orb-plan-stop. 2026-12-26): with no shots left in the plan and
+    the orb on the field, look ahead every STOP_EVERY frames what happens if the plan just goes on. If neither the perfect nor
+    the orb is reached (the chain ends), stop the plan at once and go on to detonating the orb as in "normal play" below
+    (before, this waited until the plan itself judged that it had failed, and by then the orb could be out of reach).
   - Normal play: hold A without firing shots (agent.charge_fire = "hold"; dodging stays as it is). But while zako clearing
     (tss_zako_paths.ZakoClear) aims at a zako whose chain also takes the orb (agent.clear_orb), leave it to that.
+    Once it has aimed at one, agent.clear_orb stays on until the formation is over. After a plan was stopped by the check above,
+    leave it to clearing only while it aims at one now (agent.clear_orb_now), and charge again when it no longer does.
   - Release: with the orb on the field and the gauge at level 1 or more, every NOW_EVERY frames, look ahead a release now and
     release if the orb is destroyed within KILL_WITHIN frames with no hit for SAFE_AFTER frames after that. While waiting, the
     goal position is the one that destroys it soonest among a coarse (X, Y) grid of candidates, GOAL_PER_FRAME looked ahead
@@ -48,7 +54,15 @@ Test (2026-12-20. 40 orbs on 2P's side in 7 records. Free play from the start of
     Choosing the release position and time by lookahead did not work, because the next formation is not decided yet and the
     later moves differ from the lookahead.
 
-Usage: tss_p2_agent.py uses it by default (--no-orb-charge stops it. --no-orb-plan-hold: do not hold during a plan).
+Test of stopping a plan bound to fail (PLAN_STOP) (2026-12-26. All 71 formations in which an orb came to 2P in the last 4 test
+plays x 3 start frames = 211 runs (2 could not run). Free play for 700F from the start of the warning. 1P uses the recorded
+input. In brackets: the version without PLAN_STOP):
+  - Orbs: 188 destroyed, 17 escaped (175, 27). Fever frames 60690 (56964). 1P's K.O. 114 (109)
+  - Perfects 179 (181). Hits taken 0 (0). Bombs 2 (5)
+  - Plans were stopped 44 times. In a check that let the plans go on instead, all 32 judged as bound to fail did fail
+
+Usage: tss_p2_agent.py uses it by default (--no-orb-charge stops it. --no-orb-plan-hold: do not hold during a plan.
+--no-orb-plan-stop: do not stop a plan bound to fail).
 Log: "[orb-charge] ...". At the end of a match, "[agent] orb charge: {...}".
 """
 import struct
@@ -58,9 +72,10 @@ import tss_perfect as P
 
 S2 = 0xD000                 # 2P's work area (offset from the start of RAM $100000)
 GAUGE, GAUGE_MAX = 0xD088, 0xD08A
-LIFE = 0xD014
+LIFE, LIFE1 = 0xD014, 0xC014    # 2P's and 1P's life
 FEVER = 0xD252              # fever time left (non-zero: in fever)
 FIRE = 16
+OWN_SHOTS = P.SHOT_OBJS + (0x105D00,)      # 2P's normal shots and the level-1 charged shot
 
 
 def _u16(ram, a):
@@ -118,6 +133,11 @@ class OrbCharge:
     XS = tuple(range(0x9800, 0xD001, 0x800))
     YS = (None, 0x7000)
     PLAN_HOLD = True          # keep holding after the plan's last shot during a plan too (off with --no-orb-plan-hold)
+    PLAN_STOP = True          # meanwhile, if the lookahead shows the plan is bound to fail, stop it and detonate (off with --no-orb-plan-stop)
+    STOP_EVERY = 6            # interval (frames) for checking that
+    STOP_H = 240              # frames of that lookahead (it is mostly decided, and ends, much earlier)
+    STOP_QUIET = 10           # with neither blasts nor our own shots for this many frames, the chain is over (a shot just fired may
+                              # not be an object yet)
 
     def __init__(self, sim, log=print):
         self.sim, self.log = sim, log
@@ -133,9 +153,11 @@ class OrbCharge:
         self.released_at = None   # frame of the aimed release
         self.agent = None
         self.base = None          # (frame checked, expected frame destroyed by other blasts, expected escape frame, orb slot)
+        self.stop_at = None       # (plan, last frame its outcome was checked)
+        self.stopped = False      # stopped a plan bound to fail and is trying to detonate the orb (until the orb is gone)
         self.stats = {"formations": 0, "hold_frames": 0, "plan_hold_frames": 0, "aimed_releases": 0, "orb_by_release": 0,
                       "orb_killed": 0, "orb_escaped": 0, "guard_releases": 0, "plan_waits": 0, "natural_waits": 0, "late_waits": 0,
-                      "sims": 0}
+                      "plans_checked": 0, "plans_stopped": 0, "sims": 0}
 
     # --- every frame: call after ChargeEX and before the plan (PerfectPlayer.step) ------------------------------
     def update(self, st, agent, perfect=None, charge=None):
@@ -193,6 +215,7 @@ class OrbCharge:
                 self.stats["orb_escaped"] += 1
                 self.log(f"[orb-charge] f{st.frame}: the orb escaped")
             self.released_at = None
+            self.stopped = False
         gauge, gmax = _u16(ram, GAUGE), _u16(ram, GAUGE_MAX)
         # the orb has not come yet: its preparation ($10D240) is set when the warning starts, and the formation starts later
         # (about 175F later in the records). Do not charge before the formation's zako come (the charge would be released
@@ -210,13 +233,17 @@ class OrbCharge:
                 self._stop(st, agent, plan, gauge, "not needed any more")
             return
         if plan:
-            if self.PLAN_HOLD and hasattr(perfect, "plan_fire_done") and perfect.plan_fire_done():
+            if not (self.PLAN_HOLD and hasattr(perfect, "plan_fire_done") and perfect.plan_fire_done()):
+                if self.holding:
+                    self._stop(st, agent, plan, gauge, "the plan shoots again", force=True)
+                return
+            if not self._plan_lost(st, perfect, now):
                 self._hold("plan")
                 self.stats["plan_hold_frames"] += 1
-            elif self.holding:
-                self._stop(st, agent, plan, gauge, "the plan shoots again", force=True)
-            return
-        if getattr(agent, "clear_orb", False):
+                return
+            plan = None                   # stopped the plan bound to fail: from this frame on, detonate as in normal play
+            agent.clear_orb_now = False   # (clearing has not picked a target in this formation yet)
+        if getattr(agent, "clear_orb_now" if self.stopped else "clear_orb", False):
             # zako clearing aims at a zako whose chain also takes the orb: leave it to that (release if holding)
             if self.holding:
                 self._stop(st, agent, plan, gauge, "zako clearing aims at a zako whose chain takes the orb")
@@ -307,6 +334,63 @@ class OrbCharge:
         return bits
 
     # --- internals ---------------------------------------------------------------------------------------
+    def _plan_lost(self, st, perfect, now):
+        """Stop a plan that is bound to fail (True if stopped). Called when the plan has no shots left. With the orb on the field,
+        look ahead every STOP_EVERY frames what happens if it just goes on, and stop if neither the perfect nor the orb is reached"""
+        if not self.PLAN_STOP or self.orb_slot is None:
+            return False
+        if self.stop_at is not None and self.stop_at[0] is perfect.active and 0 <= now - self.stop_at[1] < self.STOP_EVERY:
+            return False
+        self.stop_at = (perfect.active, now)
+        self.stats["plans_checked"] += 1
+        res, n = self._plan_result(st, perfect)
+        if res != "lost":
+            return False
+        self.stats["plans_stopped"] += 1
+        self.stopped = True
+        perfect._finish(False, f"orb check at f{st.frame}: no shots left in the plan, and neither the perfect nor the orb is "
+                               f"predicted (the chain ends within {n} frames): stop the plan and detonate the orb")
+        return True
+
+    def _plan_result(self, st, perfect):
+        """Look ahead the plan just going on (holding A). (result, its frame). Results: "orb" (the orb is destroyed) / "perfect" /
+        "lost" (the formation or the chain ends with neither) / "hit" (hit) / "ko" (1P is K.O.'d. 1P's input is unknown, and 1P
+        mostly dodges in reality, so nothing is decided from there) / None (undecided within STOP_H frames)"""
+        slot, life0 = self.orb_slot, st.ram[LIFE]
+        fn = perfect.rest_inputs(st, self.sim, FIRE)
+        res, quiet = [None, 0], [0]
+
+        def end(what, i):
+            res[:] = what, i
+            raise _Stop()
+
+        def inp(i):
+            m = self.sim.u.mem_read
+            w = m(0x100000 + S2, 0x510)
+            blk = m(0x100000 + P.P2F, 30 * 0x100)
+            if w[0x14] < life0:
+                end("hit", i)
+            if w[0x252] or w[0x253] or (blk[slot * 0x100 + 0x28] and blk[slot * 0x100 + 0x7B] == 4):
+                end("orb", i)
+            if m(0x100000 + LIFE1, 1)[0] == 0:
+                end("ko", i)
+            if w[0x50A] != 0 and not P.zako_mask(blk, 0):
+                end("perfect" if w[0x50E] and w[0x50F] + 1 == w[0x50E] else "lost", i)
+            if (any(blk[k + 0x28] and blk[k + 0x7B] == 0 for k in range(0, 30 * 0x100, 0x100))
+                    or any(m(a + 0x28, 1)[0] for a in OWN_SHOTS)):
+                quiet[0] = 0
+            else:
+                quiet[0] += 1
+                if quiet[0] >= self.STOP_QUIET:
+                    end("lost", i)
+            return fn(i)
+        self.stats["sims"] += 1
+        try:
+            P.run_quiet(self.sim, st.ram, st.regs, self.STOP_H, inp)
+        except _Stop:
+            pass
+        return res
+
     def _hold(self, mode):
         self.mode = mode
         self.want = "hold"

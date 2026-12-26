@@ -354,28 +354,8 @@ class BossLure:
 
     def _plan_boss(self, st, perfect, orbc):
         """Does continuing the plan send a boss attack without being hit (run in the same way as PerfectPlayer._plan_chain_sim)?"""
-        from tss_dodge import clone_controller
-        from tss_perfect_play import PerfectPlayer, plan_bits
-        key, entry, ctl = perfect.active[:3]
-        for c in (getattr(perfect, "lure", None), getattr(perfect, "oneshot", None)):
-            if c is not None and not getattr(c, "done", False):
-                ctl = c
-                break
-        t = (perfect._logic(st.ram, st.frame) - perfect.lc0) & 0xFFFF
-        c = clone_controller(ctl)
-        c.sim = self.sim
-        fp = perfect._fire_ns()
-        dg = getattr(perfect, "dodging", None)
         hold = FIRE if orbc is not None and orbc.holding else 0
-        rd = self.sim.u.mem_read
-
-        def fn(i):
-            tt = t + i - 1
-            if dg is not None and tt < dg[2]:
-                return dg[0] if tt < dg[1] else 0
-            b_, u_ = plan_bits(c, tt)
-            return PerfectPlayer._filter_fire(fp, b_, u_, key, entry, rd(0x100000 + P.P2F, 30 * 0x100), P.P2F) | hold
-        r = self._run(st, None, fn)
+        r = self._run(st, None, perfect.rest_inputs(st, self.sim, hold))
         return r["boss"] is not None and r["hurt"] is None
 
     def summary(self):

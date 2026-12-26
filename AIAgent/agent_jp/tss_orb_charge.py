@@ -18,8 +18,14 @@ Twinkle Star Sprites  オーブの編隊で溜め撃ち（段階 1）を溜め�
     届かないとき、溜め撃ちのエキストラアタック（tss_charge.ChargeEX）が溜めている・溜め始める予定のときは使わない。
   - 手順の実行中: 手順に、これから撃つショットが残っていなければ（PerfectPlayer.plan_fire_done）、A を押し続ける
     （手順の最後のショットから、そのまま溜める。手順の動きは変えない）。手順が撃つ番になったら放す。
+  - 失敗が決まった手順をやめる（PLAN_STOP。--no-orb-plan-stop で止める。2026-12-26）: 手順に撃つショットが残っておらず、
+    オーブがフィールドにいるとき、STOP_EVERY フレームごとに、手順をこのまま続けた場合を先読みする。パーフェクトにならず、
+    オーブも壊れない（連鎖が止まる）と分かったら、すぐに手順をやめて、下の「ふだんの動き」での起爆に移る（前は、手順の側が
+    失敗と判断するまで待っていて、その間にオーブに届かなくなることがあった）。
   - ふだんの動き: ショットを撃たずに A を押し続ける（agent.charge_fire = "hold"。避ける動きはそのまま）。ただし、残った
     ザコの片付け（tss_zako_paths.ZakoClear）が、連爆でオーブも倒れるザコを狙っている（agent.clear_orb）間は、そちらに任せる。
+    agent.clear_orb は、一度狙うと、その編隊が終わるまで続く。上の確かめで手順をやめた後は、今狙っている（agent.clear_orb_now）
+    間だけ任せ、狙いが外れたら、また溜める。
   - 放す: オーブがフィールドにいて、ゲージが段階 1 以上なら、NOW_EVERY フレームごとに、今放したときを先読みし、
     KILL_WITHIN フレーム以内にオーブが壊れ、その後 SAFE_AFTER フレーム当たらなければ放す。待つ間の目標の位置は、
     (X, Y) の粗い格子の候補を 1 フレームに GOAL_PER_FRAME 個ずつ先読みし（その位置へ動き、そろったら放す）、
@@ -42,7 +48,14 @@ Twinkle Star Sprites  オーブの編隊で溜め撃ち（段階 1）を溜め�
     （40 個のうち、段階 1 以上で放したのは 3 回）。放す位置・時刻を先読みで選ぶ案は、次の編隊がまだ決まっていない・
     その後の動きが先読みと違うため、うまくいかなかった。
 
-使い方: tss_p2_agent.py が既定で使う（--no-orb-charge で止める。--no-orb-plan-hold で、手順の実行中は押し続けない）。
+失敗が決まった手順をやめる（PLAN_STOP）の試験（2026-12-26。直近 4 回のテストプレイで 2P にオーブが来た 71 編隊 × 始める
+フレーム 3 通り = 211 回（動かせなかった 2 回を除く）。警告の始まりから 700F 自由に動かす。1P は記録の入力。かっこ内は PLAN_STOP のない版）:
+  ・オーブ: 壊した 188・逃げた 17（175・27）。フィーバーのフレーム数 60690（56964）。1P の K.O. 114 回（109 回）
+  ・パーフェクト 179 回（181 回）。当たった 0 回（0 回）。ボム 2 回（5 回）
+  ・手順をやめたのは 44 回。やめずに続けて確かめると、「失敗が決まった」と判断した 32 回は、すべて実際に失敗した
+
+使い方: tss_p2_agent.py が既定で使う（--no-orb-charge で止める。--no-orb-plan-hold で、手順の実行中は押し続けない。
+--no-orb-plan-stop で、失敗が決まった手順を途中でやめない）。
 記録: "[orb-charge] ..."。対戦の終わりに "[agent] orb charge: {...}"。
 """
 import struct
@@ -52,9 +65,10 @@ import tss_perfect as P
 
 S2 = 0xD000                 # 2P 側の作業領域（RAM の先頭 $100000 からの位置）
 GAUGE, GAUGE_MAX = 0xD088, 0xD08A
-LIFE = 0xD014
+LIFE, LIFE1 = 0xD014, 0xC014    # 2P・1P の体力
 FEVER = 0xD252              # フィーバーの残り（0 でなければフィーバー中）
 FIRE = 16
+OWN_SHOTS = P.SHOT_OBJS + (0x105D00,)      # 2P の通常のショットと、段階 1 の溜め撃ちの物体
 
 
 def _u16(ram, a):
@@ -112,6 +126,11 @@ class OrbCharge:
     XS = tuple(range(0x9800, 0xD001, 0x800))
     YS = (None, 0x7000)
     PLAN_HOLD = True          # 手順の実行中も、最後のショットの後は押し続ける（--no-orb-plan-hold で止める）
+    PLAN_STOP = True          # その間に、手順の失敗が決まったと先読みで分かったら、手順をやめて起爆する（--no-orb-plan-stop で止める）
+    STOP_EVERY = 6            # それを確かめる間隔（フレーム）
+    STOP_H = 240              # その先読みのフレーム数（多くは、ずっと早く決まって終わる）
+    STOP_QUIET = 10           # 爆風も自分のショットもないフレームがこれだけ続いたら、連鎖は終わったとみなす（撃った直後のショットは、
+                              # まだ物体になっていないことがある）
 
     def __init__(self, sim, log=print):
         self.sim, self.log = sim, log
@@ -127,9 +146,11 @@ class OrbCharge:
         self.released_at = None   # 起爆をねらって放したフレーム
         self.agent = None
         self.base = None          # (調べたフレーム, ほかの爆風で壊れる見込みのフレーム, 逃げる見込みのフレーム, オーブの枠)
+        self.stop_at = None       # (手順, 手順の続きを最後に確かめたフレーム)
+        self.stopped = False      # 失敗が決まった手順をやめて、オーブを起爆しようとしている（オーブがいなくなるまで）
         self.stats = {"formations": 0, "hold_frames": 0, "plan_hold_frames": 0, "aimed_releases": 0, "orb_by_release": 0,
                       "orb_killed": 0, "orb_escaped": 0, "guard_releases": 0, "plan_waits": 0, "natural_waits": 0, "late_waits": 0,
-                      "sims": 0}
+                      "plans_checked": 0, "plans_stopped": 0, "sims": 0}
 
     # --- 毎フレーム: ChargeEX の後、手順（PerfectPlayer.step）より先に呼ぶ ---------------------------------------
     def update(self, st, agent, perfect=None, charge=None):
@@ -187,6 +208,7 @@ class OrbCharge:
                 self.stats["orb_escaped"] += 1
                 self.log(f"[orb-charge] f{st.frame}: the orb escaped")
             self.released_at = None
+            self.stopped = False
         gauge, gmax = _u16(ram, GAUGE), _u16(ram, GAUGE_MAX)
         # オーブがまだ出ていない: 準備（$10D240）は警告が始まるときに立ち、編隊が始まるのはその後（記録では約 175F 後）。
         # 編隊のザコが出るまでは溜めない（溜めても段階 2 の手前で放すことになり、手順が始まるときに放すと、出たばかりの
@@ -204,13 +226,17 @@ class OrbCharge:
                 self._stop(st, agent, plan, gauge, "not needed any more")
             return
         if plan:
-            if self.PLAN_HOLD and hasattr(perfect, "plan_fire_done") and perfect.plan_fire_done():
+            if not (self.PLAN_HOLD and hasattr(perfect, "plan_fire_done") and perfect.plan_fire_done()):
+                if self.holding:
+                    self._stop(st, agent, plan, gauge, "the plan shoots again", force=True)
+                return
+            if not self._plan_lost(st, perfect, now):
                 self._hold("plan")
                 self.stats["plan_hold_frames"] += 1
-            elif self.holding:
-                self._stop(st, agent, plan, gauge, "the plan shoots again", force=True)
-            return
-        if getattr(agent, "clear_orb", False):
+                return
+            plan = None                   # 失敗が決まった手順をやめた: このフレームから、ふだんの動きでの起爆に移る
+            agent.clear_orb_now = False   # （片付けは、まだこの編隊の相手を選んでいない）
+        if getattr(agent, "clear_orb_now" if self.stopped else "clear_orb", False):
             # 片付けが、連爆でオーブも倒れるザコを狙っている: そちらに任せる（押し続けていたら放す）
             if self.holding:
                 self._stop(st, agent, plan, gauge, "zako clearing aims at a zako whose chain takes the orb")
@@ -301,6 +327,63 @@ class OrbCharge:
         return bits
 
     # --- 内部 -------------------------------------------------------------------------------------------
+    def _plan_lost(self, st, perfect, now):
+        """失敗が決まった手順をやめる（やめたら True）。手順に撃つショットが残っていないときに呼ぶ。オーブがフィールドにいれば、
+        STOP_EVERY フレームごとに、このまま続けた場合を先読みし、パーフェクトにならず、オーブも壊れないと分かったらやめる"""
+        if not self.PLAN_STOP or self.orb_slot is None:
+            return False
+        if self.stop_at is not None and self.stop_at[0] is perfect.active and 0 <= now - self.stop_at[1] < self.STOP_EVERY:
+            return False
+        self.stop_at = (perfect.active, now)
+        self.stats["plans_checked"] += 1
+        res, n = self._plan_result(st, perfect)
+        if res != "lost":
+            return False
+        self.stats["plans_stopped"] += 1
+        self.stopped = True
+        perfect._finish(False, f"orb check at f{st.frame}: no shots left in the plan, and neither the perfect nor the orb is "
+                               f"predicted (the chain ends within {n} frames): stop the plan and detonate the orb")
+        return True
+
+    def _plan_result(self, st, perfect):
+        """手順をこのまま続けた（A は押し続ける）場合の先読み。(結果, そのフレーム)。結果: "orb"（オーブが壊れる）/ "perfect" /
+        "lost"（どちらにもならずに、編隊か連鎖が終わる）/ "hit"（当たる）/ "ko"（1P が K.O. される。1P の入力は分からず、
+        実際には避けることが多いので、その先は決めない）/ None（STOP_H フレームでは決まらない）"""
+        slot, life0 = self.orb_slot, st.ram[LIFE]
+        fn = perfect.rest_inputs(st, self.sim, FIRE)
+        res, quiet = [None, 0], [0]
+
+        def end(what, i):
+            res[:] = what, i
+            raise _Stop()
+
+        def inp(i):
+            m = self.sim.u.mem_read
+            w = m(0x100000 + S2, 0x510)
+            blk = m(0x100000 + P.P2F, 30 * 0x100)
+            if w[0x14] < life0:
+                end("hit", i)
+            if w[0x252] or w[0x253] or (blk[slot * 0x100 + 0x28] and blk[slot * 0x100 + 0x7B] == 4):
+                end("orb", i)
+            if m(0x100000 + LIFE1, 1)[0] == 0:
+                end("ko", i)
+            if w[0x50A] != 0 and not P.zako_mask(blk, 0):
+                end("perfect" if w[0x50E] and w[0x50F] + 1 == w[0x50E] else "lost", i)
+            if (any(blk[k + 0x28] and blk[k + 0x7B] == 0 for k in range(0, 30 * 0x100, 0x100))
+                    or any(m(a + 0x28, 1)[0] for a in OWN_SHOTS)):
+                quiet[0] = 0
+            else:
+                quiet[0] += 1
+                if quiet[0] >= self.STOP_QUIET:
+                    end("lost", i)
+            return fn(i)
+        self.stats["sims"] += 1
+        try:
+            P.run_quiet(self.sim, st.ram, st.regs, self.STOP_H, inp)
+        except _Stop:
+            pass
+        return res
+
     def _hold(self, mode):
         self.mode = mode
         self.want = "hold"
