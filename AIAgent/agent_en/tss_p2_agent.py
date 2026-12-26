@@ -910,6 +910,12 @@ class Agent:
     GOAL_DEAD = DOT // 2  # stop if within this of the waiting position
     GOAL_GAP = 8 * DOT    # while heading to the waiting position, if the gap to objects is this or more, prefer the desired direction over the gap
     GOAL_SAFE = 6 * DOT   # gap prioritized over the bomb coin while heading to the waiting position (instead of the usual COIN_GAP)
+    # while charging (holding A), this gap is used instead of COIN_GAP / GOAL_SAFE (off with --no-charge-room. 2026-12-26):
+    # while charging, approaching zako cannot be shot away, so in a corner the exits are easily closed. If the lookahead (H frames)
+    # shows no box contact (the gap stays above MARGIN), prefer staying away from the edges (ROOM) to widening the gap any further.
+    # Round 10 of the 2026-12-26 test play: it chose down (gap 12 dots, 0 dots to the bottom edge) over right (gap 4 dots, 25 dots
+    # from the edges after 24 frames), went into the bottom-left corner, was surrounded by the 4 zako of formation 12, and used a bomb
+    CHARGE_SAFE = 3 * DOT
     GOAL_HOLD_FIRE = 6 * DOT   # within this of the waiting position and with no zako on your field, do not fire
     # Give the candidates in the lookahead the same A as the A actually sent (FIRE_MATCH; --no-fire-match disables; 2026-12-18):
     # while clearing (clear_fire) and while holding fire at the waiting position, the actual A overrides the usual firing
@@ -2352,16 +2358,20 @@ class Agent:
                 # 4) bombs increase 5) do not collect the coin on the points face 6) approach the bomb coin
                 # 7) ROOM or more room to the edges (not cornered at edges or corners)
                 # 8) trained evaluation (--value) 9) larger gap 10) desired direction 11) current direction (avoids wobbling)
+                # while charging, cap the gap of 3) at CHARGE_SAFE (more than that counts as equal, and the room to the edges of 7) comes first)
+                holding = self.charge_fire == "hold" and self.CHARGE_SAFE is not None
                 if self.goal is not None:
                     # while heading to the next formation's waiting position, if the gap is GOAL_GAP or more, prefer the desired direction over gap size
                     # if the waiting position is near the edge, relax the room-to-edge condition to that position's room
                     # directions toward the goal stop at the goal, so compare the goal's room, not the room after holding 24 frames (at the wall)
                     room_cap = max(0, min(self.ROOM, edge_room(self.goal[0], self.goal[1])))
                     r_ = room_cap if first == want else min(room, room_cap)
-                    return (real_hit, dk_first, first_hit, dk, rk, min(gap, self.GOAL_SAFE), bomb_gain, not wasted, -coin_dist,
+                    safe = min(self.GOAL_SAFE, self.CHARGE_SAFE) if holding else self.GOAL_SAFE
+                    return (real_hit, dk_first, first_hit, dk, rk, min(gap, safe), bomb_gain, not wasted, -coin_dist,
                             r_, round(value / self.VALUE_STEP), min(gap, self.GOAL_GAP),
                             first == want, gap, first == self.plan)
-                return (real_hit, dk_first, first_hit, dk, rk, min(gap, self.COIN_GAP), bomb_gain, not wasted, -coin_dist,
+                safe = min(self.COIN_GAP, self.CHARGE_SAFE) if holding else self.COIN_GAP
+                return (real_hit, dk_first, first_hit, dk, rk, min(gap, safe), bomb_gain, not wasted, -coin_dist,
                         min(room, self.ROOM), round(value / self.VALUE_STEP), gap, first == want, first == self.plan)
 
             plans = list(MOVES)
@@ -3639,6 +3649,9 @@ def main():
     ap.add_argument("--no-orb-plan-stop", action="store_true",
                     help="in orb formations, do not stop a plan early even if the lookahead shows it is bound to fail "
                          "(by default it is stopped at once to detonate the orb)")
+    ap.add_argument("--no-charge-room", action="store_true",
+                    help="also while charging, prefer widening the gap to objects up to 6 dots over staying away from the edges "
+                         "(by default, while charging, it stays away from the edges as long as the gap is above 3 dots)")
     ap.add_argument("--charge-config", default=None, metavar="JSON",
                     help="settings file for the charged shot (default perfect/charge_ex.json: aimed frames, frames to reach per character, adjustment)")
     ap.add_argument("--no-stun-mash", action="store_true",
@@ -3841,6 +3854,8 @@ def main():
     Agent.BOSS_RUSH = not a.no_boss_rush
     Agent.BOSS_PREP = not a.no_boss_prep
     Agent.RISE_TRAP = not a.no_rise_trap
+    if a.no_charge_room:
+        Agent.CHARGE_SAFE = None
     Agent.BOSS_DIST = a.boss_dist * DOT
     Agent.SAFE_SPOT = a.safe_spot
     Agent.DEATH_ESCAPE = not a.no_death_escape

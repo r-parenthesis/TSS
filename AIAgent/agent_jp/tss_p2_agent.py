@@ -902,6 +902,12 @@ class Agent:
     GOAL_DEAD = DOT // 2  # 待機位置にこれ以内なら止まる
     GOAL_GAP = 8 * DOT    # 待機位置へ向かう間、物体とのすき間がこれ以上あれば、すき間より行きたい方向を優先する
     GOAL_SAFE = 6 * DOT   # 待機位置へ向かう間の、ボムコインより優先するすき間（ふだんの COIN_GAP の代わり）
+    # 溜めている間（A を押し続けている間）は、COIN_GAP・GOAL_SAFE の代わりにこのすき間を使う（--no-charge-room で止める。2026-12-26）:
+    # 溜めている間は、近づくザコを撃って消せないので、隅に入ると出口をふさがれやすい。先読み（H フレーム）で箱が当たらない
+    # （すき間が MARGIN より大きい）なら、すき間をそれ以上広げることより、端から離れること（ROOM）を優先する。
+    # 2026-12-26 のテストプレイのラウンド 10: 右（すき間 4 ドット、24 フレーム後に端から 25 ドット）より下（すき間 12 ドット、
+    # 下端まで 0 ドット）を選んで左下の隅に入り、編隊 12 のザコ 4 匹に囲まれて、ボムを 1 個使った
+    CHARGE_SAFE = 3 * DOT
     GOAL_HOLD_FIRE = 6 * DOT   # 待機位置にこれ以内で、自分のフィールドにザコがいなければ撃たない
     # 先読みの候補の A を、実際に送る A と同じ決め方にする（FIRE_MATCH。--no-fire-match で止める。2026-12-18）:
     # 片付けている間（clear_fire）や待機位置で撃たない間は、実際の A をふだんの撃ち方（fire_at）から上書きする（fire_override）。
@@ -2318,16 +2324,20 @@ class Agent:
                 # 4) ボムが増える 5) コインを点数の面で取ってしまわない 6) ボムコインに近づく
                 # 7) 端まで ROOM 以上の余裕がある（端や隅に追い込まれない）
                 # 8) 学習済みの評価（--value） 9) すき間が大きいほど良い 10) 行きたい方向 11) 今の方向（ふらつき防止）
+                # 溜めている間は、3) のすき間を CHARGE_SAFE までにする（それ以上は同じとみなし、7) の端までの余裕を先に比べる）
+                holding = self.charge_fire == "hold" and self.CHARGE_SAFE is not None
                 if self.goal is not None:
                     # 次の編隊の待機位置へ向かう間は、すき間が GOAL_GAP 以上あれば、行きたい方向をすき間の大きさより優先する
                     # 待機位置が端に近いときは、端までの余裕の条件をその位置の余裕までゆるめる
                     # 目標へ向かう方向は、目標で止まるので、24 フレーム押し続けた先（壁際）の余裕ではなく、目標の余裕で比べる
                     room_cap = max(0, min(self.ROOM, edge_room(self.goal[0], self.goal[1])))
                     r_ = room_cap if first == want else min(room, room_cap)
-                    return (real_hit, dk_first, first_hit, dk, rk, min(gap, self.GOAL_SAFE), bomb_gain, not wasted, -coin_dist,
+                    safe = min(self.GOAL_SAFE, self.CHARGE_SAFE) if holding else self.GOAL_SAFE
+                    return (real_hit, dk_first, first_hit, dk, rk, min(gap, safe), bomb_gain, not wasted, -coin_dist,
                             r_, round(value / self.VALUE_STEP), min(gap, self.GOAL_GAP),
                             first == want, gap, first == self.plan)
-                return (real_hit, dk_first, first_hit, dk, rk, min(gap, self.COIN_GAP), bomb_gain, not wasted, -coin_dist,
+                safe = min(self.COIN_GAP, self.CHARGE_SAFE) if holding else self.COIN_GAP
+                return (real_hit, dk_first, first_hit, dk, rk, min(gap, safe), bomb_gain, not wasted, -coin_dist,
                         min(room, self.ROOM), round(value / self.VALUE_STEP), gap, first == want, first == self.plan)
 
             plans = list(MOVES)
@@ -3590,6 +3600,9 @@ def main():
     ap.add_argument("--no-orb-plan-stop", action="store_true",
                     help="オーブの編隊で、手順の失敗が決まったと先読みで分かっても、手順を途中でやめない"
                          "（既定では、すぐにやめて、オーブの起爆をねらう）")
+    ap.add_argument("--no-charge-room", action="store_true",
+                    help="溜めている間も、端から離れることより、物体とのすき間を 6 ドットまで広げることを優先する"
+                         "（既定では、溜めている間は、すき間が 3 ドットを超えていれば、端から離れるほうを選ぶ）")
     ap.add_argument("--charge-config", default=None, metavar="JSON",
                     help="溜め撃ちの設定のファイル（既定 perfect/charge_ex.json。狙うフレーム・キャラクターごとの届くまでのフレーム数・調整）")
     ap.add_argument("--no-stun-mash", action="store_true",
@@ -3792,6 +3805,8 @@ def main():
     Agent.BOSS_RUSH = not a.no_boss_rush
     Agent.BOSS_PREP = not a.no_boss_prep
     Agent.RISE_TRAP = not a.no_rise_trap
+    if a.no_charge_room:
+        Agent.CHARGE_SAFE = None
     Agent.BOSS_DIST = a.boss_dist * DOT
     Agent.SAFE_SPOT = a.safe_spot
     Agent.DEATH_ESCAPE = not a.no_death_escape

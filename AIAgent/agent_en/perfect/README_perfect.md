@@ -2476,7 +2476,7 @@ The orb is not destroyed by shots, only by blasts or bombs. Of the 40 orbs on 2P
   - In the 10 formations where the orb had been destroyed anyway, the mean length of the fever at its start is 538 -> 537 frames: not shorter.
   - One scene got worse (formation 25). After the stop, zako clearing and the charge took turns several times, and the orb was not destroyed in any of the 4 runs (4 of 4 with the previous version; 1P was K.O.'d in all 4 with both versions).
 - **Effect elsewhere**: in 24 matches each at the real pace (16.9 ms per frame, 3,000 frames per match, `--workers 3`), previous / new version: hits 0 / 0, bombs 1 / 1, perfects 84 / 86, attacks sent 1603 / 1657, mean reply time 0.36 / 0.36 ms. Nothing got worse.
-- Not yet checked in real play with Windows and MAME.
+- **Real play in MAME**: in the test play of 2026-12-26 23:07 (10 rounds) it worked twice (frames 55778 and 77927, formations 1 and 27), and the orb was destroyed both times.
 
 ## Luring returned reverse attacks into blasts to send a boss attack (`tss_boss_lure.py`, `--no-boss-lure`, 2026-12-22)
 

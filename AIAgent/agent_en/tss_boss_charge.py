@@ -442,7 +442,8 @@ class BossCharge:
         if lv >= 2:
             self.stats["fired"] += 1
             ram = st.ram
-            self.watch = {"rel": self.now, "at": self.boss["at"] if self.boss else None, "len": self.boss["len"] if self.boss else 0,
+            # when released before the attack is known, "at" is None and there is no "len" yet (_watch fills them in once it is known)
+            self.watch = {"rel": self.now, "at": self.boss["at"] if self.boss else None, "len": self.boss.get("len", 0) if self.boss else 0,
                           "exact": self.boss.get("exact") if self.boss and not self.boss["returned"] else None,
                           "old": {i for i in range(30) if ram[i * 0x100 + 0x28] and ram[i * 0x100 + 0x7B] == 12}}
         else:
@@ -493,6 +494,7 @@ class BossCharge:
                     self._release(st, agent, gauge, f"cannot reach this attack (stage {b['stage']})")
                     return
                 b["ok"] = True                 # keep the charge even if a stagger brings the attack forward later
+        early = "before our boss's attack is known" if b["at"] is None else f"{rel - now} frames early"
         if plan:
             # can we release before the next shot of the plan?
             ctl = perfect.active[2]
@@ -503,7 +505,7 @@ class BossCharge:
                 if lv >= 2 and left <= 1 and exact and rel - now > self.EXACT_TOL and not self.PLAN_FIRST:
                     self._stop_plan(st, perfect)
                 elif lv >= 2 and left <= 1:
-                    self._release(st, agent, gauge, f"the plan shoots next ({rel - now} frames early)")
+                    self._release(st, agent, gauge, f"the plan shoots next ({early})")
                     return
                 if lv < 2 and n + 1 > left:
                     if self.PLAN_FIRST:
@@ -512,7 +514,7 @@ class BossCharge:
                     self._stop_plan(st, perfect)
         if lv >= 2:
             if gmax >= 3 * LEVEL and gauge >= 3 * LEVEL - self.NEAR_LEVEL3:
-                self._release(st, agent, gauge, f"level 3 is near ({rel - now} frames early)")
+                self._release(st, agent, gauge, f"level 3 is near ({early})")
                 return
             if now >= rel:
                 zako = any(ram[P.P2F + k * 0x100 + 0x28] and ram[P.P2F + k * 0x100 + 0x7B] in (1, 2, 3) for k in range(30))
@@ -552,7 +554,7 @@ class BossCharge:
         w, ram = self.watch, st.ram
         py, px = _u16(ram, OPP_P1), _u16(ram, OPP_P1 + 2)
         if self.boss is not None and self.boss.get("seen"):
-            w["at"] = self.boss["at"]
+            w["at"], w["len"] = self.boss["at"], self.boss["len"]
         t = fell = None
         for i in range(30):
             o = i * 0x100
