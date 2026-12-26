@@ -18,6 +18,7 @@ Usage:
     python3 tss_perfect.py --rom twinspri.zip --bios neogeo.zip --record rec/xxx.tssrec --script 0 --dir 0
 """
 import argparse
+import functools
 import struct
 import sys
 from typing import List, Optional, Tuple
@@ -32,6 +33,35 @@ P2F = 0x3400            # objects on 2P's field (offset from RAM $100000)
 S2 = 0xD000             # 2P-side values ($10D000-)
 GROUPS2 = 0xDD00        # 2P's formation group slots ($4D00(a4), $20 x 4)
 ZAKO_KINDS = (1, 2, 3)   # 1 zako / 2 bubble zako / 3 orb (an orb also counts as one of the formation)
+
+# Find the slots that hold a formation zako without checking the 30 objects one by one (called every frame during lookaheads; 2026-12-26)
+_TAB_USED = bytes([0] + [1] * 255)                             # +$28 of an object (the slot is in use if it is not 0) -> 0 / 1
+_TAB_ZAKO = bytes(int(k in ZAKO_KINDS) for k in range(256))    # +$7B of an object (its kind) -> 1 for a formation zako
+
+
+def zako_mask(m, base):
+    """An integer that shows which slots of the 2P field hold a formation zako (byte k from the low end is 1 if slot k holds one;
+    0 if there are none). The objects of the 2P field ($100 bytes x 30) must start at m[base] (base = P2F for the 64KB RAM)"""
+    end = base + 30 * 0x100
+    return (int.from_bytes(m[base + 0x28:end:0x100].translate(_TAB_USED), "little")
+            & int.from_bytes(m[base + 0x7B:end:0x100].translate(_TAB_ZAKO), "little"))
+
+
+@functools.lru_cache(maxsize=1024)
+def mask_slots(mask):
+    """The slot numbers shown by a value of zako_mask (in ascending order)"""
+    return tuple(k for k in range(30) if mask >> 8 * k & 1)
+
+
+def run_quiet(sim, ram, regs, n, p2_input, p1_input=None):
+    """A lookahead that makes no records (the list of objects and the boxes of every frame). For lookaheads that inspect the
+    positions inside the p2_input function and do not use the returned list (faster without the records; 2026-12-26)"""
+    keep, sim.record_boxes = sim.record_boxes, False
+    try:
+        sim.predict_run(ram, regs, n, kinds=(), p2_input=p2_input, p1_input=p1_input)
+    finally:
+        sim.record_boxes = keep
+
 
 # Start formations the same way as a real match (2026-12-04).
 # In a real match the game sets the script state $x50A to 2 when it picks the next formation, and loads the script on the
@@ -163,11 +193,10 @@ class Env:
     def zako(ram: bytes):
         """Zako on 2P's field [(slot, x, y, hp, bubble)]"""
         out = []
-        for i in range(30):
+        for i in mask_slots(zako_mask(ram, P2F)):
             o = P2F + i * 0x100
-            if ram[o + 0x28] and ram[o + 0x7B] in ZAKO_KINDS:
-                y, x = struct.unpack(">HH", ram[o:o + 4])
-                out.append((i, x, y, ram[o + 0x90], ram[o + 0x7C]))
+            y, x = struct.unpack_from(">HH", ram, o)
+            out.append((i, x, y, ram[o + 0x90], ram[o + 0x7C]))
         return out
 
     @staticmethod
@@ -964,12 +993,10 @@ class TimedController(PlanController):
 
     def _flight(self, py, zy, vy):
         """Frames until a shot fired now reaches the zako (None if it does not)"""
-        for k in range(1, 60):
-            sy = py + SHOT_VY * k
-            zk = zy + vy * k
-            if sy >= zk - 0x400:
-                return k if zk > py + 0x400 else None
-        return None
+        # It arrives after k frames: py + SHOT_VY * k >= zy + vy * k - 0x400, that is a * k >= b. The smallest such k (1 to 59)
+        a, b = SHOT_VY - vy, zy - 0x400 - py
+        k = 1 if a >= b else -(-b // a) if a > 0 else 60
+        return k if k < 60 and zy + vy * k > py + 0x400 else None
 
     def __call__(self, _t):
         self.frame += 1

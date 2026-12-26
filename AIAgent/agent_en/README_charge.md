@@ -29,6 +29,7 @@ Everything is decided by reading a little RAM every frame.
 | Option | Meaning |
 |---|---|
 | `--no-charge-ex` | do not use it |
+| `--no-orb-over-charge` | keep charging even when an orb comes on our own field (by default the orb comes first; see "Our own orb comes first" below) |
 | `--charge-config FILE` | another settings file (default `perfect/charge_ex.json`) |
 
 ## How charging works (game)
@@ -242,6 +243,158 @@ While charging, perfect plans are not used (a running plan is stopped, and no pl
 meanwhile; no new plan starts when charging is likely to start within 120 frames).
 Movement comes from the normal movement (dodging danger); only A is kept pressed. If the charge is lost (e.g. stun), it
 stops.
+
+### Our own orb comes first (`ORB_FIRST`, 2026-12-24)
+
+While charging, no plan can start and no shot can be fired. In the play test on 12/24 (`20261224_011843`, frame 9531, formation 25), the agent was
+charging in case the opponent got a bubble formation, so it did not start the plan of the orb formation and the orb escaped. Now, from when we know
+that our own formation brings an orb (start of the warning) until the orb is destroyed or escapes, the agent does not charge.
+
+- A planned charge is dropped.
+- If it is already charging and not at level 2 yet, it releases and stops (no extra attack, and the gauge maximum does not drop).
+- If it is already at level 2, it waits for the aimed time until our formation starts, and releases then.
+- During a fever it charges as before.
+
+## Charging for our own boss's attack (`tss_boss_charge.py`, 2026-12-25)
+
+This is separate from the charge above. It makes level-2 charged extra attacks reach the opponent's player **while the boss we sent is attacking**
+on the opponent's field. In the test play of 12/25 (3 records), 1P was hit 2.1 times per minute while 2P's boss was out, and 0.7 times per minute
+while it was not.
+
+**How the timing is decided**
+
+- When a boss appears, the game picks one action list from the ROM and then follows it exactly (`docs/boss_attacks.md`, chapter 6). The list is
+  known 56 frames after sending the boss, and the actions start at frame 97. The bosses in the records moved exactly like this.
+- The release is timed so that the extra attacks arrive when the bullets etc. of the attack become dangerous. The travel time comes from the table
+  above (`land`).
+- With free hands, it starts charging before the list is known. If the attack turns out to be out of reach, it stops before level 2.
+- If the opponent staggers the boss, the attack comes earlier. The timing is checked again every frame, and a level-2 charge is released at once.
+- If our boss is returned, it stops before level 2 (the gauge maximum does not drop).
+
+**The flames of Realy Till (timed exactly)**
+
+- In the flames attack of Realy Till's boss (stage 12), the boss reaches the position where it starts the flames (the edge of the field) in frame 32
+  and makes flames from frame 36. The release is timed so that **the first extra attack falls to the height of the opponent's player in frame 32**.
+- The fall time comes from a formula, not from the `land` table (63 frames + a time proportional to the square root of the distance; within 2 frames
+  of the simulator). The opponent keeps moving after the release, so its height is taken as halfway between the current height and `$6400`.
+- If waiting for a shot of the plan would make us more than 4 frames late, the plan is stopped.
+- The timing can be missed when the opponent staggers the boss (the attack starts at once), when the opponent moves far up or down after the release,
+  when an orb or a fever keeps us busy, or when formation 12 comes first.
+- The height at which an extra attack stops is random, so sometimes all 3 stop above the opponent and never come down to it.
+
+**Priority of level-2 charges**
+
+1. The charge for the opponent's formation 12
+2. The charge for our own boss's attack (this section)
+3. Others (the charge for bubble formations)
+
+- If it is time to start charging for formation 12 while we charge for the boss, that charge gets our gauge as it is. If formation 12 comes next and a
+  shot would leave less gauge maximum than formation 12 needs (`$2000`), we do not charge for the boss.
+- If we learn of the boss's attack while charging for a bubble formation, that gauge is taken over. If it is too early, it is released and charged again.
+- An orb on our own field still comes before every charge.
+
+**When it is not used**
+
+- When the attacks cannot arrive before the end of the boss's attack. One third of Realy Till's bosses ram right after appearing, which is out of
+  reach (level 2 takes 143 frames with Realy Till and 167 with Memory).
+- When an orb comes on our own field, during a fever, while shooting the opponent's boss, or while the charge for formation 12 is acting.
+
+**Conflicts with a plan**
+
+- If there is time to wait for the last shot of the plan, it waits. If not, it stops the plan and charges (it gives up one perfect).
+- `--boss-charge-plan-first` never stops a plan. It then fires much less often.
+
+| Option | Meaning |
+|---|---|
+| `--no-boss-charge` | do not use it (the behavior before this feature) |
+| `--boss-charge-plan-first` | on a conflict with a plan, keep the plan and give up the charge |
+| `--no-boss-charge-early` | do not start before the action list is known |
+| `--no-boss-charge-exact` | time the flames of Realy Till like the other attacks |
+| `--boss-charge-fever` | also use it during our own fever (more shots are timed, but the total number of attacks drops) |
+
+The log lines start with `[boss-charge]`. At the end of a match, `[agent] boss charge: {...}` gives the counts (`fired`: shots, `in_attack`: shots
+that arrived during the attack, `reach`: frames from the start of the attack until they arrived, `exact`: how far the flames of Realy Till were from the time we aimed at, `taken`: charges
+for bubble formations taken over or restarted, `given`: charges handed to formation 12).
+
+**Tests (simulator; Realy Till, Memory and Yan; not checked in MAME)**
+
+Agent against agent (1P is the version before this feature; 32 runs of 2.5 minutes, 80 minutes per row):
+
+| 2P side | shots / boss attacks | arrived during the attack | extra attacks from charges per min | all attacks per min | perfects | hits | bombs | orbs destroyed / escaped |
+|---|---|---|---|---|---|---|---|---|
+| before | - | - | 4.1 | 109.5 | 515 | 0 | 7 | 87 / 11 |
+| charge first (default) | 52 / 143 | 37 | 5.8 | 108.8 | 507 | 0 | 7 | 82 / 12 |
+| plan first (`--boss-charge-plan-first`) | 26 / 153 | 20 | 4.8 | 105.4 | 510 | 0 | 7 | 84 / 12 |
+
+- The total number of attacks did not increase (-0.7 ± 3.1 per minute). What increased is the extra attacks that overlap with the boss's attack.
+- The most common reasons for no shot: a fever, shooting the opponent's boss or another charge kept us busy (40 times), and Realy Till's ram was
+  out of reach (22 times).
+- All 11 shots that arrived after the attack were cases where the opponent staggered the boss and the attack came earlier.
+- The 1P agent was not hit in these matches either, so it is not known whether the opponent gets hit more often.
+
+**Tests: the flames of Realy Till and the priority (simulator; not checked in MAME)**
+
+69 scenes in which Realy Till (2P) sent a boss were cut from the records of 12/25. The boss was made to always use the flames, and the recorded human
+input played the opponent. "Error" is the time at which the extra attacks fall to the opponent's height minus the frame aimed at (32), as if they did
+not stop on the way. "Shots" include those timed to the opponent's formations.
+
+| The opponent cannot stagger the boss | flames | shots | error within 4 | error within 10 | median size of the error |
+|---|---|---|---|---|---|
+| previous version | 42 | 24 | 2 | 7 | 17.5 |
+| this version | 41 | 24 | 7 | 13 | 8.5 |
+
+- Most of the 17 flames without a shot were during a fever or an orb.
+- With staggers (the normal rules), the opponent staggered the boss in 18 of 42 flames. The attack then starts too soon to be matched.
+- In 69 scenes where every formation of the opponent was made formation 12, 56 shots were timed to it without the boss charge, and 57 with it.
+- With `--boss-charge-fever`, 18 shots were within 10 frames, but the total number of attacks dropped by about 9%.
+- In 20 normal matches (50 minutes; Realy Till, Memory and Yan), compared with the previous version: all attacks 108.7 -> 109.3 per minute (within the
+  noise), hits 0 -> 0, bombs 4 -> 6.
+
+## Tinker & Linker: destroy reverse attacks below the bottom edge with the charge shot (`tss_reverse_shot.py`, rewritten 2026-12-26)
+
+This works only when our character is Tinker & Linker (character 6). An extra attack that appears beyond the top or bottom edge of our field is
+the straight type, which needs **half the travel frames (double speed)** (`docs/06_tinker_linker.md`, chapter 5). So we hit a reverse attack with
+a level-1 charge shot (which goes in one of 8 directions) after it passes the bottom edge of our field (Y = `$5000`) and before it disappears
+(Y = `$3800`), and send a fast extra attack. Level 1 does not lower the gauge maximum.
+
+**No look-ahead is used.** All movements of reverse attacks (parabola, diagonal, vertical drop) are formulas, so we compute when a reverse attack
+crosses the bottom edge and the X there, and only check when and where the box of the charge shot meets it.
+
+- **Not aimed at**: reverse attacks that disappear beyond the side of the screen (X ≥ `$E800`) before the bottom edge, that disappear before the
+  charge shot hits, or that are on the opponent's side and cannot be destroyed. We do not charge for them either.
+- **When it charges**: only if the charge (57 frames) can be ready in time for a reverse attack and our hands are free: no shots of the plan are
+  left, the next shot is at least 64 frames away, there are no zako, we wait for the chain to take the zako that are left, or the perfect of the
+  formation is already lost. If nothing is left to aim at meanwhile, it goes back to normal shooting at once.
+- **When it moves**: outside a plan, it goes to the bottom row. From there, sideways and downward diagonal shots also reach below the edge.
+- **When it releases**: if a release now first hits below the bottom edge in some direction, it releases there. It does not release in a direction
+  that hits above the edge first.
+- **When it discards**: just before level 2, before the next shot of the plan, or when nothing is left to aim at. During a plan, it releases in a
+  direction without zako.
+- **Check to keep the perfect**: assuming the zako move on at their current speed, it estimates whether the charge shot, or the normal shot
+  fired when A is pressed, would hit them (a rough estimate).
+
+**Priority**: our own orb, the charges for formation 12 and others, the charge for our boss's attack, and the moves for a boss attack come first.
+When one of them releases a charge shot, a direction that hits a reverse attack below the edge, or else one without zako, is chosen as well.
+
+`--no-reverse-shot` turns it off. The log lines start with `[reverse-shot]`. At the end of a match, `[agent] reverse shot: {...}` gives the counts
+(`reverses`: reverse attacks that came, `below`: those that crossed the bottom edge, `aimed`: aimed shots, `fast` / `slow`: extra attacks sent by
+destroying reverse attacks beyond the top or bottom edge / inside our field, normal shots included, `dumped`: discarded charges, `ms_sum`: total
+time used).
+
+**Tests** (simulator. 2P is Tinker & Linker, 1P is Realy Till. The same 24 cases (12 starts x 2 random seeds), 6000 frames each)
+
+| Per minute | off | on | difference (± standard error) |
+|---|---|---|---|
+| fast extra attacks | 0.4 | 1.2 | +0.8 ± 0.2 |
+| all extra attacks sent by destroying reverse attacks | 9.7 | 10.2 | +0.5 ± 1.1 |
+| all attacks sent | 98.4 | 96.6 | −1.7 ± 4.0 |
+
+- The difference in perfects was −0.2 ± 0.3 per minute. 2P was never hit in either case, and used 8 bombs (off) and 5 bombs (on).
+- Of 365 reverse attacks that crossed the bottom edge, 30 aimed shots could be fired. Most of the others came when the charge could not be ready in
+  time, between the shots of a plan, during another charge, or while shooting the opponent's boss.
+- This part uses 0.02 ms per frame on average (0.15 ms in the previous version with look-aheads) and 10 ms at most (41 ms before).
+- A version that charged whenever our hands were free spent much time charging and fired fewer normal shots, so it is not used.
+- Not tested in MAME.
 
 ## Settings (perfect/charge_ex.json)
 

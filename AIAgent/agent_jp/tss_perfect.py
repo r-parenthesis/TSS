@@ -18,6 +18,7 @@ Twinkle Star Sprites  編隊のパーフェクトを探す（tss_sim.py のシ�
     python3 tss_perfect.py --rom twinspri.zip --bios neogeo.zip --record rec/xxx.tssrec --script 0 --dir 0
 """
 import argparse
+import functools
 import struct
 import sys
 from typing import List, Optional, Tuple
@@ -32,6 +33,35 @@ P2F = 0x3400            # 2P のフィールドの物体（RAM $100000 からの
 S2 = 0xD000             # 2P 側の値（$10D000〜）
 GROUPS2 = 0xDD00        # 2P の編隊の組の枠（$4D00(a4)、$20 × 4）
 ZAKO_KINDS = (1, 2, 3)   # 1 ザコ / 2 泡ザコ / 3 オーブ（オーブも編隊の 1 匹として数えられる）
+
+# 編隊ザコのいる枠を、30 個の物体を 1 つずつ調べずに求める（先読みの途中で毎フレーム呼ぶため。2026-12-26）
+_TAB_USED = bytes([0] + [1] * 255)                             # 物体の +$28（0 でなければ使っている枠）→ 0 / 1
+_TAB_ZAKO = bytes(int(k in ZAKO_KINDS) for k in range(256))    # 物体の +$7B（種類）→ 編隊ザコなら 1
+
+
+def zako_mask(m, base):
+    """2P のフィールドの編隊ザコがいる枠を表す整数（枠 k にいれば、下から k 番目のバイトが 1。1 匹もいなければ 0）。
+    m の base 番目から、2P のフィールドの物体（$100 バイト × 30 個）が並んでいること（RAM の 64KB なら base = P2F）"""
+    end = base + 30 * 0x100
+    return (int.from_bytes(m[base + 0x28:end:0x100].translate(_TAB_USED), "little")
+            & int.from_bytes(m[base + 0x7B:end:0x100].translate(_TAB_ZAKO), "little"))
+
+
+@functools.lru_cache(maxsize=1024)
+def mask_slots(mask):
+    """zako_mask の値が表す枠の番号（小さい順）"""
+    return tuple(k for k in range(30) if mask >> 8 * k & 1)
+
+
+def run_quiet(sim, ram, regs, n, p2_input, p1_input=None):
+    """記録（1 フレームごとの物体の一覧と箱）を作らない先読み。途中の局面を p2_input の関数の中で調べ、戻り値の一覧を使わない
+    ときに使う（記録を作らないぶん速い。2026-12-26）"""
+    keep, sim.record_boxes = sim.record_boxes, False
+    try:
+        sim.predict_run(ram, regs, n, kinds=(), p2_input=p2_input, p1_input=p1_input)
+    finally:
+        sim.record_boxes = keep
+
 
 # 編隊の始まりを、実機と同じにする（2026-12-04）。
 # 実機では、ゲームが次の編隊を選ぶと台本の状態 $x50A を 2 にし、次のフレームで台本を読み込む（$02AF42）。読み込んだフレームの
@@ -159,11 +189,10 @@ class Env:
     def zako(ram: bytes):
         """2P のフィールドのザコ [(slot, x, y, hp, bubble)]"""
         out = []
-        for i in range(30):
+        for i in mask_slots(zako_mask(ram, P2F)):
             o = P2F + i * 0x100
-            if ram[o + 0x28] and ram[o + 0x7B] in ZAKO_KINDS:
-                y, x = struct.unpack(">HH", ram[o:o + 4])
-                out.append((i, x, y, ram[o + 0x90], ram[o + 0x7C]))
+            y, x = struct.unpack_from(">HH", ram, o)
+            out.append((i, x, y, ram[o + 0x90], ram[o + 0x7C]))
         return out
 
     @staticmethod
@@ -958,12 +987,10 @@ class TimedController(PlanController):
 
     def _flight(self, py, zy, vy):
         """今撃ったショットがザコに届くまでのフレーム数（届かなければ None）"""
-        for k in range(1, 60):
-            sy = py + SHOT_VY * k
-            zk = zy + vy * k
-            if sy >= zk - 0x400:
-                return k if zk > py + 0x400 else None
-        return None
+        # k フレーム後に届く: py + SHOT_VY * k >= zy + vy * k - 0x400、つまり a * k >= b。これを満たす最小の k（1〜59）
+        a, b = SHOT_VY - vy, zy - 0x400 - py
+        k = 1 if a >= b else -(-b // a) if a > 0 else 60
+        return k if k < 60 and zy + vy * k > py + 0x400 else None
 
     def __call__(self, _t):
         self.frame += 1

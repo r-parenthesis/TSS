@@ -29,8 +29,11 @@ Collecting match records (--record DIR; format and reading in tss_record.py):
     ($10C007 / $10D007), life ($10C014 / $10D014; 40 at round start, lose at 0), etc. can be extracted later.
     With --record, the console log is also written to agent_log_<date>_<time>.txt in the same folder (turned off by --no-log-file).
 
---workers N: run the lookahead of the 9 candidates in N processes in parallel. With one, one run takes 40-100 ms,
-    which does not fit in one frame (about 17 ms). Use about the number of CPU cores - 1 (max 9).
+--workers N: share the evaluation of the candidate moves (24-frame lookaheads) among N processes, the agent itself included (tss_score_pool.py).
+    The chosen moves are the same; the evaluation takes about 1/1.6 of the time with 2 and about 1/2.1 with 3. More than 4 makes little difference.
+
+Thinking ahead (turned off by --no-ahead): in the idle time after sending a reply, the decision for the next state predicted by the lookahead
+    is already made, so that the reply to the next state can be sent at once (class Ahead).
 
 Protocol (one line at a time, newline separated, numbers in decimal):
     MAME -> Python
@@ -87,6 +90,7 @@ import select
 import tss_speeds as SPD
 import tss_attack_formula as AF
 import socket
+import struct
 import sys
 import time
 from dataclasses import dataclass, field
@@ -221,6 +225,47 @@ def parse_state(lines: List[str]) -> State:
                 st.boss.dx, st.boss.dy = o.dx, o.dy
                 break
     return st
+
+
+def state_from_ram(ram: bytes, regs, frame: int, ticks: Optional[int], hitbox, prev: Optional[State] = None) -> State:
+    """Build the same state as read_state in the Lua script from the RAM (as seen from the 2P side). Used to think about the next state
+    predicted by the lookahead (Ahead). hitbox(address): hitbox of a picture (hitbox of the lookahead). prev: the state before it (the
+    movement of boss-related objects is the difference between the two positions)"""
+    v = 0xD000
+    u16 = lambda a: ram[a] << 8 | ram[a + 1]
+    st = State(frame, u16(0x5902), u16(0x5900), ram[0x5978] != 0,
+               sum(1 for a in range(0x5B00, 0x5F00, 0x100) if ram[a + 0x28] and ram[a + 0x68]),
+               u16(v + 0x88), u16(v + 0x8A), ram[v + 0x84] != 0, ram[v + 0x21], ram[v + 0x30] != 0, ram[v + 0x31] != 0,
+               None, ram[v + 0x288], u16(v + 0x28C), u16(v + 0x28E), ram, ticks, regs)
+    old = {o.slot: o for o in prev.objects if 20 <= o.kind <= 23} if prev is not None else {}
+    for slot in range(30):
+        a = 0x3400 + slot * 0x100
+        if not ram[a + 0x28]:
+            continue
+        kind, hp = ram[a + 0x7B], ram[a + 0x90]
+        y, x = _S4H.unpack_from(ram, a)[:2]
+        dx = dy = heading = dtimer = 0
+        if 1 <= kind <= 3 or 9 <= kind <= 12:
+            dx, dy = _S2h.unpack_from(ram, a + 0x68)
+        elif 20 <= kind <= 23:
+            o = old.get(slot)
+            if o is not None and o.kind == kind:
+                dx, dy = ((x - o.x + 0x8000) & 0xFFFF) - 0x8000, ((y - o.y + 0x8000) & 0xFFFF) - 0x8000
+        elif kind == 5:
+            heading, dtimer = u16(a + 0xD4), u16(a + 0x6C)
+            r = heading * 2 * math.pi / 0x8000
+            dx, dy = math.floor(st.death_speed * math.cos(r) + 0.5), math.floor(st.death_speed * math.sin(r) + 0.5)
+        if kind == 20 and st.boss is None:
+            st.boss = Boss(x, y, hp, ram[a + 0x40], dx, dy)
+        st.objects.append(Obj(kind, x, y, dx, dy, hp, ram[a + 0x96] != 0, hitbox(0x100000 + a), heading, dtimer, slot))
+    c = 0x5300
+    if ram[c + 0x28]:
+        dy, dx = _S2h.unpack_from(ram, c + 0x0C)
+        st.coin = Coin(u16(c + 2), u16(c), dx, dy, ram[c + 0x40], ram[c + 0x65], ram[c + 0x63], ram[c + 0x62])
+    return st
+
+
+_S4H, _S2h = struct.Struct(">4H"), struct.Struct(">2h")
 
 
 # ---------------------------------------------------------------------------
@@ -532,7 +577,9 @@ HIT_STATES_REAL = True
 PERFECT = None           # formation perfect plans (tss_perfect_play.PerfectPlayer). Loaded with --perfect in main()
 CHARGE = None            # extra attacks with a charged shot (tss_charge.ChargeEX). Made in main() (off with --no-charge-ex)
 ORB_CHARGE = None        # hold a level-1 charge in orb formations and detonate the orb with it (tss_orb_charge.OrbCharge). Made in main() (off with --no-orb-charge)
+BOSS_CHARGE = None       # time level-2 charged extra attacks to the attack of the boss we sent (tss_boss_charge.BossCharge). Made in main() (--no-boss-charge turns it off)
 BOSS_LURE = None         # lure returned reverse attacks into zako blasts to send a boss attack (tss_boss_lure.BossLure). Made in main() (off with --no-boss-lure)
+REVERSE_SHOT = None      # Tinker & Linker's charge shot destroys reverse attacks and sends extra attacks (tss_reverse_shot.ReverseShot). Made in main() (--no-reverse-shot turns it off)
 ZAKO_CLEAR = None        # shooting down the remaining zako (tss_zako_paths.ZakoClear). main() loads the path table (off with --no-zako-clear)
 
 
@@ -720,8 +767,8 @@ def score_candidate(sim, ram: bytes, regs, inputs, kinds, margin, safe_gap, me_b
     return first_hit, min_gap, bomb_gain, wasted, coin_dist, value, real_hit, room
 
 
-# Evaluate candidates in parallel in separate processes (created with --workers in main()).
-# The 9 lookaheads in one process take 40-100 ms each time and do not fit in one frame (about 17 ms).
+# The older way of evaluating the candidates (score_candidate) in separate processes. Used by --workers with the learned value (--value),
+# unicorn or --no-c-score. Otherwise --workers shares the C evaluation (score_plans) among processes (tss_score_pool.py; 2026-12-26)
 EVAL_POOL = None
 _W_SIM = None
 VALUE_NET = None         # trained state evaluation (tss_learn.ValueNet). Loaded with --value in main()
@@ -730,11 +777,12 @@ VALUE_NET = None         # trained state evaluation (tss_learn.ValueNet). Loaded
 # skip display processing in the lookahead (tss_fastsim) (disable with --no-skip-display)
 SKIP_DISPLAY = True
 SIM_HLE = True           # fast-forward uneventful loop iterations in C during lookahead (disable with --no-hle; fastsim_src/fs_hle.c)
+SIM_DEC = True           # in lookaheads, run the 68000 instructions from a table decoded beforehand (--no-dec turns it off; fastsim_src/fs_dec.c, 2026-12-26)
 
 # Evaluate candidates inside C (score_plans of tss_fastsim; disable with --no-c-score; 2026-12-08).
 # Same results as score_candidate, and faster because the record is not turned into Python values. For moves that change
 # direction midway, the shared start is run only once.
-# With the learned value (--value), separate processes (--workers) or unicorn, score_candidate is used as before
+# With the learned value (--value) or unicorn, score_candidate is used as before
 C_SCORE = True
 # Time limit for evaluating candidates in one decision (milliseconds; --eval-budget; 0 = no limit; 2026-12-08).
 # After the limit, the remaining candidates are not evaluated (order: the move being continued, the move toward the
@@ -757,7 +805,7 @@ def new_game_sim(rom, bios, kind: str = "auto"):
     if kind in ("auto", "fast"):
         try:
             from tss_fastsim import FastSim
-            return FastSim(rom, bios, skip_display=SKIP_DISPLAY, hle=SIM_HLE)
+            return FastSim(rom, bios, skip_display=SKIP_DISPLAY, hle=SIM_HLE, dec=SIM_DEC)
         except ImportError:
             if kind == "fast":
                 raise
@@ -776,10 +824,10 @@ _W_RAM = (None, None)        # (number, RAM)
 
 
 def _worker_init(script_dir, rom, bios, value_path=None, sim_kind="auto", shm_name=None, stop_on_hit=True,
-                 skip_display=True):
-    global _W_SIM, VALUE_NET, _W_SHM, STOP_ON_HIT, SKIP_DISPLAY
+                 skip_display=True, hle=True, dec=True):
+    global _W_SIM, VALUE_NET, _W_SHM, STOP_ON_HIT, SKIP_DISPLAY, SIM_HLE, SIM_DEC
     STOP_ON_HIT = stop_on_hit
-    SKIP_DISPLAY = skip_display
+    SKIP_DISPLAY, SIM_HLE, SIM_DEC = skip_display, hle, dec
     if script_dir not in sys.path:
         sys.path.insert(0, script_dir)
     _W_SIM = new_game_sim(rom, bios, sim_kind)
@@ -828,8 +876,7 @@ class Agent:
     """
     H = 24               # how many frames ahead to look. Fast attacks (e.g. attack zako accelerating in from the sides) may need escaping
                          # from 20 or more frames ahead (confirmed in records: with 12 it was too late when noticed)
-    REPLAN = 3           # how often (frames) to choose again (the 9 lookaheads take about 100-200 ms in one process.
-                         # Parallelize with --workers. Frames that miss the deadline keep the previous input)
+    REPLAN = 3           # how often (frames) to choose again (the 9 lookaheads take about 1-3 ms with tss_fastsim)
     # Stretch the replan interval when safe (2026-12-03; fewer lookaheads, smaller reply delay):
     # if the previously chosen move keeps boxes apart for H frames (gap SAFE_GAP or more) and never really hits,
     # choose again every REPLAN_SAFE frames (every REPLAN_MID frames if the gap is REPLAN_MID_GAP or more). But when a new dangerous object (not zako: reaper, sent attack, boss and its bullets, bubble, orb)
@@ -2636,6 +2683,145 @@ def tee_console(directory):
     return path
 
 
+# Thinking ahead (Ahead; turned off by --no-ahead; 2026-12-26)
+AHEAD = False
+
+
+def _ahead_fields():
+    """The places in RAM compared between the state built ahead and the state that arrived: (list of start addresses, struct that takes
+    them all out at once). Not compared: fields used only for drawing (the lookahead skips the drawing code, so they stay old in the
+    built state; tss_fastsim.SKIP_DISPLAY) and the 1P player, shots and charge gauge (the buttons 1P will press are unknown; see Ahead)"""
+    m = bytearray(RAM_SIZE)
+    # Objects of the 1P field, all objects of the 2P side, values of both sides (random numbers, game clock, stop flags, etc.), 2P buttons
+    for a, b in ((0x0000, 0x2000), (0x3400, 0x6800), (0xB910, 0xBB70), (0xBB74, 0xBC00), (0xC000, 0xE000), (0xFD9C, 0xFD9D)):
+        m[a:b] = b"\1" * (b - a)
+    for o in (*range(0x0000, 0x2000, 0x100), *range(0x3400, 0x6800, 0x100)):
+        for a, b in ((0x14, 0x18), (0x22, 0x26), (0x30, 0x36)):                             # drawing fields of an object
+            m[o + a:o + b] = bytes(b - a)
+    for v in (0xC000, 0xD000):
+        for a, b in ((0x15, 0x16), (0x22, 0x23), (0x25, 0x26), (0x2C, 0x30), (0x60, 0x74)):   # drawing fields of life, score, etc.
+            m[v + a:v + b] = bytes(b - a)
+    for a, b in ((0xC080, 0xC0A8), (0xC0C2, 0xC0C4)):                                       # charge gauge and buttons of 1P
+        m[a:b] = bytes(b - a)
+    starts, fmt, a = [], ">", 0
+    while a < RAM_SIZE:                         # for each continuous part: compare (s) or skip (x)
+        b = m.find(1 - m[a], a)
+        b = RAM_SIZE if b < 0 else b
+        fmt += f"{b - a}{'s' if m[a] else 'x'}"
+        if m[a]:
+            starts.append(a)
+        a = b
+    return starts, struct.Struct(fmt)
+
+
+class Ahead:
+    """Thinking ahead: after sending a reply, Python only waited until the next state arrived (about 16 ms, while MAME runs the next frame).
+    In that time, build the state one frame ahead with the lookahead and the input just sent (make), and make the usual decision (think in
+    serve) for it. When the next state arrives, check that it is the same as the built one (check); if so, reply at once with the prepared
+    input. If not, think again with the state that arrived. The state being thought about is the same, so the chosen moves do not change;
+    only the reply gets earlier.
+
+    The buttons 1P (the opponent) will press are unknown, so the lookahead assumes that 1P keeps holding the current ones. In frames where 1P
+    changes the buttons, the 1P player, shots and charge gauge are one frame old, but the 2P field is the same, so the decision is used.
+    When other values differ too (1P used a bomb, the random numbers shifted, the reply was late and the game went on with another input,
+    etc.), it is not used (52 of 56,247 states in the three records of 2026-12-26)"""
+
+    STARTS, FIELDS = _ahead_fields()
+    HOLD, HOLD_MAX = 4, 240       # after a difference, do not think ahead for this many decisions; doubled each time it differs again
+    GOOD = 60                     # after this many matches in a row, set the pause back to HOLD
+
+    def __init__(self, sim):
+        self.sim = sim
+        self.st = None            # the state built ahead (thinking is finished; waiting for the next state)
+        self.val = ()             # the parts of its RAM that are compared with the state that arrives (FIELDS)
+        self.out = (0, None)      # the input chosen for it, and the input expected for the frame after it
+        self.clock = None         # the clock of the agent before thinking (restored after a difference)
+        self.hold = self.row = self.good = 0
+        self.hold_tick = None
+        self.same = self.differ = self.late = self.errors = 0
+        self.ms = self.ms_max = 0.0
+        self.where = {}           # number of differences for each kind of address
+
+    @staticmethod
+    def _tick(ram) -> int:
+        return ram[0xBB0A] << 8 | ram[0xBB0B]
+
+    def _usable(self, ram, regs) -> bool:
+        """Whether this is a state in a round (2P is controlled as a human player, both have life left, 2P is not stunned) where the game
+        is waiting for the next frame"""
+        return (FRAME_WAIT_PC[0] <= regs[17] <= FRAME_WAIT_PC[1] and ram[0x5928] != 0 and ram[0x597A] == 1 and ram[0x2528] != 0
+                and ram[0xD014] != 0 and ram[0xC014] != 0 and ram[0x5940] != STUN_STATE and self._tick(ram) < LOGIC_CAP - 1)
+
+    def make(self, st: State, bits: int, side: int = 2) -> Optional[State]:
+        """The state one frame ahead with the reply bits. None when not thinking ahead (outside a round, during a pause, etc.).
+        side: the side being controlled"""
+        self.st = None
+        ram, regs = st.ram, st.regs
+        if ram is None or regs is None or not self._usable(ram, regs):
+            return None
+        if self.hold > 0:
+            if self._tick(ram) != self.hold_tick:     # do not count while the game stands still (practice menu, etc.)
+                self.hold -= 1
+                self.hold_tick = self._tick(ram)
+            return None
+        sim = self.sim
+        por, sim.p2_or = sim.p2_or, 0                 # use the input as sent (the A added for a charge is already in the reply)
+        try:
+            if side == 1:
+                # 1P side: running the swapped view would change the order in which random numbers are drawn (the game handles 1P first),
+                # so run it in the original order
+                raw = swap_ram(ram)
+                n = len(sim.predict_run(raw, swap_regs(regs), 1, kinds=(), p2_input=raw[0xFD9C], p1_input=bits))
+            else:
+                n = len(sim.predict_run(ram, regs, 1, kinds=(), p2_input=bits, p1_input=ram[0xFD96]))
+        finally:
+            sim.p2_or = por
+        r = tuple(sim.core.get_regs())
+        m = bytes(sim.u.mem_read(0x100000, RAM_SIZE))
+        if side == 1:
+            r, m = swap_regs(r), swap_ram(m)
+            sim.u.mem_write(0x100000, m)              # hitbox below looks at the objects in the memory of the lookahead
+        if n != 1 or not self._usable(m, r):
+            return None
+        ticks = None if st.ticks is None else st.ticks + ((self._tick(m) - self._tick(ram)) & 0xFFFF)
+        self.val = self.FIELDS.unpack(m)
+        self.st = state_from_ram(m, r, st.frame + 1, ticks, sim.hitbox, st)
+        return self.st
+
+    def check(self, st: State) -> str:
+        """Whether the state that arrived is the same as the built one: "same" / "differ" / "mid" (in the middle of the game's logic:
+        keep the previous input and wait a little longer)"""
+        ram, regs, nx = st.ram, st.regs, self.st
+        if ram is not None and regs is not None and ram[0x5928] and not FRAME_WAIT_PC[0] <= regs[17] <= FRAME_WAIT_PC[1]:
+            return "mid"
+        self.st = None
+        v = None if ram is None or regs is None or st.ticks != nx.ticks else self.FIELDS.unpack(ram)
+        if v == self.val:
+            self.same += 1
+            self.good += 1
+            if self.good >= self.GOOD:
+                self.row = 0
+            return "same"
+        self.differ += 1
+        self.row, self.good = self.row + 1, 0
+        self.hold = min(self.HOLD << min(self.row - 1, 10), self.HOLD_MAX)
+        k = "time"                                                   # address of the first difference (for the log)
+        for a, x, y in zip(self.STARTS, v or (), self.val):
+            if x != y:
+                a += next(i for i in range(len(x)) if x[i] != y[i])
+                k = f"$10{a & 0xFF00:04X}+{a & 0xFF:02X}" if a < 0x6800 else f"$10{a:04X}"
+                break
+        self.where[k] = self.where.get(k, 0) + 1
+        return "differ"
+
+    def summary(self) -> str:
+        n = self.same + self.differ
+        w = ", ".join(f"{k} x{v}" for k, v in sorted(self.where.items(), key=lambda e: -e[1])[:8])
+        return (f"ready when the state arrived {self.same}, differed from the look-ahead {self.differ}{f' ({w})' if w else ''}, "
+                f"next state came first {self.late}, errors {self.errors}; thinking {self.ms / max(1, n):.2f} ms on average, "
+                f"{self.ms_max:.1f} ms at most")
+
+
 class SockConn:
     """Reads and writes the socket to MAME (same interface as tss_pipe.PipeConn). Receives everything that has arrived at once and hands it out by line or byte count.
     Previously readline of makefile(buffering=0) was used, which made one receive call per byte (about 1,200 per frame; 2026-12-23)"""
@@ -2701,6 +2887,10 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
     perfect = PERFECT
     charge = CHARGE
     orbc = ORB_CHARGE
+    bossc = BOSS_CHARGE
+    bossc_err = 0
+    revs = REVERSE_SHOT
+    revs_err = 0
     blure = BOSS_LURE
     attach_perfect(agent, perfect)
     seq = None
@@ -2722,6 +2912,12 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
     else:
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            # Widen the room for data not read yet to more than 3 states (so that MAME does not have to wait while sending when the next
+            # state arrives during the thinking ahead)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 0x40000)
+        except OSError:
+            pass
         srv.bind((host, port))
         srv.listen(1)
         print(f"[agent] listening on {host}:{port}", file=sys.stderr)
@@ -2745,6 +2941,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
         last_lc = None
         still = last_bits = 0
         nodecide = False
+        ahead = Ahead(GAME_SIM) if AHEAD else None
 
         def open_rec():
             from tss_record import RecordWriter, new_path
@@ -2757,6 +2954,224 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
             # with side = 1 too, the swapped view (2P's form) is recorded. Swapping twice gives the original (tss_side.swap_ram)
             return RecordWriter(path, {"mode": mode, "p1_cpu": p1_cpu, "start": time.strftime("%Y-%m-%d %H:%M:%S"),
                                        "agent": type(agent).__name__, "side": side})
+
+        def think(st: State, early: bool = False):
+            """Watching (formations, hits, sent attacks) and decision of one frame. Puts the 2P input into bits and returns the input expected
+            for the next frame (attached to the reply; None: same as bits). early: thinking ahead (Ahead), i.e. after sending the reply,
+            thinking about the next state predicted by the lookahead"""
+            nonlocal bits, skipped, decided, errors, mid_skips, orbc_err, blure_err, bossc_err, revs_err, still, last_lc, last_bits
+            ram = st.ram
+            if seq is not None and ram is not None:
+                try:
+                    seq_update(seq, ram, st.frame)
+                except Exception:
+                    pass
+            try:
+                # count hits (every frame; whether a plan is running is the state before thinking about this frame)
+                agent.track_hurt(st, perfect is not None and getattr(perfect, "active", None) is not None)
+            except Exception:
+                pass
+            try:
+                agent.observe(st)             # appearance and launch of sent attacks (every frame, also while running plans)
+            except Exception:
+                pass
+            hint = None        # input expected in the next frame (sent with the reply; None: the same as now)
+            if mode == "record":
+                bits = 0
+            elif nodecide:
+                # no lookahead. Only run processing that does not control 2P, such as practice (spawning formations on the 1P side)
+                try:
+                    if perfect is not None and type(perfect).__name__ == "Practice1P":
+                        perfect.step(st)
+                except Exception:
+                    pass
+                bits = 0
+            elif STUN_MASH and ram is not None and ram[0x5940] == STUN_STATE:
+                # stunned: no usual lookahead; just mash below (while stunned, the player cannot move or bomb).
+                # the plan side is called every frame so as not to miss formation starts etc. (its returned input is not used)
+                try:
+                    if perfect is not None:
+                        perfect.step(st)
+                    _survey_note(perfect, st, "stun", agent)
+                except Exception:
+                    pass
+            elif (MID_LOGIC_SKIP and st.regs is not None and ram is not None and ram[0x5928]
+                  and not (FRAME_WAIT_PC[0] <= st.regs[17] <= FRAME_WAIT_PC[1])):
+                mid_skips += 1        # a state in the middle of the game's logic: keep the previous input (MID_LOGIC_SKIP)
+                if perfect is not None and hasattr(perfect, "latch_menu_c") and perfect.latch_menu_c(ram):
+                    try:
+                        pb = perfect.step(st)        # practice-menu C frame: re-write the formation here even on a frame that is not decided
+                        if pb is not None:
+                            bits = pb
+                    except Exception:
+                        pass
+            elif not early and conn.pending():
+                skipped += 1          # the next state has already arrived: catch up with the previous input without thinking
+                if perfect is not None and hasattr(perfect, "latch_menu_c") and perfect.latch_menu_c(ram):
+                    try:
+                        pb = perfect.step(st)        # practice-menu C frame: re-write the formation here even on a frame that is not decided
+                        if pb is not None:
+                            bits = pb
+                    except Exception:
+                        pass
+            else:
+                # If returned reverse attacks can be lured into zako blasts to send a boss attack, do that (before charge shots and plans)
+                lb = None
+                if blure is not None:
+                    try:
+                        lb = blure.step(st, agent, perfect, charge, orbc)
+                    except Exception:
+                        blure._drop()
+                        blure_err += 1
+                        if blure_err == 1 or blure_err % 100 == 0:
+                            import traceback
+                            print(f"[boss-lure] ERROR at frame {st.frame} (#{blure_err}):\n{traceback.format_exc()}",
+                                  file=sys.stderr, flush=True)
+                # if the thinking code raises an exception, keep going (so the record is not interrupted). Exceptions are shown the 1st time and every 100th
+                try:
+                    if lb is None and charge is not None:
+                        # charged shot: decide when to start charging / release, and set agent.charge_fire (before the plans; no plan starts while charging)
+                        try:
+                            charge.update(st, agent, perfect)
+                        except Exception:
+                            agent.charge_fire = None
+                            charge.errors += 1
+                            if charge.errors == 1 or charge.errors % 100 == 0:
+                                import traceback
+                                print(f"[charge] ERROR at frame {st.frame} (#{charge.errors}):\n{traceback.format_exc()}",
+                                      file=sys.stderr, flush=True)
+                        if perfect is not None:
+                            perfect.charge_hold = charge.busy()
+                    if lb is None and orbc is not None:
+                        # orb formation: hold a level-1 charge and release it when it can detonate the orb (after ChargeEX, before the plan)
+                        try:
+                            orbc.update(st, agent, perfect, charge)
+                        except Exception:
+                            orbc.want = None
+                            agent.charge_fire = None if charge is None or not charge.busy() else agent.charge_fire
+                            orbc_err += 1
+                            if orbc_err == 1 or orbc_err % 100 == 0:
+                                import traceback
+                                print(f"[orb-charge] ERROR at frame {st.frame} (#{orbc_err}):\n{traceback.format_exc()}",
+                                      file=sys.stderr, flush=True)
+                    if bossc is not None:
+                        # charging for our boss's attack (after ChargeEX and OrbCharge, before the plan)
+                        try:
+                            if perfect is not None and charge is None:
+                                perfect.charge_hold = False
+                            if lb is None:
+                                bossc.update(st, agent, perfect, charge, orbc)
+                            else:
+                                bossc.interrupted()
+                        except Exception:
+                            bossc.interrupted()
+                            bossc_err += 1
+                            if bossc_err == 1 or bossc_err % 100 == 0:
+                                import traceback
+                                print(f"[boss-charge] ERROR at frame {st.frame} (#{bossc_err}):\n{traceback.format_exc()}",
+                                      file=sys.stderr, flush=True)
+                    if revs is not None:
+                        # Tinker & Linker: destroy reverse attacks with the charge shot (after the other charges, before the plan)
+                        try:
+                            if lb is None:
+                                revs.update(st, agent, perfect, (charge is not None and charge.busy())
+                                            or (orbc is not None and orbc.want is not None)
+                                            or (bossc is not None and bossc.want is not None) or agent.charge_fire is not None)
+                                revs.begin_plan(st)
+                            else:
+                                revs.interrupted()
+                        except Exception:
+                            revs.interrupted()
+                            revs_err += 1
+                            if revs_err == 1 or revs_err % 100 == 0:
+                                import traceback
+                                print(f"[reverse-shot] ERROR at frame {st.frame} (#{revs_err}):\n{traceback.format_exc()}",
+                                      file=sys.stderr, flush=True)
+                    try:
+                        pb = perfect.step(st) if perfect is not None and lb is None else None
+                    finally:
+                        if revs is not None:
+                            revs.end_plan(st)
+                    # when the game is stopped (e.g. the practice menu is open; the game logic count $10BB0A does not increase),
+                    # return at once without lookahead (lookahead in a stopped state is slow, and late replies would overflow MAME's send queue)
+                    # when the count from the Lua (st.ticks) is sent, use it (tells whether the game is stopped even after the 999.98 s cap)
+                    lc = st.ticks if st.ticks is not None else (ram[0xBB0A:0xBB0C] if ram is not None else None)
+                    # once the in-game time reaches its cap (59999 = 999.98 s) it no longer increases while the game runs: not a stop
+                    still = still + 1 if (lc is not None and lc == last_lc and lc != LOGIC_CAP_B) else 0
+                    last_lc = lc
+                    if lb is not None:
+                        bits = lb
+                        hint = lb & ~FIRE
+                        _survey_note(perfect, st, "boss-lure", agent)
+                    elif pb is not None:
+                        bits = pb
+                        _survey_note(perfect, st, "plan" if getattr(perfect, "active", None) else "perfect", agent)
+                        if NEXT_HINT and hasattr(perfect, "next_hint"):
+                            hint = _next_hint(perfect, bits)
+                        if orbc is not None:
+                            # after the plan's last shot, hold A and charge (release when the plan fires next)
+                            bits = orbc.filter(bits, True)
+                            if hint is not None and orbc.want is not None:
+                                hint = (hint & ~FIRE) | (bits & FIRE)
+                    elif still >= 3:              # not slowdown (1-2 frames) but stopped (e.g. menu open)
+                        bits = 0                  # press nothing (the practice menu also responds to 2P's buttons, so do not keep them pressed)
+                    else:
+                        agent.goal = perfect.prep_goal(st) if hasattr(perfect, "prep_goal") else None
+                        if ZAKO_CLEAR is not None:
+                            cg = agent.clear_goal(st, perfect)   # clear the remaining zako (before the next formation's waiting position)
+                            if cg is not None:
+                                agent.goal = cg
+                        if orbc is not None:
+                            og = orbc.goal_for(st)      # a position where the charged shot detonates the orb (before clearing / waiting positions)
+                            if og is not None:
+                                agent.goal = og
+                        if revs is not None:
+                            rg = revs.goal_for(st, agent.goal)      # a place from which a reverse attack below the bottom edge can be hit
+                            if rg is not None:
+                                agent.goal = rg
+                        g0 = agent.goal
+                        bits = agent.decide(st)
+                        if getattr(perfect, "survey", None) is not None:
+                            _survey_note(perfect, st, _survey_cat(agent, perfect, st, g0, bits), agent)
+                        if NEXT_HINT and hasattr(agent, "next_hint"):
+                            hint = _next_hint(agent, bits)
+                        if agent.charge_fire is not None:
+                            # charged shot: keep A pressed / release it (the normal fire pattern is not used)
+                            bits = (bits & ~FIRE) | agent.fire_at(1)
+                            if hint is not None:
+                                hint = (hint & ~FIRE) | (FIRE if agent.charge_fire == "hold" else 0)
+                        if orbc is not None:
+                            bits = orbc.filter(bits, False)   # the plan ended this frame: keep the hold from the plan
+                            if hint is not None and orbc.want is not None:
+                                hint = (hint & ~FIRE) | (bits & FIRE)
+                    if bossc is not None:
+                        bits = bossc.filter(bits, pb is not None)
+                        if hint is not None and bossc.want is not None:
+                            hint = (hint & ~FIRE) | (bits & FIRE)
+                    if revs is not None:
+                        b0 = bits
+                        bits = revs.filter(st, bits, pb is not None)
+                        if bossc is not None:
+                            bossc.last_fire = bool(bits & FIRE)
+                        if hint is not None and (revs.want is not None or bits != b0):
+                            hint = (hint & ~FIRE) | (bits & FIRE)
+                    last_bits = bits
+                except Exception:
+                    errors += 1
+                    if errors == 1 or errors % 100 == 0:
+                        import traceback
+                        print(f"[agent] ERROR at frame {st.frame} (#{errors}, continuing):\n{traceback.format_exc()}",
+                              file=sys.stderr, flush=True)
+                    bits = 0
+                decided += 1
+            if (STUN_MASH and mode != "record" and not nodecide and ram is not None
+                    and ram[0x5940] == STUN_STATE):
+                # stunned: only mash (alternate press/release even across frames skipped due to delay)
+                bits = STUN_PATTERN[0] if last_bits != STUN_PATTERN[0] else STUN_PATTERN[1]
+                last_bits = bits
+                hint = STUN_PATTERN[1] if bits == STUN_PATTERN[0] else STUN_PATTERN[0]
+            return hint
+
         try:
             while True:
                 raw = f.readline()
@@ -2826,163 +3241,26 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                         ram = None
                     st.ram = ram
                     st.regs = regs if ram is not None and regs is not None and len(regs) == 18 else None
-                    if seq is not None and ram is not None:
-                        try:
-                            seq_update(seq, ram, st.frame)
-                        except Exception:
-                            pass
-                    try:
-                        # count hits (every frame; whether a plan is running is the state before thinking about this frame)
-                        agent.track_hurt(st, perfect is not None and getattr(perfect, "active", None) is not None)
-                    except Exception:
-                        pass
-                    try:
-                        agent.observe(st)             # appearance and launch of sent attacks (every frame, also while running plans)
-                    except Exception:
-                        pass
-                    hint = None        # input expected in the next frame (sent with the reply; None: the same as now)
-                    if mode == "record":
-                        bits = 0
-                    elif nodecide:
-                        # no lookahead. Only run processing that does not control 2P, such as practice (spawning formations on the 1P side)
-                        try:
-                            if perfect is not None and type(perfect).__name__ == "Practice1P":
-                                perfect.step(st)
-                        except Exception:
-                            pass
-                        bits = 0
-                    elif STUN_MASH and ram is not None and ram[0x5940] == STUN_STATE:
-                        # stunned: no usual lookahead; just mash below (while stunned, the player cannot move or bomb).
-                        # the plan side is called every frame so as not to miss formation starts etc. (its returned input is not used)
-                        try:
-                            if perfect is not None:
-                                perfect.step(st)
-                            _survey_note(perfect, st, "stun", agent)
-                        except Exception:
-                            pass
-                    elif (MID_LOGIC_SKIP and st.regs is not None and ram is not None and ram[0x5928]
-                          and not (FRAME_WAIT_PC[0] <= st.regs[17] <= FRAME_WAIT_PC[1])):
-                        mid_skips += 1        # a state in the middle of the game's logic: keep the previous input (MID_LOGIC_SKIP)
-                        if perfect is not None and hasattr(perfect, "latch_menu_c") and perfect.latch_menu_c(ram):
-                            try:
-                                pb = perfect.step(st)        # practice-menu C frame: re-write the formation here even on a frame that is not decided
-                                if pb is not None:
-                                    bits = pb
-                            except Exception:
-                                pass
-                    elif conn.pending():
-                        skipped += 1          # the next state has already arrived: catch up with the previous input without thinking
-                        if perfect is not None and hasattr(perfect, "latch_menu_c") and perfect.latch_menu_c(ram):
-                            try:
-                                pb = perfect.step(st)        # practice-menu C frame: re-write the formation here even on a frame that is not decided
-                                if pb is not None:
-                                    bits = pb
-                            except Exception:
-                                pass
+                    got = None
+                    if ahead is not None and ahead.st is not None:
+                        if mode == "agent" and not nodecide:
+                            got = ahead.check(st)
+                        else:
+                            ahead.st = None
+                    if got == "mid":              # in the middle of the game's logic: keep the previous input; the prepared decision is used when it ends
+                        mid_skips += 1
+                        hint = None
+                    elif got == "same":
+                        bits, hint = ahead.out
+                        ph = agent.prev_hurt_state
+                        if ph is not None:        # the frame number of the built state is smaller by the number of mid-logic states
+                            agent.prev_hurt_state = (ph[0], st.frame) + ph[2:]
                     else:
-                        # If returned reverse attacks can be lured into zako blasts to send a boss attack, do that (before charge shots and plans)
-                        lb = None
-                        if blure is not None:
-                            try:
-                                lb = blure.step(st, agent, perfect, charge, orbc)
-                            except Exception:
-                                blure._drop()
-                                blure_err += 1
-                                if blure_err == 1 or blure_err % 100 == 0:
-                                    import traceback
-                                    print(f"[boss-lure] ERROR at frame {st.frame} (#{blure_err}):\n{traceback.format_exc()}",
-                                          file=sys.stderr, flush=True)
-                        # if the thinking code raises an exception, keep going (so the record is not interrupted). Exceptions are shown the 1st time and every 100th
-                        try:
-                            if lb is None and charge is not None:
-                                # charged shot: decide when to start charging / release, and set agent.charge_fire (before the plans; no plan starts while charging)
-                                try:
-                                    charge.update(st, agent, perfect)
-                                except Exception:
-                                    agent.charge_fire = None
-                                    charge.errors += 1
-                                    if charge.errors == 1 or charge.errors % 100 == 0:
-                                        import traceback
-                                        print(f"[charge] ERROR at frame {st.frame} (#{charge.errors}):\n{traceback.format_exc()}",
-                                              file=sys.stderr, flush=True)
-                                if perfect is not None:
-                                    perfect.charge_hold = charge.busy()
-                            if lb is None and orbc is not None:
-                                # orb formation: hold a level-1 charge and release it when it can detonate the orb (after ChargeEX, before the plan)
-                                try:
-                                    orbc.update(st, agent, perfect, charge)
-                                except Exception:
-                                    orbc.want = None
-                                    agent.charge_fire = None if charge is None or not charge.busy() else agent.charge_fire
-                                    orbc_err += 1
-                                    if orbc_err == 1 or orbc_err % 100 == 0:
-                                        import traceback
-                                        print(f"[orb-charge] ERROR at frame {st.frame} (#{orbc_err}):\n{traceback.format_exc()}",
-                                              file=sys.stderr, flush=True)
-                            pb = perfect.step(st) if perfect is not None and lb is None else None
-                            # when the game is stopped (e.g. the practice menu is open; the game logic count $10BB0A does not increase),
-                            # return at once without lookahead (lookahead in a stopped state is slow, and late replies would overflow MAME's send queue)
-                            # when the count from the Lua (st.ticks) is sent, use it (tells whether the game is stopped even after the 999.98 s cap)
-                            lc = st.ticks if st.ticks is not None else (ram[0xBB0A:0xBB0C] if ram is not None else None)
-                            # once the in-game time reaches its cap (59999 = 999.98 s) it no longer increases while the game runs: not a stop
-                            still = still + 1 if (lc is not None and lc == last_lc and lc != LOGIC_CAP_B) else 0
-                            last_lc = lc
-                            if lb is not None:
-                                bits = lb
-                                hint = lb & ~FIRE
-                                _survey_note(perfect, st, "boss-lure", agent)
-                            elif pb is not None:
-                                bits = pb
-                                _survey_note(perfect, st, "plan" if getattr(perfect, "active", None) else "perfect", agent)
-                                if NEXT_HINT and hasattr(perfect, "next_hint"):
-                                    hint = _next_hint(perfect, bits)
-                                if orbc is not None:
-                                    # after the plan's last shot, hold A and charge (release when the plan fires next)
-                                    bits = orbc.filter(bits, True)
-                                    if hint is not None and orbc.want is not None:
-                                        hint = (hint & ~FIRE) | (bits & FIRE)
-                            elif still >= 3:              # not slowdown (1-2 frames) but stopped (e.g. menu open)
-                                bits = 0                  # press nothing (the practice menu also responds to 2P's buttons, so do not keep them pressed)
-                            else:
-                                agent.goal = perfect.prep_goal(st) if hasattr(perfect, "prep_goal") else None
-                                if ZAKO_CLEAR is not None:
-                                    cg = agent.clear_goal(st, perfect)   # clear the remaining zako (before the next formation's waiting position)
-                                    if cg is not None:
-                                        agent.goal = cg
-                                if orbc is not None:
-                                    og = orbc.goal_for(st)      # a position where the charged shot detonates the orb (before clearing / waiting positions)
-                                    if og is not None:
-                                        agent.goal = og
-                                g0 = agent.goal
-                                bits = agent.decide(st)
-                                if getattr(perfect, "survey", None) is not None:
-                                    _survey_note(perfect, st, _survey_cat(agent, perfect, st, g0, bits), agent)
-                                if NEXT_HINT and hasattr(agent, "next_hint"):
-                                    hint = _next_hint(agent, bits)
-                                if agent.charge_fire is not None:
-                                    # charged shot: keep A pressed / release it (the normal fire pattern is not used)
-                                    bits = (bits & ~FIRE) | agent.fire_at(1)
-                                    if hint is not None:
-                                        hint = (hint & ~FIRE) | (FIRE if agent.charge_fire == "hold" else 0)
-                                if orbc is not None:
-                                    bits = orbc.filter(bits, False)   # the plan ended this frame: keep the hold from the plan
-                                    if hint is not None and orbc.want is not None:
-                                        hint = (hint & ~FIRE) | (bits & FIRE)
+                        if got == "differ":       # think again with the state that arrived
+                            agent.logic_t, agent.logic_prev = ahead.clock
                             last_bits = bits
-                        except Exception:
-                            errors += 1
-                            if errors == 1 or errors % 100 == 0:
-                                import traceback
-                                print(f"[agent] ERROR at frame {st.frame} (#{errors}, continuing):\n{traceback.format_exc()}",
-                                      file=sys.stderr, flush=True)
-                            bits = 0
-                        decided += 1
-                    if (STUN_MASH and mode != "record" and not nodecide and ram is not None
-                            and ram[0x5940] == STUN_STATE):
-                        # stunned: only mash (alternate press/release even across frames skipped due to delay)
-                        bits = STUN_PATTERN[0] if last_bits != STUN_PATTERN[0] else STUN_PATTERN[1]
-                        last_bits = bits
-                        hint = STUN_PATTERN[1] if bits == STUN_PATTERN[0] else STUN_PATTERN[0]
+                            decided -= 1
+                        hint = think(st)
                     if perfect is not None:
                         for addr, data in perfect.pop_writes():
                             for i, v in enumerate(data):
@@ -2993,6 +3271,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                         # The third number is the input expected in the next frame (NEXT_HINT). MAME's Lua uses it instead of the
                         # previous input when the reply for the next frame does not arrive within py_timeout (older Lua ignores it)
                         f.write(b"A %d %d %d\n" % (bits, st.frame, bits if hint is None else hint))
+                    idle = not nodecide and mode == "agent"
                     nodecide = False
                     if record_dir:
                         if rec is None:
@@ -3000,10 +3279,34 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                         rec.write(st.frame, bits, st.regs, st.ram, st.ticks)
                         if rec.frames >= record_rotate:
                             rec.close(); rec = open_rec()
+                    seen = st                     # the last state the agent thought about
+                    if ahead is not None and ahead.st is not None:
+                        seen = ahead.st           # it was a mid-logic state: the prepared decision is still waiting
+                    elif ahead is not None and idle and not conn.pending():
+                        # Thinking ahead: in the idle time until the next state arrives, build the next state and make the decision for it
+                        sent, t0 = bits, time.perf_counter()
+                        try:
+                            nx = ahead.make(st, bits, side)
+                        except Exception:
+                            nx = ahead.st = None
+                            ahead.errors += 1
+                            if ahead.errors == 1 or ahead.errors % 100 == 0:
+                                import traceback
+                                print(f"[ahead] ERROR at frame {st.frame} (#{ahead.errors}):\n{traceback.format_exc()}",
+                                      file=sys.stderr, flush=True)
+                        if nx is not None:
+                            ahead.clock = agent.logic_t, agent.logic_prev
+                            agent.frame_t0 = t0
+                            hint = think(nx, True)
+                            ahead.out = bits, hint
+                            bits, seen = sent, nx
+                            t = 1000 * (time.perf_counter() - t0)
+                            ahead.ms, ahead.ms_max = ahead.ms + t, max(ahead.ms_max, t)
+                            ahead.late += conn.pending()
                     if (Agent.ENGULF_COUNT and GAME_SIM is not None and mode != "record"
                             and not conn.pending()):
                         try:
-                            agent.engulf_judge(st, GAME_SIM)      # in the spare time after the reply (counting only)
+                            agent.engulf_judge(seen, GAME_SIM)    # in the idle time after the reply (counting only)
                         except Exception:
                             pass
                     if log and st.frame % 60 == 0:
@@ -3024,10 +3327,18 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
             rec.close()
         agent.end_hurt_round()                # also report the hits of a round cut off by disconnecting
         print(f"[agent] normal play: {agent.stats}", file=sys.stderr)
+        if ahead is not None:
+            print(f"[agent] think ahead: {ahead.summary()}", file=sys.stderr)
+        if getattr(GAME_SIM, "pool", None) is not None:
+            print(f"[agent] shared evaluation: {GAME_SIM.pool.summary()}", file=sys.stderr)
         if charge is not None:
             print(f"[agent] charge attacks: {charge.summary()}", file=sys.stderr)
         if orbc is not None:
             print(f"[agent] orb charge: {orbc.summary()}", file=sys.stderr)
+        if bossc is not None:
+            print(f"[agent] boss charge: {bossc.summary()}", file=sys.stderr)
+        if revs is not None:
+            print(f"[agent] reverse shot: {revs.summary()}", file=sys.stderr)
         if blure is not None:
             print(f"[agent] boss lure: {blure.summary()}", file=sys.stderr)
         if perfect is not None and hasattr(perfect, "aim_stats"):
@@ -3038,6 +3349,8 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                   file=sys.stderr)
             if getattr(perfect, "det_stats", None) is not None:
                 print(f"[agent] detonation check: gave up {perfect.det_stats['aborted']} plans", file=sys.stderr)
+                print(f"[agent] plan check after dodges: checked {perfect.det_stats['collapse_checked']}, "
+                      f"delayed the shots {perfect.det_stats['collapse_delayed']}, gave up {perfect.det_stats['collapsed']}", file=sys.stderr)
             if getattr(perfect, "os_stats", None) is not None:
                 o_ = perfect.os_stats
                 print(f"[agent] one-shot check: checked {o_['checked']}, kept the plan {o_['kept']}, switched {o_['switched']}; "
@@ -3088,8 +3401,9 @@ def main():
                     help="when a dangerous object is near midway through a plan, the hitbox gap (dots) required to continue the plan (default 1). "
                          "Does not continue if it falls to this or less (unused with --no-continue-margin)")
     ap.add_argument("--workers", type=int, default=0,
-                    help="number of processes looking ahead candidates in parallel (0 = none. About the number of CPU cores - 1; max 9 is enough. "
-                         "1 cannot parallelize and is only slower due to handoff, so it is treated as 0)")
+                    help="number of processes that share the evaluation of the candidate moves (the agent itself included; 0 or 1 = not shared). "
+                         "Same results; the evaluation takes about 1/1.6 of the time with 2 and about 1/2.1 with 3. MAME needs CPU time too, so "
+                         "at most the number of CPU cores - 1. More than 4 makes little difference (tss_score_pool.py)")
     ap.add_argument("--record", default=None, metavar="DIR", help="record all received states to DIR (tss_record.py)")
     ap.add_argument("--no-log-file", action="store_true",
                     help="with --record: do not also write the console log (standard output and standard error) to "
@@ -3237,6 +3551,10 @@ def main():
                          "the earlier of this and --eval-budget applies; C evaluation only)")
     ap.add_argument("--no-hle", action="store_true",
                     help="do not fast-forward uneventful loop iterations in C during lookahead (tss_fastsim) (same results; fast-forwarding is faster)")
+    ap.add_argument("--no-dec", action="store_true",
+                    help="in the lookahead (tss_fastsim), do not run the 68000 instructions from the pre-decoded table (the results are the same; about 3 times as fast with the table)")
+    ap.add_argument("--no-ahead", action="store_true",
+                    help="do not think ahead (after sending a reply, build the next state with the lookahead and make the decision for it in the idle time); think only after the state arrives")
     ap.add_argument("--no-death-c", action="store_true",
                     help="compute the reaper prediction in Python instead of C (same results; C is faster)")
     ap.add_argument("--no-stop-on-hit", action="store_true",
@@ -3270,6 +3588,14 @@ def main():
                     help="in the lookahead, do not count entering knock-back stiffness / stun ($105940 = 5, 6) as a hit (only life loss)")
     ap.add_argument("--no-inv-death", action="store_true",
                     help="do not reflect the invincibility after stun ($10597C) in the reaper arrival prediction")
+    ap.add_argument("--no-orb-over-charge", action="store_true",
+                    help="keep charging for a level-2 extra attack even when an orb comes on our own field (by default the orb comes first "
+                         "and the charge is stopped; tss_charge.ChargeEX.ORB_FIRST)")
+    ap.add_argument("--rescue-carry", type=int, default=None, metavar="N",
+                    help="when the plan is predicted to be hit and the ways to dodge are not all checked yet, stop the plan N frames before the hit "
+                         "and go back to normal dodging (default 16; 6 before 2026-12-26)")
+    ap.add_argument("--no-collapse-check", action="store_true",
+                    help="when going back to the plan after a dodge, do not look ahead whether the plan can still detonate and give it up if not (COLLAPSE_CHECK)")
     ap.add_argument("--no-charge-ex", action="store_true",
                     help="do not send extra attacks with a level-2 charged shot (by default, they are sent when the opponent "
                          "gets a formation in perfect/charge_ex.json (now formation 12 and the bubble formations 32-39). README_charge.md)")
@@ -3279,6 +3605,19 @@ def main():
     ap.add_argument("--no-orb-charge", action="store_true",
                     help="stop holding a level-1 charge in orb formations to shoot a zako near the orb and detonate it"
                          " (tss_orb_charge.py)")
+    ap.add_argument("--no-boss-charge", action="store_true",
+                    help="do not time level-2 charged extra attacks to the attack of the boss we sent (tss_boss_charge.py)")
+    ap.add_argument("--boss-charge-plan-first", action="store_true",
+                    help="when that charge conflicts with a perfect plan, keep the plan and give up the charge")
+    ap.add_argument("--no-boss-charge-early", action="store_true",
+                    help="do not start that charge before the attack of the boss is known (56 frames after sending it)")
+    ap.add_argument("--no-boss-charge-exact", action="store_true",
+                    help="do not time the arrival exactly to the flames of Realy Till's boss (time it like the other attacks)")
+    ap.add_argument("--boss-charge-fever", action="store_true",
+                    help="also use that charge during our own fever (more shots are timed, but the total number of attacks drops)")
+    ap.add_argument("--no-reverse-shot", action="store_true",
+                    help="turn off aiming Tinker & Linker's charge shot in 8 directions to destroy reverse attacks and send extra attacks "
+                         "(tss_reverse_shot.py)")
     ap.add_argument("--no-orb-plan-hold", action="store_true",
                     help="in orb formations, do not hold during a plan (after its last shot); charge only in normal play")
     ap.add_argument("--charge-config", default=None, metavar="JSON",
@@ -3298,7 +3637,7 @@ def main():
         tee_console(a.record)
     script_dir = os.path.dirname(os.path.abspath(__file__))
     sys.path.insert(0, script_dir)          # tss_sim.py / tss_record.py go in the same folder
-    global STOP_ON_HIT, SKIP_DISPLAY, C_SCORE, EVAL_BUDGET_MS, FRAME_EVAL_MS, DEATH_C, SIM_HLE
+    global STOP_ON_HIT, SKIP_DISPLAY, C_SCORE, EVAL_BUDGET_MS, FRAME_EVAL_MS, DEATH_C, SIM_HLE, SIM_DEC
     STOP_ON_HIT = not a.no_stop_on_hit
     C_SCORE = not a.no_c_score
     if a.eval_budget is not None:
@@ -3307,12 +3646,14 @@ def main():
         FRAME_EVAL_MS = a.frame_eval
     DEATH_C = not a.no_death_c
     SIM_HLE = not a.no_hle
+    SIM_DEC = not a.no_dec
     SKIP_DISPLAY = not a.no_skip_display
     if a.rom:
         global GAME_SIM, EVAL_POOL, VALUE_NET, EVAL_SHM
         GAME_SIM = new_game_sim(a.rom, a.bios, a.sim)
         print(f"[agent] lookahead: {type(GAME_SIM).__module__}.{type(GAME_SIM).__name__}"
-              + (f" (skip display: {'on' if GAME_SIM.skip_display else 'off'})" if hasattr(GAME_SIM, "skip_display") else ""),
+              + (f" (skip display: {'on' if GAME_SIM.skip_display else 'off'}, pre-decoded: "
+                 f"{'on' if getattr(GAME_SIM.core, 'dec', False) else 'off'})" if hasattr(GAME_SIM, "skip_display") else ""),
               file=sys.stderr)
         m_, s_ = SPD.read_tables(GAME_SIM.u.mem_read)
         if m_ != SPD.MOVE or s_ != SPD.SHOT:
@@ -3324,19 +3665,25 @@ def main():
             from tss_learn import ValueNet
             VALUE_NET = ValueNet.load(value_path)
             print(f"[agent] value net {value_path}", file=sys.stderr)
-        if a.workers == 1:
-            # with one worker process nothing runs in parallel and the handoff only slows it down (measured 2026-12-03: 35 ms for 9 candidates,
-            # 29.5 ms without). Treat it the same as none
-            print("[agent] --workers 1 is slower than no workers (no parallelism, only overhead); using no workers",
-                  file=sys.stderr)
-        if a.workers > 1:
+        shared = 1                               # number of processes that share the evaluation (the agent itself included)
+        if a.workers > 1 and C_SCORE and VALUE_NET is None and getattr(GAME_SIM, "FAST_SCORE", False):
+            # Share the C evaluation (score_plans) with helper processes (2026-12-26)
+            if a.workers > (os.cpu_count() or a.workers):
+                print(f"[agent] WARNING: --workers {a.workers} is more than the {os.cpu_count()} CPU cores of this PC", file=sys.stderr)
+            from tss_score_pool import ScorePool
+            GAME_SIM.pool = ScorePool(a.workers, os.path.abspath(a.rom), os.path.abspath(a.bios) if a.bios else None,
+                                      log=lambda m: print(m, file=sys.stderr, flush=True),
+                                      skip_display=SKIP_DISPLAY, hle=SIM_HLE, dec=SIM_DEC)
+            shared = len(GAME_SIM.pool)
+        elif a.workers > 1:
+            # With the learned value (--value), unicorn or --no-c-score: the older way, where Python evaluates each candidate
             import multiprocessing as mp
             from multiprocessing import shared_memory
             EVAL_SHM = shared_memory.SharedMemory(create=True, size=RAM_SIZE)
             EVAL_POOL = mp.Pool(min(a.workers, len(MOVES)), initializer=_worker_init,
                                 initargs=(script_dir, os.path.abspath(a.rom), os.path.abspath(a.bios) if a.bios else None,
                                           value_path, a.sim, EVAL_SHM.name, not a.no_stop_on_hit,
-                                          not a.no_skip_display))
+                                          not a.no_skip_display, not a.no_hle, not a.no_dec))
             import atexit
 
             def _free_shm():
@@ -3349,7 +3696,8 @@ def main():
                 except Exception:
                     pass
             atexit.register(_free_shm)
-        print(f"[agent] predictor ready (workers {a.workers})", file=sys.stderr)
+            shared = min(a.workers, len(MOVES))
+        print("[agent] predictor ready" + (f" (evaluation shared by {shared} processes)" if shared > 1 else ""), file=sys.stderr)
     global PERFECT
     lib_path = a.perfect
     if lib_path == "auto":
@@ -3400,6 +3748,9 @@ def main():
         PERFECT.DEATH_RUN = not a.no_death_run
         PERFECT.BUBBLE12 = not a.no_bubble12
         PERFECT.DET_DEADLINE = not a.no_det_deadline
+        PERFECT.COLLAPSE_CHECK = not a.no_collapse_check
+        if a.rescue_carry is not None:
+            PERFECT.RESCUE_CARRY_MIN = a.rescue_carry
         PERFECT.ONE_SHOT = not a.no_one_shot
         PERFECT.FEVER_BRIDGE = not a.no_fever_bridge
         PERFECT.FEVER_SPAWN = not a.no_fever_spawn
@@ -3428,6 +3779,7 @@ def main():
         from tss_charge import ChargeEX, CONFIG_PATH
         cpath = a.charge_config or CONFIG_PATH
         CHARGE = ChargeEX(cpath)
+        CHARGE.ORB_FIRST = not a.no_orb_over_charge
         print(f"[agent] charge attacks: level {CHARGE.level} extra attacks for the opponent's formations "
               f"{sorted(CHARGE.targets)} ({cpath})", file=sys.stderr)
     global ORB_CHARGE
@@ -3437,6 +3789,22 @@ def main():
         ORB_CHARGE = OrbCharge(GAME_SIM, log=lambda m: print(m, file=sys.stderr, flush=True))
         print(f"[agent] orb charge: hold a level-1 charge in orb formations"
               + (" (also after the plan's last shot)" if OrbCharge.PLAN_HOLD else ""), file=sys.stderr)
+    global BOSS_CHARGE
+    if not (a.no_boss_charge or a.practice_1p or a.perfect_demo or a.perfect_menu) and hasattr(GAME_SIM, "core"):   # only with the fast look-ahead (_tss_fastsim)
+        from tss_boss_charge import BossCharge
+        from tss_charge import ChargeEX as _CEX, CONFIG_PATH as _CP
+        BossCharge.PLAN_FIRST = a.boss_charge_plan_first
+        BossCharge.EARLY_LIST = not a.no_boss_charge_early
+        BossCharge.EXACT_ON = not a.no_boss_charge_exact
+        BossCharge.FEVER_OK = a.boss_charge_fever
+        BOSS_CHARGE = BossCharge(GAME_SIM, _CEX(a.charge_config or _CP), log=lambda m: print(m, file=sys.stderr, flush=True))
+        print("[agent] boss charge: time level-2 extra attacks to our boss's attack"
+              + (" (perfect plans come first)" if BossCharge.PLAN_FIRST else ""), file=sys.stderr)
+    global REVERSE_SHOT
+    if not (a.no_reverse_shot or a.practice_1p or a.perfect_demo or a.perfect_menu):
+        from tss_reverse_shot import ReverseShot
+        REVERSE_SHOT = ReverseShot(log=lambda m: print(m, file=sys.stderr, flush=True))
+        print("[agent] reverse shot: as Tinker & Linker, destroy reverse attacks below the bottom edge with the charge shot (fast extra attacks)", file=sys.stderr)
     global BOSS_LURE
     if not (a.no_boss_lure or a.practice_1p or a.perfect_demo or a.perfect_menu) and hasattr(GAME_SIM, "core"):   # only with the fast simulator (_tss_fastsim)
         from tss_boss_lure import BossLure
@@ -3462,12 +3830,17 @@ def main():
     Agent.CENTER_HOLD = a.center_hold
     if a.bomb_frames is not None:
         Agent.DANGER_BOMB = a.bomb_frames
-    global STUN_MASH, MID_LOGIC_SKIP, HIT_STATES_REAL, INV_DEATH, NEXT_HINT
+    global STUN_MASH, MID_LOGIC_SKIP, HIT_STATES_REAL, INV_DEATH, NEXT_HINT, AHEAD
     INV_DEATH = not a.no_inv_death
     STUN_MASH = not a.no_stun_mash
     HIT_STATES_REAL = not a.no_stun_hit
     MID_LOGIC_SKIP = not a.no_mid_logic_skip
     NEXT_HINT = not a.no_next_hint
+    # Think ahead only with the C lookahead (tss_fastsim) and when mid-logic states are skipped.
+    # Not in demo and practice modes (they write formations into RAM and must see the moment 1P presses C, so they need the real state)
+    AHEAD = (not (a.no_ahead or a.perfect_demo or a.perfect_menu or a.practice_1p) and MID_LOGIC_SKIP
+             and getattr(GAME_SIM, "FAST_INPUTS", False))
+    print(f"[agent] think ahead: {'on' if AHEAD else 'off'}", file=sys.stderr)
     Agent.LURE = not a.no_lure
     Agent.ATT_QUEUE = not a.no_attack_queue
     Agent.FIRE_MATCH = not a.no_fire_match

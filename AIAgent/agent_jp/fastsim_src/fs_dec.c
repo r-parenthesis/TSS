@@ -1,0 +1,486 @@
+/*
+ * tss_fastsim: 命令を、先に解読しておいた表から実行する CPU の処理（2026-12-26）。
+ *
+ * m68k_execute（m68kcpu.c）は、1 命令ごとに「命令の語を読む → 処理の表を引く → 呼び出す → 戻る」をくり返し、処理の中でも、
+ * レジスタの番号や続きの語を毎回取り出す。ここでは、P ROM の固定の領域（$000000〜$0FFFFF）の偶数の番地ごとに項目（struct dop）を
+ * 1 つ置き、その番地の命令を初めて実行するときに、使う処理を選んで書いておく。処理の終わりでは、戻らずに、次の項目の処理へ直接移る。
+ *
+ * 処理の中身は m68kops.c のもの（FS_OP などのマクロを変えて、もう一度読み込む）。次の 3 種類を作る
+ * （どの命令について作るかは fs_dec_list.h。gen_dec_list.py が書き出す）:
+ *   H: 命令の種類ごとの処理（レジスタの番号などは、命令の語から毎回取り出す）
+ *   S: よく使われる命令の語ごとの処理（レジスタの番号などが決まっているので、速い）
+ *   P: 続けて実行されることの多い 2 命令の組の処理
+ * N Z V C を書く処理には、書かない版も作り、後の命令が読む前に必ず書き換えるときに使う（dead_after）。
+ *
+ * 結果（レジスタ・フラグ・メモリ・クロック数・止まる位置）は m68k_execute と同じ。そのための決まり:
+ *   ・作業用 RAM・P ROM の固定の領域の外を読み書きする命令と、ここに処理のない命令は、その 1 命令を m68kops.c の元の処理で行う
+ *     （d_fallback）。どの処理も、読み書きの前に外だと分かったところでやめ、変えた An を戻すので、始めからやり直せる。
+ *   ・クロック数が尽きたかは、分岐（すぐ先への 8 ビットの分岐を除く）と、BLOCK の区切りをまたぐところだけで確かめる。確かめずに
+ *     進むクロック数は GUARD より少ない。残りが GUARD になったら、最後は m68k_execute と同じように 1 命令ずつ実行するので、
+ *     止まる位置は変わらない。
+ *   ・P ROM の固定の領域の外にある命令（BIOS の呼び出しなど）も、1 命令ずつ実行する。
+ *
+ * 処理の終わりの呼び出しをジャンプにできるコンパイラ（gcc / clang。最適化あり）だけで使える。ほかのビルド（MSVC、FS_PROFILE、
+ * FS_NO_DEC、ジャンプにならなかったとき = tail_ok）では fs_dec_new が NULL を返し、_tss_fastsim.c は m68k_execute を使う。
+ */
+#include "fs_dec.h"
+#include <stddef.h>
+#if defined(__GNUC__) && defined(__OPTIMIZE__) && !defined(FS_PROFILE) && !defined(FS_NO_DEC)
+#if defined(__has_attribute)
+#if __has_attribute(musttail)
+#define TAILCALL __attribute__((musttail)) return
+#endif
+#endif
+#ifndef TAILCALL
+#pragma GCC optimize ("optimize-sibling-calls")     /* -O1 でも、終わりの呼び出しをジャンプにする */
+#define TAILCALL return
+#endif
+#pragma GCC diagnostic ignored "-Wunused-variable"
+#pragma GCC diagnostic ignored "-Wunused-function"
+#ifndef __clang__
+#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
+#endif
+#include "m68kcpu.h"
+#include "m68kops.h"
+#include <stdlib.h>
+
+#define ROM_END 0x100000u
+#define TAIL 16u                        /* 終わりの 16 バイトの命令は、続きの語が外に出ることがあるので、表から実行しない */
+#ifndef BLOCK
+#define BLOCK 2048u
+#define GUARD 180000                    /* BLOCK / 2 語 × 1 語あたりの最大のクロック数（divs の 164）より大きい値 */
+#endif
+
+typedef struct dop dop;
+/* 処理。cyc: 残りのクロック数 − GUARD */
+#define ARGS const dop *d, int cyc, uint8_t *mem, m68ki_cpu_core *cpu
+typedef void dfn(ARGS);
+struct dop { dfn *fn; uint16_t ir, cyc; uint32_t pc; };          /* 処理・命令の語・クロック数・番地 */
+#define N_OP ((ROM_END >> 1) + 8)
+struct fs_dec { dop op[N_OP]; int dirty; };                      /* dirty: P ROM が変わったので、作り直す */
+static dop *tbl;                                                 /* 今使っている表 */
+
+extern int m68ki_initial_cycles;
+extern void (*const fs_op_list[])(void);                         /* m68kops.c: H の順の、元の処理 */
+int fs_illg(int opcode);                                         /* _tss_fastsim.c: ILLEGAL 命令 */
+
+static dfn d_fallback;
+/* 表から出る（1 命令ずつの実行に戻る） */
+static void d_leave(ARGS) { (void)mem; cpu->pc = d->pc; m68ki_remaining_cycles = cyc + GUARD; }
+static __attribute__((noinline)) void leave_to(uint pc, int cyc, m68ki_cpu_core *cpu) { cpu->pc = pc; m68ki_remaining_cycles = cyc + GUARD; }
+
+/* ---- m68kops.c の処理を、表から使う形でもう一度コンパイルするためのマクロ ----
+   処理は次の引数を取る関数になり、組み込まれる: d 項目、mem メモリ、cpu、ir 命令の語、pc0 命令の番地、ppc 次に読む番地、pcyc 残りの
+   クロック数、pab（1: 番地を直接決める分岐、2: 途中でやめた）、u・pnu 変えた An の元の値、fn_ fz_ fv_ fc_ フラグの置き場所 */
+#undef m68ki_read_8
+#undef m68ki_read_16
+#undef m68ki_read_32
+#undef m68ki_write_8
+#undef m68ki_write_16
+#undef m68ki_write_32
+#undef REG_IR
+#undef REG_PC
+#undef REG_PPC
+#undef CPU_TYPE
+#undef USE_CYCLES
+#undef USE_ALL_CYCLES
+#undef FLAG_N
+#undef FLAG_Z
+#undef FLAG_V
+#undef FLAG_C
+#undef CYC_BCC_NOTAKE_B
+#undef CYC_BCC_NOTAKE_W
+#undef CYC_DBCC_F_NOEXP
+#undef CYC_DBCC_F_EXP
+#undef CYC_SCC_R_TRUE
+#undef CYC_SHIFT
+/* 68000 の値（m68k_set_cpu_type と同じ。fs_dec_new で確かめる） */
+#define CYC_BCC_NOTAKE_B (-2)
+#define CYC_BCC_NOTAKE_W 2
+#define CYC_DBCC_F_NOEXP (-2)
+#define CYC_DBCC_F_EXP 2
+#define CYC_SCC_R_TRUE 2
+#define CYC_SHIFT 1
+#define CPU_TYPE CPU_TYPE_000
+#define m68ki_cpu (*cpu)
+#define REG_IR ir
+#define REG_PC (*ppc)
+#define REG_PPC pc0
+#define USE_CYCLES(n) (*pcyc -= (int)(n))
+#define USE_ALL_CYCLES() (*pcyc = (*pcyc + GUARD) % (int)CYC_INSTRUCTION[ir] - GUARD)
+#define FLAG_N (*fn_)
+#define FLAG_Z (*fz_)
+#define FLAG_V (*fv_)
+#define FLAG_C (*fc_)
+
+/* 続きの語（項目に写してある） */
+#define W_(o) ((uint)d[(REG_PC - pc0 + (o)) >> 1].ir)
+#define m68ki_read_imm_16() ({ const uint w_ = W_(0); REG_PC += 2; w_; })
+#define m68ki_read_imm_8() (m68ki_read_imm_16() & 0xFF)
+#define m68ki_read_imm_32() ({ const uint w_ = W_(0) << 16 | W_(2); REG_PC += 4; w_; })
+#define m68ki_get_ea_ix(AN) ({ const uint b_ = (AN), e_ = m68ki_read_imm_16(), x_ = REG_DA[e_ >> 12]; \
+                               b_ + ((e_ & 0x800) ? x_ : (uint)MAKE_INT_16(x_)) + (uint)MAKE_INT_8(e_); })
+#define m68ki_get_ea_pcdi() ({ const uint o_ = REG_PC; o_ + (uint)MAKE_INT_16(m68ki_read_imm_16()); })
+#define m68ki_get_ea_pcix() m68ki_get_ea_ix(REG_PC)
+
+/* メモリ: 作業用 RAM（読むだけなら P ROM の固定の領域も）の中だけを扱い、外なら途中でやめる */
+#define STOP_HERE do { *pab = 2; return; } while (0)
+#define IN_RAM(a, n) FS_LIKELY((a) - 0x100000u <= 0x10000u - (n))
+#define IN_ROM(a, n) FS_LIKELY((a) <= 0x100000u - (n))
+#define LD_8(a) ((uint)mem[a])
+#define LD_16(a) fs_ld16(mem + (a))
+#define LD_32(a) fs_ld32(mem + (a))
+#define RD_(bits, ea) ({ const uint a_ = (ea) & 0xFFFFFF; if (!IN_RAM(a_, bits / 8u) && !IN_ROM(a_, bits / 8u)) STOP_HERE; LD_##bits(a_); })
+/* m68kops.c の中の m68ki_read_* は、読んだ番地に書き戻す命令で使われる */
+#define RDW_(bits, ea) ({ const uint a_ = (ea) & 0xFFFFFF; if (!IN_RAM(a_, bits / 8u)) STOP_HERE; LD_##bits(a_); })
+#define m68ki_read_8(A) RDW_(8, A)
+#define m68ki_read_16(A) RDW_(16, A)
+#define m68ki_read_32(A) RDW_(32, A)
+#define m68ki_write_8(A, V) do { const uint a_ = (A) & 0xFFFFFF, v_ = (V); if (!IN_RAM(a_, 1u)) STOP_HERE; mem[a_] = (uint8_t)v_; } while (0)
+#define m68ki_write_16(A, V) do { const uint a_ = (A) & 0xFFFFFF, v_ = (V); if (!IN_RAM(a_, 2u)) STOP_HERE; fs_st16(mem + a_, v_); } while (0)
+#define m68ki_write_32(A, V) do { const uint a_ = (A) & 0xFFFFFF, v_ = (V); if (!IN_RAM(a_, 4u)) STOP_HERE; fs_st32(mem + a_, v_); } while (0)
+#define FS_WRITE_32_PD(A, V) m68ki_write_32(A, V)
+#define m68ki_push_16(V) do { const uint p_ = (V), s_ = REG_SP - 2; m68ki_write_16(s_, p_); REG_SP = s_; } while (0)
+#define m68ki_push_32(V) do { const uint p_ = (V), s_ = REG_SP - 4; m68ki_write_32(s_, p_); REG_SP = s_; } while (0)
+#define m68ki_pull_32() ({ const uint s_ = REG_SP, p_ = RDW_(32, s_); REG_SP = s_ + 4; p_; })
+
+/* An を増減する形: 途中でやめるときのために、元の値を取っておく */
+#undef EA_AY_PI_8
+#undef EA_AY_PI_16
+#undef EA_AY_PI_32
+#undef EA_AY_PD_8
+#undef EA_AY_PD_16
+#undef EA_AY_PD_32
+#undef EA_AX_PI_8
+#undef EA_AX_PI_16
+#undef EA_AX_PI_32
+#undef EA_AX_PD_8
+#undef EA_AX_PD_16
+#undef EA_AX_PD_32
+#undef EA_A7_PI_8
+#undef EA_A7_PD_8
+typedef struct { uint *reg, old; } undo;
+#define STEP_AN(R, by) ({ uint *const q_ = &(R); const uint o_ = *q_; if (*pnu) { u[1].reg = q_; u[1].old = o_; *pnu = 2; } \
+                          else { u[0].reg = q_; u[0].old = o_; *pnu = 1; } *q_ = o_ + (uint)(by); o_; })
+#define EA_AY_PI_8() STEP_AN(AY, 1)
+#define EA_AY_PI_16() STEP_AN(AY, 2)
+#define EA_AY_PI_32() STEP_AN(AY, 4)
+#define EA_AY_PD_8() (STEP_AN(AY, -1) - 1)
+#define EA_AY_PD_16() (STEP_AN(AY, -2) - 2)
+#define EA_AY_PD_32() (STEP_AN(AY, -4) - 4)
+#define EA_AX_PI_8() STEP_AN(AX, 1)
+#define EA_AX_PI_16() STEP_AN(AX, 2)
+#define EA_AX_PI_32() STEP_AN(AX, 4)
+#define EA_AX_PD_8() (STEP_AN(AX, -1) - 1)
+#define EA_AX_PD_16() (STEP_AN(AX, -2) - 2)
+#define EA_AX_PD_32() (STEP_AN(AX, -4) - 4)
+#define EA_A7_PI_8() STEP_AN(REG_A[7], 2)
+#define EA_A7_PD_8() (STEP_AN(REG_A[7], -2) - 2)
+
+/* 読むだけの形（m68kcpu.h では関数） */
+#define OPER_AY_AI_8() RD_(8, EA_AY_AI_8())
+#define OPER_AY_AI_16() RD_(16, EA_AY_AI_16())
+#define OPER_AY_AI_32() RD_(32, EA_AY_AI_32())
+#define OPER_AY_PI_8() RD_(8, EA_AY_PI_8())
+#define OPER_AY_PI_16() RD_(16, EA_AY_PI_16())
+#define OPER_AY_PI_32() RD_(32, EA_AY_PI_32())
+#define OPER_AY_PD_8() RD_(8, EA_AY_PD_8())
+#define OPER_AY_PD_16() RD_(16, EA_AY_PD_16())
+#define OPER_AY_PD_32() RD_(32, EA_AY_PD_32())
+#define OPER_AY_DI_8() RD_(8, EA_AY_DI_8())
+#define OPER_AY_DI_16() RD_(16, EA_AY_DI_16())
+#define OPER_AY_DI_32() RD_(32, EA_AY_DI_32())
+#define OPER_AY_IX_8() RD_(8, EA_AY_IX_8())
+#define OPER_AY_IX_16() RD_(16, EA_AY_IX_16())
+#define OPER_AY_IX_32() RD_(32, EA_AY_IX_32())
+#define OPER_AX_AI_8() RD_(8, EA_AX_AI_8())
+#define OPER_AX_AI_16() RD_(16, EA_AX_AI_16())
+#define OPER_AX_AI_32() RD_(32, EA_AX_AI_32())
+#define OPER_AX_PI_8() RD_(8, EA_AX_PI_8())
+#define OPER_AX_PI_16() RD_(16, EA_AX_PI_16())
+#define OPER_AX_PI_32() RD_(32, EA_AX_PI_32())
+#define OPER_AX_PD_8() RD_(8, EA_AX_PD_8())
+#define OPER_AX_PD_16() RD_(16, EA_AX_PD_16())
+#define OPER_AX_PD_32() RD_(32, EA_AX_PD_32())
+#define OPER_AX_DI_8() RD_(8, EA_AX_DI_8())
+#define OPER_AX_DI_16() RD_(16, EA_AX_DI_16())
+#define OPER_AX_DI_32() RD_(32, EA_AX_DI_32())
+#define OPER_AX_IX_8() RD_(8, EA_AX_IX_8())
+#define OPER_AX_IX_16() RD_(16, EA_AX_IX_16())
+#define OPER_AX_IX_32() RD_(32, EA_AX_IX_32())
+#define OPER_A7_PI_8() RD_(8, EA_A7_PI_8())
+#define OPER_A7_PD_8() RD_(8, EA_A7_PD_8())
+#define OPER_AW_8() RD_(8, EA_AW_8())
+#define OPER_AW_16() RD_(16, EA_AW_16())
+#define OPER_AW_32() RD_(32, EA_AW_32())
+#define OPER_AL_8() RD_(8, EA_AL_8())
+#define OPER_AL_16() RD_(16, EA_AL_16())
+#define OPER_AL_32() RD_(32, EA_AL_32())
+#define OPER_PCDI_8() RD_(8, EA_PCDI_8())
+#define OPER_PCDI_16() RD_(16, EA_PCDI_16())
+#define OPER_PCDI_32() RD_(32, EA_PCDI_32())
+#define OPER_PCIX_8() RD_(8, EA_PCIX_8())
+#define OPER_PCIX_16() RD_(16, EA_PCIX_16())
+#define OPER_PCIX_32() RD_(32, EA_PCIX_32())
+
+#define m68ki_branch_8(o) (REG_PC += (uint)MAKE_INT_8(o))
+#define m68ki_branch_16(o) (REG_PC += (uint)MAKE_INT_16(o))
+#define m68ki_jump(a) (REG_PC = (a), *pab = 1)
+#define m68ki_exception_trap(v) (*pab = 2)                       /* 0 での割り算 */
+
+#define FS_DEC_BODY
+#define FS_OP(name) static FS_INLINE void name(const dop *const d, uint8_t *const mem, m68ki_cpu_core *const cpu, const uint ir, const uint pc0, \
+    uint *const ppc, int *const pcyc, int *const pab, undo *const u, int *const pnu, uint *const fn_, uint *const fz_, uint *const fv_, uint *const fc_)
+#define m68k_op_movem_32_re_pd plain_movem_32_re_pd
+#define m68k_op_movem_32_er_pi plain_movem_32_er_pi
+#include "m68kops.c"
+#undef m68k_op_movem_32_re_pd
+#undef m68k_op_movem_32_er_pi
+/* レジスタの退避・復帰（movem.l …,-(An) と movem.l (An)+,…）: 一覧の 1 のビットだけを順に見る */
+FS_OP(m68k_op_movem_32_re_pd) {
+    uint list = OPER_I_16(); const uint ea = AY, a = (ea - 64) & 0xFFFFFF;
+    if (!IN_RAM(a, 64u)) STOP_HERE;
+    uint8_t *const e = mem + a + 64, *p = e;
+    while (list) { p -= 4; fs_st32(p, REG_DA[15 - __builtin_ctz(list)]); list &= list - 1; }
+    AY = ea - (uint)(e - p); USE_CYCLES((e - p) * 2);
+}
+FS_OP(m68k_op_movem_32_er_pi) {
+    uint list = OPER_I_16(); const uint ea = AY, a = ea & 0xFFFFFF;
+    if (!IN_RAM(a, 64u)) STOP_HERE;
+    const uint8_t *const b = mem + a, *p = b;
+    while (list) { REG_DA[__builtin_ctz(list)] = fs_ld32(p); p += 4; list &= list - 1; }
+    AY = ea + (uint)(p - b); USE_CYCLES((p - b) * 2);
+}
+#undef m68ki_cpu
+
+/* ---- 表から使う処理 ---- */
+#define GO(d) TAILCALL (d)->fn((d), cyc, mem, cpu)
+/* 次の命令へ（p0: 今の命令の番地）。S: 続きの命令、F: すぐ先への 8 ビットの分岐、C: そのほかの分岐（クロック数を確かめる） */
+#define NEXT_S(p0) do { d += (int)(pc - (p0)) >> 1; GO(d); } while (0)
+#define NEXT_F(p0) NEXT_S(p0)
+#define NEXT_C(p0) do { if (ab) { if (FS_UNLIKELY(cyc <= 0 || pc >= ROM_END || (pc & 1))) { leave_to(pc, cyc, cpu); return; } d = tbl + (pc >> 1); } \
+    else { d += (int)(pc - (p0)) >> 1; if (FS_UNLIKELY(cyc <= 0)) TAILCALL d_leave(d, cyc, mem, cpu); } GO(d); } while (0)
+/* フラグの置き場所。CP: cpu の中、LO: この処理の中の f1〜f4（SYNC で cpu に写す） */
+#define FL_CP &cpu->n_flag, &cpu->not_z_flag, &cpu->v_flag, &cpu->c_flag
+#define FL_LO &f1, &f2, &f3, &f4
+#define SYNC (cpu->n_flag = f1, cpu->not_z_flag = f2, cpu->v_flag = f3, cpu->c_flag = f4)
+#define NONE (void)0
+/* d（番地 p0）の 1 命令。途中でやめたら、An を戻し（sync でフラグも cpu に写し）、元の処理に任せる */
+#define DO_OP(n, IR, p0, FL, sync) uint pc = (p0) + 2; int ab = 0, nu = 0; undo u[2]; { const int cyc0 = cyc; \
+    m68k_op_##n(d, mem, cpu, IR, p0, &pc, &cyc, &ab, u, &nu, FL_##FL); \
+    if (FS_UNLIKELY(ab == 2)) { if (nu > 1) *u[1].reg = u[1].old; if (nu) *u[0].reg = u[0].old; sync; TAILCALL d_fallback(d, cyc0, mem, cpu); } }
+/* 1 命令の処理: N Z V C を書く版と、書かない版（N Z V C を読まずにすべて書く命令 = 分類 W だけ） */
+#define ONE(fname, n, IR, k, cy) static void fname(ARGS) { const uint pc0 = d->pc; DO_OP(n, IR, pc0, CP, NONE) cyc -= (int)(cy); NEXT_##k(pc0); }
+#define NF_W(fname, n, IR, k, cy) static void fname(ARGS) { const uint pc0 = d->pc; uint f1, f2, f3, f4; DO_OP(n, IR, pc0, LO, NONE) cyc -= (int)(cy); NEXT_##k(pc0); }
+#define NF_N(fname, n, IR, k, cy)
+#define NF_T(fname, n, IR, k, cy)
+#define NF_M(fname, n, IR, k, cy)
+#define H(n, k, cls, len) ONE(h_##n, n, (uint)d->ir, k, d->cyc) NF_##cls(hn_##n, n, (uint)d->ir, k, d->cyc)
+#define S(op, n, k, cls, cy) ONE(s_##op, n, op##u, k, cy) NF_##cls(sn_##op, n, op##u, k, cy)
+#include "fs_dec_list.h"
+#undef H
+#undef S
+/* 2 命令の組の処理。1 つ目の分類（W / N / T）で、1 つ目が書くフラグの置き場所を決める。q = 1 なら、組の後でフラグが要らないときの版も作る */
+#define TWO(fname, a, n1, len, c1, b, n2, k2, c2, F1, F2, sync1, sync2) static void fname(ARGS) { const uint pc0 = d->pc; uint f1, f2, f3, f4; \
+    { DO_OP(n1, a, pc0, F1, NONE) } cyc -= (c1); d += (len); \
+    { const uint pc1 = pc0 + 2 * (len); DO_OP(n2, b, pc1, F2, sync1) sync2; cyc -= (c2); NEXT_##k2(pc1); } }
+#define TWO_W(...) TWO_W_(__VA_ARGS__)
+#define TWO_W_(a, n1, len, c1, b, n2, k2, c2) TWO(p_##a##b, a##u, n1, len, c1, b##u, n2, k2, c2, LO, LO, SYNC, SYNC)
+#define TWO_N(a, n1, len, c1, b, n2, k2, c2) TWO(p_##a##b, a##u, n1, len, c1, b##u, n2, k2, c2, CP, CP, NONE, NONE)
+#define TWO_T TWO_N
+#define TWON_0(...)
+#define TWON_1(cls, ...) TWON_1_##cls(__VA_ARGS__)
+#define TWON_1_W(a, n1, len, c1, b, n2, k2, c2) TWO(pn_##a##b, a##u, n1, len, c1, b##u, n2, k2, c2, LO, LO, SYNC, NONE)
+#define TWON_1_N(a, n1, len, c1, b, n2, k2, c2) TWO(pn_##a##b, a##u, n1, len, c1, b##u, n2, k2, c2, CP, LO, NONE, NONE)
+#define TWON_1_T TWON_1_N
+#define P(a, n1, cls, len, c1, b, n2, k2, q, c2) TWO_##cls(a, n1, len, c1, b, n2, k2, c2) TWON_##q(cls, a, n1, len, c1, b, n2, k2, c2)
+#include "fs_dec_list.h"
+#undef P
+
+/* 処理の一覧。kind: 上の NEXT_ の種類、cls: W = N Z V C を読まずにすべて書く、T = N Z V C もメモリも扱わない、M = メモリだけ、N = ほか */
+enum { K_S, K_F, K_C, C_W, C_T, C_M, C_N };
+#define ONLY_W(x) x
+#define ONLY_N(x) NULL
+#define ONLY_T(x) NULL
+#define ONLY_M(x) NULL
+#define ONLY_1(x) x
+#define ONLY_0(x) NULL
+static const struct { dfn *fn, *nf; uint8_t kind, cls, len; } h_list[] = {
+#define H(n, k, cls, len) {h_##n, ONLY_##cls(hn_##n), K_##k, C_##cls, len},
+#include "fs_dec_list.h"
+#undef H
+};
+static const struct { dfn *fn, *nf; uint16_t ir; uint8_t kind, cyc; } s_list[] = {
+#define S(op, n, k, cls, cy) {s_##op, ONLY_##cls(sn_##op), op, K_##k, cy},
+#include "fs_dec_list.h"
+#undef S
+};
+static const struct { dfn *fn, *nf; uint16_t a, b; uint8_t kind, c1, c2; } p_list[] = {      /* (a, b) の順 */
+#define P(a, n1, cls, len, c1, b, n2, k2, q, c2) {p_##a##b, ONLY_##q(pn_##a##b), a, b, K_##k2, c1, c2},
+#include "fs_dec_list.h"
+#undef P
+};
+#define COUNT(x) ((int)(sizeof(x) / sizeof((x)[0])))
+static uint16_t h_of[0x10000], s_of[0x10000];                    /* 命令の語 → h_list / s_list の番号 + 1 */
+
+/* m68kops.c の元の処理で行った後: 続きを表から実行する */
+#define RESUME do { cyc = m68ki_remaining_cycles - GUARD; const uint pc = cpu->pc; if (FS_UNLIKELY(cyc <= 0 || pc >= ROM_END || (pc & 1))) return; \
+    d = tbl + (pc >> 1); GO(d); } while (0)
+static void d_fallback(ARGS) {
+    const uint op = d->ir;
+    cpu->ppc = d->pc; cpu->pc = d->pc + 2; cpu->ir = op; m68ki_remaining_cycles = cyc + GUARD;
+    m68ki_instruction_jump_table[op]();
+    m68ki_remaining_cycles -= CYC_INSTRUCTION[op];
+    RESUME;
+}
+/* ILLEGAL 命令（止まる所・ループの早送りの印）: fs_illg を直接呼ぶ */
+static void d_illegal(ARGS) {
+    cpu->ppc = d->pc; cpu->pc = d->pc + 2; cpu->ir = 0x4AFC; m68ki_remaining_cycles = cyc + GUARD;
+    if (FS_UNLIKELY(!fs_illg(0x4AFC))) TAILCALL d_fallback(d, cyc, mem, cpu);
+    m68ki_remaining_cycles -= CYC_INSTRUCTION[0x4AFC];
+    if (FS_UNLIKELY(((const fs_dec *)tbl)->dirty)) return;       /* 入力の関数（Python）が P ROM を書き換えた */
+    RESUME;
+}
+
+/* ---- 解読（使う処理を選ぶ） ---- */
+static int in_table(uint a) { return a < ROM_END - TAIL && !(a & 1); }
+static int same_block(uint a, uint b) { return !((a ^ b) & ~(BLOCK - 1)); }
+/* 行き先が命令だけで決まる分岐（bra bsr bcc dbcc と、絶対番地の jmp jsr）なら 1。*t に行き先を入れる */
+static int target(const dop *d, uint *t) {
+    const uint op = d->ir;
+    if ((op & 0xF000) == 0x6000) { *t = d->pc + 2 + ((op & 0xFF) ? (uint)(int)(int8_t)op : (uint)(int)(int16_t)d[1].ir); return 1; }
+    if ((op & 0xF0F8) == 0x50C8) { *t = d->pc + 2 + (uint)(int)(int16_t)d[1].ir; return 1; }
+    if (op == 0x4EF9 || op == 0x4EB9) { *t = (uint)d[1].ir << 16 | d[2].ir; return 1; }
+    return 0;
+}
+/* 相対の分岐の行き先は、確かめずに項目へ移るので、表の中の偶数の番地でなければならない */
+static int branch_ok(const dop *d) { uint t; return !target(d, &t) || in_table(t) || d->ir == 0x4EF9 || d->ir == 0x4EB9; }
+/* d から先の命令が、N Z V C を読む前にすべて書き換えるか。メモリだけを扱う命令は、割り当ての外を読み書きすると、フラグを変えずに
+   そこで止まるので、その前のフラグも要る */
+static int flags_dead(const dop *d) {
+    for (int k = 0; k < 12; k++) {
+        const uint op = d->ir, h = h_of[op]; uint t;
+        if (!h || !in_table(d->pc + 2 * TAIL)) return 0;
+        const int cls = h_list[h - 1].cls;
+        if (cls == C_W) return 1;
+        if (cls == C_T) { d += h_list[h - 1].len; continue; }
+        if (((op & 0xFF00) != 0x6000 && op != 0x4EF9) || !target(d, &t) || !in_table(t)) return 0;      /* bra・jmp は先へ */
+        d = tbl + (t >> 1);
+    }
+    return 0;
+}
+/* d の命令の後で、N Z V C が要らないか */
+static int dead_after(const dop *d) {
+    const uint op = d->ir, h = h_of[op]; uint t;
+    if (h_list[h - 1].kind == K_S) return flags_dead(d + h_list[h - 1].len);
+    if (!target(d, &t) || !in_table(t) || !flags_dead(tbl + (t >> 1))) return 0;
+    if ((op & 0xFE00) == 0x6000 || op == 0x4EF9 || op == 0x4EB9) return 1;                                /* bra bsr jmp jsr */
+    return flags_dead(d + h_list[h - 1].len);
+}
+static dfn *choose(const dop *d) {
+    const uint op = d->ir, h = h_of[op], s = s_of[op]; uint t;
+    if (op == 0x4AFC) return d_illegal;
+    if (!h || !branch_ok(d)) return d_fallback;
+    const int len = h_list[h - 1].len; const dop *const e = d + len; const uint h2 = h_of[e->ir];
+    if (h_list[h - 1].kind == K_S) {
+        if (!same_block(d->pc, e->pc)) return d_fallback;        /* 区切りをまたぐ: d_fallback がクロック数を確かめる */
+        if (h2 && branch_ok(e) && in_table(e->pc)) {             /* 2 命令の組か */
+            const uint key = op << 16 | e->ir; int lo = 0, hi = COUNT(p_list) - 1;
+            while (lo < hi) { const int m = (lo + hi) >> 1; if (((uint)p_list[m].a << 16 | p_list[m].b) < key) lo = m + 1; else hi = m; }
+            if (p_list[lo].a == op && p_list[lo].b == e->ir && p_list[lo].c1 == CYC_INSTRUCTION[op] && p_list[lo].c2 == CYC_INSTRUCTION[e->ir]) {
+                const int k = p_list[lo].kind;
+                if (k == K_C || (same_block(d->pc, e->pc + 2 * h_list[h2 - 1].len) && (k == K_S || (target(e, &t) && same_block(d->pc, t)))))
+                    return p_list[lo].nf && dead_after(e) ? p_list[lo].nf : p_list[lo].fn;
+            }
+        }
+    }
+    const int nf = h_list[h - 1].nf && dead_after(d);
+    if (s && (s_list[s - 1].kind != K_F || (target(d, &t) && same_block(d->pc, t) && same_block(d->pc, e->pc))))
+        return nf ? s_list[s - 1].nf : s_list[s - 1].fn;
+    return nf ? h_list[h - 1].nf : h_list[h - 1].fn;
+}
+/* まだ解読していない項目 */
+static void d_decode(ARGS) {
+    dop *const w = (dop *)d;
+    w->cyc = CYC_INSTRUCTION[w->ir]; w->fn = choose(d);
+    GO(d);
+}
+
+/* 処理の終わりの呼び出しが、本当にジャンプになっているか。なっていないと、命令の数だけスタックを使ってしまう（実行の様子を記録する
+   ビルド FS_PGO=gen など）。moveq #0,d0 を 1,000 個続けて実行し、1 個のときとスタックの深さを比べる */
+static char *depth;
+static __attribute__((noinline)) void d_depth(ARGS) { (void)d; (void)cyc; (void)mem; (void)cpu; depth = __builtin_frame_address(0); }
+static int tail_ok(void) {
+    enum { N = 1000 };
+    dop *const t = calloc(N + 1, sizeof(dop)); m68ki_cpu_core c = m68ki_cpu; ptrdiff_t diff;
+    if (!t || !h_of[0x7000]) { free(t); return 0; }
+    for (int i = 0; i < N; i++) { t[i].fn = h_list[h_of[0x7000] - 1].fn; t[i].ir = 0x7000; }
+    t[N].fn = d_depth;
+    t[0].fn(t, 0, NULL, &c); diff = (ptrdiff_t)(intptr_t)depth;
+    t[N - 1].fn(t + N - 1, 0, NULL, &c); diff -= (ptrdiff_t)(intptr_t)depth;
+    free(t);
+    return diff > -N && diff < N;
+}
+
+/* ---- _tss_fastsim.c から使うもの ---- */
+fs_dec *fs_dec_new(void) {
+    static int ready = 0;                                        /* 1: 使える、-1: 使えない */
+    if (!ready) {
+        ready = -1;
+        if (CPU_TYPE_000 != m68ki_cpu.cpu_type || m68ki_cpu.cyc_bcc_notake_b != (uint)CYC_BCC_NOTAKE_B || m68ki_cpu.cyc_bcc_notake_w != CYC_BCC_NOTAKE_W ||
+            m68ki_cpu.cyc_dbcc_f_noexp != (uint)CYC_DBCC_F_NOEXP || m68ki_cpu.cyc_dbcc_f_exp != CYC_DBCC_F_EXP ||
+            m68ki_cpu.cyc_scc_r_true != CYC_SCC_R_TRUE || m68ki_cpu.cyc_shift != CYC_SHIFT) return NULL;
+        for (int op = 0; op < 0x10000; op++) {
+            void (*const f)(void) = m68ki_instruction_jump_table[op];
+            if (op && f == m68ki_instruction_jump_table[op - 1]) { h_of[op] = h_of[op - 1]; continue; }
+            for (int i = 0; i < COUNT(h_list); i++) if (fs_op_list[i] == f) { h_of[op] = (uint16_t)(i + 1); break; }
+        }
+        for (int i = 0; i < COUNT(s_list); i++)
+            if (h_of[s_list[i].ir] && s_list[i].cyc == CYC_INSTRUCTION[s_list[i].ir]) s_of[s_list[i].ir] = (uint16_t)(i + 1);
+        if (tail_ok()) ready = 1;
+    }
+    fs_dec *t = ready > 0 ? malloc(sizeof(fs_dec)) : NULL;
+    if (t) t->dirty = 1;
+    return t;
+}
+void fs_dec_free(fs_dec *t) { free(t); }
+void fs_dec_reset(fs_dec *t) { if (t) t->dirty = 1; }
+void fs_dec_build(fs_dec *t, const uint8_t *rom) {
+    if (!t || !t->dirty) return;
+    for (uint i = 0; i < N_OP; i++) {
+        dop *const w = &t->op[i];
+        w->fn = in_table(2 * i) ? d_decode : d_leave;
+        w->ir = (uint16_t)(2 * i < ROM_END ? fs_ld16(rom + 2 * i) : 0); w->cyc = 0; w->pc = 2 * i;
+    }
+    t->dirty = 0;
+}
+int fs_dec_execute(fs_dec *t, int num_cycles) {
+    m68ki_cpu_core *const cpu = &m68ki_cpu;
+    if (RESET_CYCLES) { const int rc = (int)RESET_CYCLES; RESET_CYCLES = 0; num_cycles -= rc; if (num_cycles <= 0) return rc; }
+    SET_CYCLES(num_cycles); m68ki_initial_cycles = num_cycles;
+    m68ki_check_interrupts();
+    if (!CPU_STOPPED) {
+        tbl = t->op;
+        do {
+            if (FS_UNLIKELY(t->dirty)) fs_dec_build(t, g_mem);
+            const uint pc = cpu->pc;
+            if (in_table(pc) && GET_CYCLES() > GUARD) {
+                const dop *d = tbl + (pc >> 1);
+                d->fn(d, GET_CYCLES() - GUARD, g_mem, cpu);
+            } else {                                             /* 1 命令ずつ（m68k_execute と同じ） */
+                cpu->ppc = pc; cpu->ir = fs_fetch_16(pc); cpu->pc = pc + 2;
+                m68ki_instruction_jump_table[cpu->ir]();
+                m68ki_remaining_cycles -= CYC_INSTRUCTION[cpu->ir];
+            }
+        } while (GET_CYCLES() > 0);
+        cpu->ppc = cpu->pc;
+    } else SET_CYCLES(0);
+    return m68ki_initial_cycles - GET_CYCLES();
+}
+#else
+fs_dec *fs_dec_new(void) { return NULL; }
+void fs_dec_free(fs_dec *t) { (void)t; }
+void fs_dec_reset(fs_dec *t) { (void)t; }
+void fs_dec_build(fs_dec *t, const unsigned char *rom) { (void)t; (void)rom; }
+int fs_dec_execute(fs_dec *t, int num_cycles) { (void)t; (void)num_cycles; return 0; }
+#endif

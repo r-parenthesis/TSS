@@ -15,6 +15,11 @@ extern uint8_t g_mapped_tab[1u << (24 - FS_PAGE_SHIFT)];   /* mapping of the cur
 extern const uint8_t *g_readonly;
 extern long long *g_rom_writes;
 void fs_fault(void);
+/* number of 1 bits (for the clock cycles of mulu / muls) */
+static inline unsigned fs_popcount(unsigned x) {
+    x -= x >> 1 & 0x55555555u; x = (x & 0x33333333u) + (x >> 2 & 0x33333333u);
+    return ((x + (x >> 4)) & 0x0F0F0F0Fu) * 0x01010101u >> 24;
+}
 
 #if defined(_MSC_VER)
 #include <stdlib.h>

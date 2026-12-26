@@ -2,7 +2,8 @@
 
 エージェントの先読み（`tss_sim.py`。unicorn で 68000 を動かす）を C の拡張モジュールにしたものです。
 68000 の実行には Musashi（MIT ライセンス。`fastsim_src/MUSASHI_README.txt`）を使います。
-使い方と結果は `tss_sim.GameSim` と同じで、先読み 1 回（24 フレーム）が約 4〜5 倍速くなります。
+使い方と結果は `tss_sim.GameSim` と同じで、先読み 1 回（24 フレーム）が約 4〜5 倍速くなります
+（2026-12-26 からは、命令を先に解読しておくことで、さらに約 3 倍速くなりました。下の「命令を先に解読しておく」）。
 
 ROM は含まれていません。各自の `twinspri.zip`（と `neogeo.zip`）を使ってください。
 
@@ -36,16 +37,25 @@ ROM は含まれていません。各自の `twinspri.zip`（と `neogeo.zip`）
    `reference: 96/96 match` と `OK` が出れば正しく動いています（Linux 版で求めた結果と同じ）。
    ほかに、表示の処理を飛ばす版（`skip display`）、エージェントと同じ入力の渡し方（`fast inputs`）、被弾で止める先読み
    （`stop on hit`）、候補をまとめた評価（`score`。`share`・`share = -1` も）、手順の操作のよける向き（`avoid`。C と Python の
-   計算）が、それぞれ同じ結果になるかも確かめます。正解と違ったときは、違った部分（`objects`（物体の一覧）・
+   計算）、小さいループの早送り（`loop fast-forward`）、命令を先に解読した表（`pre-decoded table`）、死神の動きの予測
+   （`reaper prediction`）、1 フレーム先の局面から続けた先読み（`next state`）、候補の評価の分担（`shared evaluation`）が、
+   それぞれ同じ結果になるかも確かめます。正解と違ったときは、違った部分（`objects`（物体の一覧）・
    `path`（自機の位置）・`boxes`（当たり判定の箱などの記録）・`ram`・`regs`）を示します。記録する値を変えたときは
    `--make-reference` で正解のファイルを作り直してください（2026-12-08 に、記録に自機の状態 `pstate` を加えた後の内容で作り直しました）。
    unicorn も入っていれば、`--unicorn` を付けると unicorn 版とも比べます。
 
 3. エージェントを起動すると、自動で高速版を使います（起動時に `[agent] lookahead: tss_fastsim.FastSim` と出ます）。
+   続けて `(skip display: on, pre-decoded: on)` と出ていれば、命令を先に解読した表も使っています。`pre-decoded: off` なら、
+   `.pyd` が古いか、表を使えないビルドです（結果は同じですが、先読みが約 3 倍遅くなります）。
 
    ```
    python tss_p2_agent.py --rom twinspri.zip --bios neogeo.zip --workers 3
    ```
+
+   `--workers 3` は、動きの候補の評価を、エージェント自身を含む 3 つのプロセスで分担する指定です（下の「候補の評価を複数の
+   CPU コアに分ける」）。`[agent] predictor ready (evaluation shared by 3 processes)` と出れば、分担しています。MAME も CPU を使うので、
+   CPU のコア数 - 1 までにしてください。付けなくても動き、選ぶ動きも同じです。
+   `[agent] think ahead: on` は、返事を送った後の空き時間に、次の局面を考えておく（先回り）という表示です（`--no-ahead` で止める）。
 
    `--sim unicorn` で今までの版、`--sim fast` で高速版だけ（なければエラー）を使います。
    高速版だけを使うなら、unicorn は入れなくても動きます。
@@ -93,20 +103,22 @@ ROM は含まれていません。各自の `twinspri.zip`（と `neogeo.zip`）
 
 - Linux / macOS: `python3 setup_fastsim.py build_ext --inplace`
 - Windows（Visual Studio の C++ ビルドツールがある場合）: `python setup_fastsim.py build_ext --inplace`
-  （MSVC でのビルドは試していません）
+  （MSVC でのビルドは試していません。MSVC では、命令を先に解読した表を使えないので、同梱の `.pyd` より遅くなります）
 - Linux から Windows 用を作る（MinGW-w64）: `sh build_fastsim_win.sh <Windows 版 Python の展開先> <313 など> <出力先>`。
   Windows 版 Python のヘッダと DLL は、NuGet の `python` パッケージ（`tools/` の中）にあります。
   同梱の `.pyd` はこの方法で作りました。
-- 実行の様子に合わせたビルド（PGO。Linux の gcc で約 5〜8% 速くなる）:
+- 実行の様子に合わせたビルド（PGO。Linux の gcc で約 1% 速くなる。命令を先に解読しておく前は約 5〜8%）:
   1. `FS_PGO=gen FS_PGO_DIR=$PWD/fastsim_pgo python3 setup_fastsim.py build_ext --inplace --force` で記録する版を作る
   2. その版でエージェントか `check_fastsim.py` を動かす（`fastsim_pgo/` に実行の様子が記録される）
   3. `FS_PGO=use FS_PGO_DIR=$PWD/fastsim_pgo python3 setup_fastsim.py build_ext --inplace --force` で作り直す
 
   同梱の Windows 用の `.pyd` は PGO なしです（Linux で記録した実行の様子は、MinGW の gcc では、いちばん時間のかかる
-  `m68k_execute` に使えなかったため）。
+  `m68k_execute` に使えなかったため）。記録する版（`FS_PGO=gen`）は、命令を先に解読した表を使いません。
 - 計測用の版: `FS_PROFILE=1 python3 setup_fastsim.py build_ext --inplace --force`。`_tss_fastsim.prof_enable()` の後、
   `prof_hist()`（先読み中の番地ごとの命令数。4 バイト × 8M、番地 ÷ 2 の順）と `prof_stats()`（C の中の時間）が使えます。
-  命令ごとに数えるので遅くなります。
+  命令ごとに数えるので遅くなります（命令を先に解読した表も使いません）。
+- `fastsim_src/m68kops.c` の命令の処理を変えたときは、`python3 fastsim_src/gen_dec_list.py` で `fs_dec_list.h` を書き直してから
+  ビルドします。
 
 ## 仕組みと注意
 
@@ -194,6 +206,41 @@ ROM は含まれていません。各自の `twinspri.zip`（と `neogeo.zip`）
 - **死神の動きの予測**（`_tss_fastsim.death_arrival`・`death_escape`、`fs_death.h`。2026-12-23。`--no-death-c` で止める）:
   `tss_p2_agent.py` の `death_arrival`・`Agent.death_escape_cont` と同じ計算を C で行います（約 30 倍速い）。結果は同じで、
   `check_fastsim.py` の `reaper prediction` の行で確かめます。C で扱わない値（整数でない位置など）のときは Python で計算します。
-- 上の 3 つがない古い `.pyd` でも、エージェントは動きます（速くならないだけ）。
+- **命令を先に解読しておく**（`fastsim_src/fs_dec.c`、`FastSim(..., dec=True)`。既定。エージェントでは `--no-dec` で止める。2026-12-26）:
+  Musashi の `m68k_execute` は、1 命令ごとに「命令の語を読む → 処理の表を引く → 呼び出す → 戻る」をくり返し、レジスタの番号や
+  続きの語も毎回取り出します。そこで、P ROM の固定の領域（`$000000`〜`$0FFFFF`）の番地ごとに、使う処理を書いておく表を作り、
+  処理の終わりから次の命令の処理へ直接移るようにしました。
+  - 処理は `m68kops.c` をもう一度コンパイルして作ります。命令の種類ごとの処理（333）のほかに、先読みでよく実行される命令の語
+    400 個と、続けて実行されることの多い 2 命令の組 500 個には、レジスタの番号などを決めた専用の処理があります
+    （`fs_dec_list.h`。`gen_dec_list.py` が書き出す）。後の命令が必ず書き換えるフラグ（N Z V C）は計算しません。
+  - 作業用 RAM と P ROM の固定の領域の外を読み書きする命令、そこにない命令（BIOS の呼び出しなど）、クロック数の上限の近くでは、
+    今までの処理で 1 命令ずつ実行します。止まる位置やクロック数も変わりません。
+  - エージェントの局面からの先読みが、`predict_run` で約 3.3 倍、`score_plans` で約 3.9 倍速くなりました（Linux の gcc。
+    `check_fastsim.py` の場合で 1 回 0.30 → 0.11 ms）。Windows での速さは測っていませんが、テストプレイで `pre-decoded: on` と
+    表示され、使えることを確かめました（2026-12-26）。
+  - 表のために、エージェントのプロセス 1 つにつき、メモリを約 8 MB 多く使います。
+  - 処理の終わりの呼び出しをジャンプにできるコンパイラ（gcc / clang。最適化あり）でだけ使えます。ジャンプになっているかは起動の
+    ときに確かめ、なっていなければ使いません。使えないビルド（MSVC・`FS_PGO=gen`・`FS_PROFILE`）では、自動で今までの処理になります。
+  - 確かめたこと: 乱数の状態で元の処理と比べ（すべての命令、すべての 2 命令の組、乱数の命令の並び。計 約 1,000 万回）、
+    エージェントの局面と壊した局面からの先読みでも比べました（約 4,500 件）。結果・RAM・レジスタ・フラグ・クロック数・fault の
+    数は、すべて同じでした。`check_fastsim.py` の `pre-decoded table` の行でも確かめます。
+- 上の 4 つ（早送り・読み書きの近道・死神の動きの予測・命令の解読）がない古い `.pyd` でも、エージェントは動きます（速くならないだけ）。
+- **候補の評価を複数の CPU コアに分ける**（`tss_score_pool.py`、`FastSim.pool`。エージェントの `--workers N`。2026-12-26）:
+  `score_plans` に渡した候補を、エージェント自身を含む N 個のプロセスで分担します。`.pyd` は今までのもので動きます。
+  - 拡張モジュールは、1 つのプロセスの中では同時に 1 つしか先読みできません（68000 の状態を 1 つだけ持つ）。そのため、スレッドではなく
+    プロセスで分けます。RAM（64KB）は共有メモリに 1 回だけ置き、候補の入力と結果はパイプで渡します（往復で約 0.05 ms）。
+  - エージェント自身も、大事な候補から順に評価します。手伝いのプロセスが遅れたとき（ほかのプログラムが CPU を使っているときなど）は、
+    少し待ってから、その分もエージェント自身が評価します。遅れた手伝いは、しばらく使いません。終わってしまったプロセスは外して続けます。
+  - 実戦の記録での評価 1,713 回で、1 つのプロセスの結果とすべて同じでした。評価 1 回の平均は、1 つで 1.67 ms、2 つで 1.02 ms、3 つで
+    0.78 ms、4 つで 0.70 ms でした（Linux、CPU 4 コア。Windows では測っていません）。
+  - 手伝いのプロセス 1 つにつき、メモリを約 30 MB 使います。
+  - 分担するのは、ふだんの動きの候補の評価だけです。1 匹撃ち・ボスアタックの誘い込み・救済など、途中の局面を Python で調べる先読みは
+    分けません。
+  - 2026-12-08 から 2026-12-26 の途中までの版では、`--workers` に 2 以上を付けると、C での評価をやめて、以前の遅い方式（候補ごとに Python で
+    評価する方式）に戻っていました。以前の方式は、今は学習済みの評価（`--value`）・unicorn・`--no-c-score` のときだけ使います。
+- **1 フレーム先の局面を作る**（エージェントの先回り `tss_p2_agent.Ahead`。`--no-ahead` で止める。2026-12-26）: `predict_run` で 1 フレームだけ
+  進めた後の RAM（`sim.u.mem_read`）とレジスタ（`sim.core.get_regs()`）は、画面の表示だけに使う欄と、1P が押すボタンで変わる所を除いて、
+  次に届く局面と同じです。エージェントは、返事を送った後の空き時間に、この局面での判断を済ませておきます（`perfect/README_perfect.md`
+  の「空き時間に次の局面を考えておく」）。
 - Musashi の CPU は 1 つのプロセスに 1 つです。`FastSim` を 1 つのプロセスで複数作っても使えますが、並列には動きません
-  （並列に動かすときは、今までどおり `--workers` で別のプロセスにします）。
+  （並列に動かすときは、上の `tss_score_pool.py` のように、別のプロセスにします）。

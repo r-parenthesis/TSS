@@ -15,6 +15,11 @@ extern uint8_t g_mapped_tab[1u << (24 - FS_PAGE_SHIFT)];   /* 今の Core の割
 extern const uint8_t *g_readonly;
 extern long long *g_rom_writes;
 void fs_fault(void);
+/* 1 のビットの数（mulu / muls のクロック数） */
+static inline unsigned fs_popcount(unsigned x) {
+    x -= x >> 1 & 0x55555555u; x = (x & 0x33333333u) + (x >> 2 & 0x33333333u);
+    return ((x + (x >> 4)) & 0x0F0F0F0Fu) * 0x01010101u >> 24;
+}
 
 #if defined(_MSC_VER)
 #include <stdlib.h>

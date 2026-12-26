@@ -340,13 +340,14 @@ class BossLure:
         fp = perfect._fire_ns()
         dg = getattr(perfect, "dodging", None)
         hold = FIRE if orbc is not None and orbc.holding else 0
+        rd = self.sim.u.mem_read
 
         def fn(i):
             tt = t + i - 1
             if dg is not None and tt < dg[2]:
                 return dg[0] if tt < dg[1] else 0
             b_, u_ = plan_bits(c, tt)
-            return PerfectPlayer._filter_fire(fp, b_, u_, key, entry, bytes(self.sim.u.mem_read(0x100000, 0x6000))) | hold
+            return PerfectPlayer._filter_fire(fp, b_, u_, key, entry, rd(0x100000 + P.P2F, 30 * 0x100), P.P2F) | hold
         r = self._run(st, None, fn)
         return r["boss"] is not None and r["hurt"] is None
 

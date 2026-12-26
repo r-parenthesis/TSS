@@ -771,6 +771,51 @@ python3 tss_shot_targets.py det --rom twinspri.zip --bios neogeo.zip --jobs 3 [-
   t=90-318), and the perfect came during clearing. The deadline never stopped a plan that went on to a perfect on its own.
 - The first version wrongly stopped 2 plans where a normal plan ran in an orb formation. Orb formations now use only `det_at_orb`.
 
+## Checking after a dodge that the plan still detonates (`COLLAPSE_CHECK`, `--no-collapse-check`, 2026-12-24)
+
+In the play test on 12/24 (`20261224_021736`, from frame 20828, formation 15), the agent got back to the plan late after dodging attacks, and the shots it
+fired on the way missed. It still followed the plan into the bottom left corner and waited there, got cornered by the zako coming down, and used a bomb.
+
+- When going back to the plan after a dodge, and nothing has been detonated yet, the rest of the plan is looked ahead up to the detonation deadline (`det_at` above + 30 frames).
+- If nothing detonates even after all remaining shots, and the deadline passes or the player is hit, the plan has collapsed.
+  - If delaying the remaining shots by 6, 12, 18 or 24 frames gives a perfect, delay them and go on.
+  - Otherwise give up the plan once the hit or the deadline is less than 60 frames away (`COLLAPSE_LEAD`), and clear the zako in normal play.
+    If it is further away, check again every 8 frames (the next dodge may put it right).
+- Not used for plans without a known deadline (fever formations, orb formations played with a normal plan, and so on).
+- 1P does not dodge in the look-ahead, so it is run with full 1P life; otherwise 1P could be K.O.ed and every zako would vanish.
+
+**Checked (simulator, against a 1P that does not dodge)**
+- The formation 15 scene above (8 ways of starting): before the change, a bomb was used in 6 of them. After it, no bomb in any of them, and no hit.
+- 97 scenes cut every 1500 frames from 5 records: the plan was given up 6 times. In 5 of them the version before the change did not get a perfect in that
+  formation either (in the other one that version did not meet the same formation, so it cannot be compared). No hits, before or after.
+
+## Stopping the plan earlier when there is no safe dodge (`RESCUE_CARRY_MIN`, `--rescue-carry`, 2026-12-26)
+
+In the play test on 12/26 (`20261226_004029`, from frame 79141, formation 13), 2P used a bomb. After it was predicted that the plan would be hit in
+22 frames, the plan went on while a move that keeps the perfect was searched for. When it was stopped 6 frames before the hit, there was no way out
+(the simulator shows that there was one until 4 frames before the plan was stopped).
+
+- **When to stop**: while the search is not finished, the plan now goes on only until **16 frames before the hit** (it was 6).
+- **Resuming the search**: after running out of time, the search should go on from the next candidate in the next frame, but it started over almost
+  every frame. Only one place to resume was kept, and it was lost when both kinds of rescue were checked in turn or when a frame checked twice.
+  The place is now kept for each kind.
+- `--rescue-carry 6` restores only the old time to stop.
+
+**Checked (simulator)**
+- The scene above (8 ways of starting, with the recorded inputs of 1P): before the change, a bomb was used in 7 of them. After it, none, and no hit.
+  With only the search fixed, it was still 7.
+- Matches between agents (12 starts x 2P as characters 5 and 6, 6000 frames each, 24 matches):
+
+| 2P | before | 16 (used) | 12 |
+|---|---|---|---|
+| bombs used | 8 | 3 | 4 |
+| hits taken | 0 | 0 | 0 |
+| perfects per minute | 7.0 | 6.9 (−0.1 ± 0.4) | 7.4 (+0.4 ± 0.5) |
+| attacks sent per minute | 99.5 | 99.9 (+0.4 ± 3.7) | 98.2 (−1.3 ± 3.1) |
+
+- The differences in perfects and attacks are within the error. In the scene above, 12 stops just before the way out closes, so 16 was chosen to
+  allow for late replies. Not tested in MAME.
+
 ## Checking whether the star coin was collected, and going to get it (formations 32-39, 2026-11-29)
 
 **Checking collection**
@@ -1407,6 +1452,9 @@ To reduce reply delays further, the lookahead of normal movement (when not runni
    One lookahead of 9 directions: 20.8 -> 15.8 ms with 2 worker processes, 17.3 -> 12.7 ms with 3 (about 30 ms without workers).
 3. **`--workers 1` is now treated the same as no workers**. One worker process cannot parallelize and is only slower due to the handoff
    (35 ms vs 29.5 ms). With 4 or more CPU cores, about `--workers 3` is recommended.
+
+(2026-12-26: `--workers` now works differently: N processes, the agent itself included, share the evaluation in C. See "Thinking about the
+next state in the idle time, and sharing the evaluation among several CPU cores" below.)
 
 ## Hits in the 2026-12-04 test play and what was fixed
 
@@ -2069,8 +2117,8 @@ Near the reaper, one decision took 30-40 ms on average (one frame is about 16.7 
 
 1 and 2 do not change the results (12,300 matches with `score_candidate`: 67 states x 41 candidates x stopping at a hit or not;
 without a limit, the closed loops with Python and C evaluation gave the same inputs for 12 states x 60 frames). The `score` line of
-`check_fastsim.py` checks this too. With the learned value (`--value`), `--workers` or unicorn, evaluation is done in Python as before
-(and the time limit is not used).
+`check_fastsim.py` checks this too. With the learned value (`--value`) or unicorn, evaluation is done in Python as before (and the time
+limit is not used). `--workers` 2 or more also used to go back to the evaluation in Python; since 2026-12-26 it shares the evaluation in C.
 
 Speed (per state in this environment, stopping at a hit):
 
@@ -2163,7 +2211,8 @@ attacks (sometimes 8 lookaheads in a row in one frame), and lookaheads from stat
    hit when following the plan is still some frames away, the aim-shift check, the check of moving to the edge to lure
    attacks) is cut at this time instead of `--frame-budget` (30 ms). The aim-shift check is put off to the next frame when less
    than `AIM_MIN_SOFT` (8 ms) of the soft time is left. The check of moving to the edge is split per lookahead and continues
-   from the next frame's state (`lure_job`).
+   from the next frame's state (`lure_job`). Since 2026-12-26, a lookahead is not started when it is not expected to fit in
+   this time ("Faster lookaheads and checks" below).
 4. **Do not repeat lookaheads from states that advance no frame** (`_stuck` in `tss_fastsim.FastSim`). Depending on where the
    CPU was when Lua took the state, about 0.2% of recorded states never reach the first frame boundary. The lookahead inputs
    are applied at frame boundaries, so a state that did not reach a boundary within some number of instructions does not
@@ -2446,6 +2495,7 @@ In recordings of 9 scenes with a reaper, 38% of the replies did not make it with
 
 1. **Faster lookahead** (`--no-hle` disables part of it) and **reaper prediction in C** (disable with `--no-death-c`).
    Neither changes the results (README_fastsim.md). The reaper prediction used to take about 2.8 ms per frame on average.
+   (On 2026-12-26 the lookahead became about 3 times faster still; disable with `--no-dec`. See "Faster lookaheads and checks" below.)
 2. **What is loaded at startup is excluded from garbage collection** (`gc.freeze`). Each time the millions of values in the plan JSON etc. were
    re-examined, about once per 1,000 frames, the reply stopped for around 200 ms.
 3. **The state from MAME is received in bulk** (`SockConn`). Previously there was one receive call per byte (about 1,200 per frame).
@@ -2468,3 +2518,88 @@ Time to reply when the recorded states are sent in order at 60 fps (Linux; the l
 With all time limits removed, the replies before and now were the same in all 10,481 states.
 In 63 free-running matches each from scenes with a reaper (run in the lookahead emulator, where the game waits for the reply), 2P was hit 0 times both before and now,
 and used 1 bomb before and 3 now. Timing on Windows and in real MAME matches has not been measured.
+
+## Faster lookaheads and checks (2026-12-26)
+
+To make fewer replies miss the frame (16.7 ms), the lookahead itself and the Python called during lookaheads became faster, and
+checks that are not expected to finish in time are now put off to the next frame.
+
+1. **Decode the instructions beforehand in the lookahead** (disable with `--no-dec`; README_fastsim.md, "Decoding the
+   instructions beforehand"). Lookaheads became about 3 times faster. The results do not change.
+2. **Lighter Python called every frame during lookaheads**. The lookaheads for the one-shot, the chain bridge, the rescue and others
+   inspect the position in a Python function every frame. With the faster lookahead, this part came to take most of the time.
+   - The slots that hold a formation zako are found without checking the 30 objects one by one (`tss_perfect.zako_mask`).
+   - Lookaheads whose returned list is not used make no record of each frame (`tss_perfect.run_quiet`).
+   - Only the needed parts of the RAM are read. When 1P presses nothing in the lookahead, no Python is called for 1P's input (`no_input`).
+
+   When the old and the new functions were run one after the other from the same positions during matches, the results of about
+   14,000 lookaheads were all the same. One lookahead of the one-shot check went from 4.1 to 1.3 ms (together with 1).
+3. **Put the next lookahead off to the next frame when it is not expected to fit in the soft time `FRAME_SOFT` (12 ms)**
+   (`PerfectPlayer._run_job`, `JOB_MARGIN`). The checks of moving to the edge, the one-shot, the chain bridge and the spawn shot, and
+   the check after a dodge of whether the plan has collapsed, are split per lookahead. Before, new lookaheads were started until the
+   soft time had passed, so the reply was late when one started just before it. Now one is started only if 1.2 times the longest one of
+   this frame fits in the time left. Because of this, a check can finish about one frame later.
+
+Comparison (matches with the game run in the lookahead emulator; 2P with 9 characters, 24 matches each, 3,000 frames per match; Linux,
+3 matches at the same time):
+
+| | Before | Now |
+|---|---|---|
+| Mean time to reply | 2.86 ms | 1.73 ms |
+| 99% | 17.1 ms | 9.9 ms |
+| Replies over 16 ms | 929 (1.3%) | 83 (0.1%) |
+| Perfects (per minute) | 8.5 | 8.6 |
+| Attacks sent (per minute) | 78 | 79 |
+| Hits on 2P / bombs used by 2P | 0 / 3 | 0 / 2 |
+
+Most of the replies that still take more than 16 ms are the rescue and the check of dodges. When a decision is urgent, they use up to
+`--frame-budget` (30 ms). Timing on Windows and in real MAME matches has not been measured.
+
+## Thinking about the next state in the idle time, and sharing the evaluation among several CPU cores (`Ahead`, `--workers`, 2026-12-26)
+
+Two mechanisms make the replies still earlier. Neither changes how the moves are chosen.
+
+1. **Thinking about the next state in the idle time** (thinking ahead; `tss_p2_agent.Ahead`; on by default, turned off by `--no-ahead`).
+   Until now Python only waited between sending a reply and the next state arriving (about 16 ms, while MAME runs the next frame). In this
+   time the state one frame ahead is now built with the lookahead and the input just sent, and the decision for it is made. When the next
+   state arrives, it is compared with the built one; if they are the same, the prepared input is sent at once. If not, the agent thinks
+   about the state that arrived, as before.
+   - The buttons 1P (the opponent) will press are unknown, so the lookahead assumes that 1P keeps holding the current ones. In frames where
+     1P changes the buttons, the state being thought about is one frame old only for the 1P player, shots and charge gauge. The 2P field
+     is the same.
+   - When other values differ too (1P used a bomb, the random numbers shifted, the reply was late and the game went on with another input,
+     etc.), the prepared input is not used. In the 56,247 states of three real match records this happened 52 times (0.09%). After a
+     difference, thinking ahead pauses for a short while (4 decisions; doubled each time it differs again).
+   - When the next state arrives before the thinking has finished, it is compared in the same way after the thinking ends.
+   - Not used in demo and practice (`--perfect-demo`, `--perfect-menu`, `--practice-1p`) and with `--sim unicorn`.
+   - When the connection to MAME ends, the number of times it was used etc. is shown in the line
+     `[agent] think ahead: ready when the state arrived ...`.
+2. **Sharing the evaluation of the candidates among several CPU cores** (`--workers N`, `tss_score_pool.py`; README_fastsim.md explains how).
+   The candidates of the evaluation in C (`score_plans`) are shared among N processes, the agent itself included. The evaluation takes about
+   1/1.6 of the time with 2 and about 1/2.1 with 3.
+   - The results are the same as without sharing: all replies were identical for all 79,729 states of three real match records (compared
+     with `--no-ahead`).
+   - Until now, `--workers` (2 or more) could not be used together with the evaluation in C (2026-12-08); giving it switched back to
+     evaluating each candidate in Python. In the version just before this section, the agent was faster without it (the mean time to
+     reply was 1.09 ms without it and 1.22 ms with `--workers 3`).
+   - The evaluation takes only about 15% of the time of a decision, so almost all of the gain comes from 1. Number 2 helps when thinking
+     ahead could not be used and when there is much to think about.
+
+Comparison (matches with the game run in the lookahead emulator at the real pace, 16.9 ms per frame; the opponent is the previous version; 2P
+with 9 characters, 24 matches each, 3,000 frames per match; Linux, 4 CPU cores, 3 matches at the same time):
+
+| | Before | Now (`--workers 3`) |
+|---|---|---|
+| Mean time to reply | 1.44 ms | 0.36 ms |
+| 95% | 4.4 ms | 0.5 ms |
+| 99% | 7.9 ms | 1.0 ms |
+| Replies over 8 ms | 693 | 33 |
+| Replies over 16 ms | 31 | 11 |
+| Perfects (per minute) | 8.5 | 9.0 |
+| Attacks sent (per minute) | 79 | 82 |
+| Hits on 2P / bombs used by 2P | 0 / 1 | 0 / 0 |
+
+In 70,192 of the 72,000 frames the input was ready when the state arrived (the next state came before the thinking had finished 40 times).
+The replies that still take more than 8 ms are situations in which the thinking does not fit in one frame even ahead of time (in the cases
+examined, the check of dodges and the rescue). The differences in strength are within the random variation.
+Not yet checked on Windows and in real MAME matches.

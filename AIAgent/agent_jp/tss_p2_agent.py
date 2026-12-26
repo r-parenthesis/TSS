@@ -29,8 +29,11 @@ decide() を書き換えて AI を作ります。
     （$10C007 / $10D007）、体力（$10C014 / $10D014。ラウンド開始時 40、0 になると負け）などを後から取り出せる。
     --record のときは、コンソールに出すログも同じフォルダの agent_log_<日付>_<時刻>.txt に書く（--no-log-file で止める）。
 
---workers N: 9 通りの候補の先読みを N 個のプロセスで並べて行う。1 つだと 1 回 40〜100 ミリ秒かかり、
-    1 フレーム（約 17 ミリ秒）に間に合わない。CPU のコア数 - 1 くらい（最大 9）にする。
+--workers N: 動きの候補の評価（24 フレーム先までの先読み）を、エージェント自身を含む N 個のプロセスで分担する（tss_score_pool.py）。
+    選ぶ動きは同じで、評価にかかる時間が 2 で約 1/1.6、3 で約 1/2.1 になる。4 より大きくしても、ほとんど変わらない。
+
+先回り（--no-ahead で止める）: 返事を送った後の空き時間に、先読みした次の局面での判断を済ませておき、次の状態が届いたらすぐに返す
+    （class Ahead）。
 
 通信の形式（1 行ずつ、改行区切り、数値は 10 進）:
     MAME -> Python
@@ -86,6 +89,7 @@ import select
 import tss_speeds as SPD
 import tss_attack_formula as AF
 import socket
+import struct
 import sys
 import time
 from dataclasses import dataclass, field
@@ -220,6 +224,46 @@ def parse_state(lines: List[str]) -> State:
                 st.boss.dx, st.boss.dy = o.dx, o.dy
                 break
     return st
+
+
+def state_from_ram(ram: bytes, regs, frame: int, ticks: Optional[int], hitbox, prev: Optional[State] = None) -> State:
+    """RAM（2P 側の見え方）から、Lua の read_state と同じ局面を作る。先回り（AHEAD）で、先読みした次の局面を考えるときに使う。
+    hitbox(番地): 絵の当たり判定の箱（先読みの hitbox）。prev: 1 つ前の局面（ボス関係の物体の移動量は、位置の差から求める）"""
+    v = 0xD000
+    u16 = lambda a: ram[a] << 8 | ram[a + 1]
+    st = State(frame, u16(0x5902), u16(0x5900), ram[0x5978] != 0,
+               sum(1 for a in range(0x5B00, 0x5F00, 0x100) if ram[a + 0x28] and ram[a + 0x68]),
+               u16(v + 0x88), u16(v + 0x8A), ram[v + 0x84] != 0, ram[v + 0x21], ram[v + 0x30] != 0, ram[v + 0x31] != 0,
+               None, ram[v + 0x288], u16(v + 0x28C), u16(v + 0x28E), ram, ticks, regs)
+    old = {o.slot: o for o in prev.objects if 20 <= o.kind <= 23} if prev is not None else {}
+    for slot in range(30):
+        a = 0x3400 + slot * 0x100
+        if not ram[a + 0x28]:
+            continue
+        kind, hp = ram[a + 0x7B], ram[a + 0x90]
+        y, x = _S4H.unpack_from(ram, a)[:2]
+        dx = dy = heading = dtimer = 0
+        if 1 <= kind <= 3 or 9 <= kind <= 12:
+            dx, dy = _S2h.unpack_from(ram, a + 0x68)
+        elif 20 <= kind <= 23:
+            o = old.get(slot)
+            if o is not None and o.kind == kind:
+                dx, dy = ((x - o.x + 0x8000) & 0xFFFF) - 0x8000, ((y - o.y + 0x8000) & 0xFFFF) - 0x8000
+        elif kind == 5:
+            heading, dtimer = u16(a + 0xD4), u16(a + 0x6C)
+            r = heading * 2 * math.pi / 0x8000
+            dx, dy = math.floor(st.death_speed * math.cos(r) + 0.5), math.floor(st.death_speed * math.sin(r) + 0.5)
+        if kind == 20 and st.boss is None:
+            st.boss = Boss(x, y, hp, ram[a + 0x40], dx, dy)
+        st.objects.append(Obj(kind, x, y, dx, dy, hp, ram[a + 0x96] != 0, hitbox(0x100000 + a), heading, dtimer, slot))
+    c = 0x5300
+    if ram[c + 0x28]:
+        dy, dx = _S2h.unpack_from(ram, c + 0x0C)
+        st.coin = Coin(u16(c + 2), u16(c), dx, dy, ram[c + 0x40], ram[c + 0x65], ram[c + 0x63], ram[c + 0x62])
+    return st
+
+
+_S4H, _S2h = struct.Struct(">4H"), struct.Struct(">2h")
 
 
 # ---------------------------------------------------------------------------
@@ -528,7 +572,9 @@ HIT_STATES_REAL = True
 PERFECT = None           # 編隊のパーフェクトの手順（tss_perfect_play.PerfectPlayer）。main() の --perfect で読み込む
 CHARGE = None            # 溜め撃ちのエキストラアタック（tss_charge.ChargeEX）。main() で作る（--no-charge-ex で止める）
 ORB_CHARGE = None        # オーブの編隊で溜め撃ち（段階 1）を溜めておき、オーブを起爆する（tss_orb_charge.OrbCharge）。main() で作る（--no-orb-charge で止める）
+BOSS_CHARGE = None       # 自分が送ったボスの攻撃に合わせて、溜め撃ち（段階 2）のエキストラアタックを届かせる（tss_boss_charge.BossCharge）。main() で作る（--no-boss-charge で止める）
 BOSS_LURE = None         # 返ってきたリバースアタックをザコの爆風に誘い込み、ボスアタックを送る（tss_boss_lure.BossLure）。main() で作る（--no-boss-lure で止める）
+REVERSE_SHOT = None      # ティンカー＆リンカーの溜め撃ちでリバースアタックを壊し、エキストラアタックを送る（tss_reverse_shot.ReverseShot）。main() で作る（--no-reverse-shot で止める）
 ZAKO_CLEAR = None        # 残ったザコを撃って片付ける（tss_zako_paths.ZakoClear）。main() で経路の表を読み込む（--no-zako-clear で止める）
 
 
@@ -716,8 +762,8 @@ def score_candidate(sim, ram: bytes, regs, inputs, kinds, margin, safe_gap, me_b
     return first_hit, min_gap, bomb_gain, wasted, coin_dist, value, real_hit, room
 
 
-# 候補の評価を別のプロセスで並べて行う（main() の --workers で作る）。
-# 9 通りの先読みは 1 つのプロセスだと 1 回 40〜100 ミリ秒かかり、1 フレーム（約 17 ミリ秒）に収まらない。
+# 候補の評価（score_candidate）を、別のプロセスで並べて行う以前の方式。学習済みの評価（--value）・unicorn・--no-c-score のときの
+# --workers で使う。ふだんの --workers は、C の評価（score_plans）を分担する（tss_score_pool.py。2026-12-26）
 EVAL_POOL = None
 _W_SIM = None
 VALUE_NET = None         # 学習済みの局面の評価（tss_learn.ValueNet）。main() の --value で読み込む
@@ -726,10 +772,11 @@ VALUE_NET = None         # 学習済みの局面の評価（tss_learn.ValueNet�
 # 先読み（tss_fastsim）で画面の表示の処理を飛ばす（--no-skip-display で止める）
 SKIP_DISPLAY = True
 SIM_HLE = True           # 先読みで、何も起きないループの繰り返しを C でまとめて進める（--no-hle で止める。fastsim_src/fs_hle.c）
+SIM_DEC = True           # 先読みで、68000 の命令を先に解読した表から実行する（--no-dec で止める。fastsim_src/fs_dec.c。2026-12-26）
 
 # 候補の評価を C の中で行う（tss_fastsim の score_plans。--no-c-score で止める。2026-12-08）。
 # score_candidate と同じ結果で、記録を Python の値にしないぶん速い。途中で向きを変える動きは、同じ始まりを 1 回だけ進める。
-# 学習済みの評価（--value）・別のプロセスでの評価（--workers）・unicorn のときは、今までどおり score_candidate を使う
+# 学習済みの評価（--value）・unicorn のときは、今までどおり score_candidate を使う
 C_SCORE = True
 # 1 回の判断で候補の評価に使う時間の上限（ミリ秒。--eval-budget。0 で上限なし。2026-12-08）。
 # 上限を過ぎたら残りの候補は評価しない（評価する順: 続けている動き・中心へ向かう動きなど → 今の方向 → 行きたい方向 → ほか）。
@@ -751,7 +798,7 @@ def new_game_sim(rom, bios, kind: str = "auto"):
     if kind in ("auto", "fast"):
         try:
             from tss_fastsim import FastSim
-            return FastSim(rom, bios, skip_display=SKIP_DISPLAY, hle=SIM_HLE)
+            return FastSim(rom, bios, skip_display=SKIP_DISPLAY, hle=SIM_HLE, dec=SIM_DEC)
         except ImportError:
             if kind == "fast":
                 raise
@@ -770,10 +817,10 @@ _W_RAM = (None, None)        # (番号, RAM)
 
 
 def _worker_init(script_dir, rom, bios, value_path=None, sim_kind="auto", shm_name=None, stop_on_hit=True,
-                 skip_display=True):
-    global _W_SIM, VALUE_NET, _W_SHM, STOP_ON_HIT, SKIP_DISPLAY
+                 skip_display=True, hle=True, dec=True):
+    global _W_SIM, VALUE_NET, _W_SHM, STOP_ON_HIT, SKIP_DISPLAY, SIM_HLE, SIM_DEC
     STOP_ON_HIT = stop_on_hit
-    SKIP_DISPLAY = skip_display
+    SKIP_DISPLAY, SIM_HLE, SIM_DEC = skip_display, hle, dec
     if script_dir not in sys.path:
         sys.path.insert(0, script_dir)
     _W_SIM = new_game_sim(rom, bios, sim_kind)
@@ -822,8 +869,7 @@ class Agent:
     """
     H = 24               # 何フレーム先まで見るか。速い攻撃（左右から加速してくる攻撃ザコなど）は、20 フレーム以上前から
                          # 逃げ始めないと間に合わないことがある（記録で確認: 12 だと気づいたときには手遅れだった）
-    REPLAN = 3           # 何フレームごとに選び直すか（9 通りの先読みは 1 つのプロセスで 1 回 100〜200 ミリ秒ほどかかる。
-                         # --workers で並べるとよい。間に合わないフレームは前の入力のまま進む）
+    REPLAN = 3           # 何フレームごとに選び直すか（9 通りの先読みは、tss_fastsim で 1 回 1〜3 ミリ秒ほどかかる）
     # 安全なときは選び直す間を延ばす（2026-12-03。先読みの回数を減らし、返事の遅れを減らす）:
     # 前に選んだ動きで H フレーム先まで箱が近づかず（すき間が SAFE_GAP 以上）、本当に当たることもないなら、
     # REPLAN_SAFE フレームごと（すき間が REPLAN_MID_GAP 以上なら REPLAN_MID フレームごと）に選び直す。ただし、新しい危ない物体（ザコ以外。死神・送られた攻撃・ボスとその弾・泡・オーブ）が
@@ -2601,6 +2647,139 @@ def tee_console(directory):
     return path
 
 
+# 先回り（Ahead。--no-ahead で止める。2026-12-26）
+AHEAD = False
+
+
+def _ahead_fields():
+    """先回りで作った局面と、届いた局面とで比べる RAM の場所: (始まりの番地の並び, それらを一度に取り出す struct)。比べないもの:
+    画面の表示だけに使う欄（先読みでは表示の処理を飛ばすので、作った局面では古いまま。tss_fastsim.SKIP_DISPLAY）と、
+    1P の自機・ショット・溜めゲージ（1P がこれから押すボタンは分からない。Ahead の説明）"""
+    m = bytearray(RAM_SIZE)
+    # 1P のフィールドの物体、2P 側のすべての物体、乱数・ゲーム内の時計・止まっている間の印など、両側の値、2P のボタン
+    for a, b in ((0x0000, 0x2000), (0x3400, 0x6800), (0xB910, 0xBB70), (0xBB74, 0xBC00), (0xC000, 0xE000), (0xFD9C, 0xFD9D)):
+        m[a:b] = b"\1" * (b - a)
+    for o in (*range(0x0000, 0x2000, 0x100), *range(0x3400, 0x6800, 0x100)):
+        for a, b in ((0x14, 0x18), (0x22, 0x26), (0x30, 0x36)):                             # 物体の表示の欄
+            m[o + a:o + b] = bytes(b - a)
+    for v in (0xC000, 0xD000):
+        for a, b in ((0x15, 0x16), (0x22, 0x23), (0x25, 0x26), (0x2C, 0x30), (0x60, 0x74)):   # 体力・点数などの表示の欄
+            m[v + a:v + b] = bytes(b - a)
+    for a, b in ((0xC080, 0xC0A8), (0xC0C2, 0xC0C4)):                                       # 1P の溜めゲージ・ボタン
+        m[a:b] = bytes(b - a)
+    starts, fmt, a = [], ">", 0
+    while a < RAM_SIZE:                         # 続いている所ごとに、比べる（s）か、とばす（x）
+        b = m.find(1 - m[a], a)
+        b = RAM_SIZE if b < 0 else b
+        fmt += f"{b - a}{'s' if m[a] else 'x'}"
+        if m[a]:
+            starts.append(a)
+        a = b
+    return starts, struct.Struct(fmt)
+
+
+class Ahead:
+    """先回り: 返事を送ってから次の状態が届くまで（MAME が次のフレームを進める約 16 ミリ秒）、Python は待っているだけだった。
+    その間に、返した入力で 1 フレーム先の局面を先読みで作り（make）、その局面で、いつもの判断（serve の think）を済ませておく。
+    次の状態が届いたら、作った局面と同じかを確かめ（check）、同じなら、用意しておいた入力をすぐに返す。違えば、届いた状態で考え直す。
+    考える局面は同じなので、選ぶ動きは変わらず、返事だけが早くなる。
+
+    1P（相手）がこれから押すボタンは分からないので、今のボタンを押し続けるものとして進める。1P がボタンを変えたフレームでは、1P の自機・
+    ショット・溜めゲージが 1 フレーム分だけ古いが、2P の盤面は同じなので、そのまま使う。ほかの値も違うとき（1P がボムを使った、
+    乱数がずれた、返事が間に合わず別の入力で進んだなど）は使わない（2026-12-26 の記録 3 本の 56,247 局面のうち 52 回）"""
+
+    STARTS, FIELDS = _ahead_fields()
+    HOLD, HOLD_MAX = 4, 240       # 違っていたら、この回数の判断の間は先回りを休む。続けて違うたびに 2 倍にする
+    GOOD = 60                     # この回数だけ続けて同じなら、休む回数を HOLD に戻す
+
+    def __init__(self, sim):
+        self.sim = sim
+        self.st = None            # 作った局面（考え終えて、次の状態を待っている）
+        self.val = ()             # その RAM のうち、届いた局面と比べる所（FIELDS）
+        self.out = (0, None)      # その局面で選んだ入力と、その次のフレームの見込みの入力
+        self.clock = None         # 考える前のエージェントの時計（違っていたら戻す）
+        self.hold = self.row = self.good = 0
+        self.hold_tick = None
+        self.same = self.differ = self.late = self.errors = 0
+        self.ms = self.ms_max = 0.0
+        self.where = {}           # 違っていた番地の種類ごとの回数
+
+    @staticmethod
+    def _tick(ram) -> int:
+        return ram[0xBB0A] << 8 | ram[0xBB0B]
+
+    def _usable(self, ram, regs) -> bool:
+        """対戦中（2P は人の操作の扱い、両方の体力が残っていて、2P は気絶中でない）で、ゲームが次のフレームを待っている局面か"""
+        return (FRAME_WAIT_PC[0] <= regs[17] <= FRAME_WAIT_PC[1] and ram[0x5928] != 0 and ram[0x597A] == 1 and ram[0x2528] != 0
+                and ram[0xD014] != 0 and ram[0xC014] != 0 and ram[0x5940] != STUN_STATE and self._tick(ram) < LOGIC_CAP - 1)
+
+    def make(self, st: State, bits: int, side: int = 2) -> Optional[State]:
+        """返事 bits で 1 フレーム進めた局面。先回りしないとき（対戦中でない、休んでいる間など）は None。side: 操作している側"""
+        self.st = None
+        ram, regs = st.ram, st.regs
+        if ram is None or regs is None or not self._usable(ram, regs):
+            return None
+        if self.hold > 0:
+            if self._tick(ram) != self.hold_tick:     # ゲームが止まっている間（練習メニューなど）は減らさない
+                self.hold -= 1
+                self.hold_tick = self._tick(ram)
+            return None
+        sim = self.sim
+        por, sim.p2_or = sim.p2_or, 0                 # 返した入力をそのまま使う（溜め撃ちで A を足す仕組みは、返事に入っている）
+        try:
+            if side == 1:
+                # 1P 側: 入れ替えた見え方のまま進めると、乱数を引く順番（ゲームは 1P から処理する）が変わるので、元の並びで進める
+                raw = swap_ram(ram)
+                n = len(sim.predict_run(raw, swap_regs(regs), 1, kinds=(), p2_input=raw[0xFD9C], p1_input=bits))
+            else:
+                n = len(sim.predict_run(ram, regs, 1, kinds=(), p2_input=bits, p1_input=ram[0xFD96]))
+        finally:
+            sim.p2_or = por
+        r = tuple(sim.core.get_regs())
+        m = bytes(sim.u.mem_read(0x100000, RAM_SIZE))
+        if side == 1:
+            r, m = swap_regs(r), swap_ram(m)
+            sim.u.mem_write(0x100000, m)              # 下の hitbox は、先読みのメモリの物体を見る
+        if n != 1 or not self._usable(m, r):
+            return None
+        ticks = None if st.ticks is None else st.ticks + ((self._tick(m) - self._tick(ram)) & 0xFFFF)
+        self.val = self.FIELDS.unpack(m)
+        self.st = state_from_ram(m, r, st.frame + 1, ticks, sim.hitbox, st)
+        return self.st
+
+    def check(self, st: State) -> str:
+        """届いた状態が、作った局面と同じか: "same" / "differ" / "mid"（ゲームの処理の途中。前の入力のまま、もう少し待つ）"""
+        ram, regs, nx = st.ram, st.regs, self.st
+        if ram is not None and regs is not None and ram[0x5928] and not FRAME_WAIT_PC[0] <= regs[17] <= FRAME_WAIT_PC[1]:
+            return "mid"
+        self.st = None
+        v = None if ram is None or regs is None or st.ticks != nx.ticks else self.FIELDS.unpack(ram)
+        if v == self.val:
+            self.same += 1
+            self.good += 1
+            if self.good >= self.GOOD:
+                self.row = 0
+            return "same"
+        self.differ += 1
+        self.row, self.good = self.row + 1, 0
+        self.hold = min(self.HOLD << min(self.row - 1, 10), self.HOLD_MAX)
+        k = "time"                                                   # 最初の違いの番地（記録用）
+        for a, x, y in zip(self.STARTS, v or (), self.val):
+            if x != y:
+                a += next(i for i in range(len(x)) if x[i] != y[i])
+                k = f"$10{a & 0xFF00:04X}+{a & 0xFF:02X}" if a < 0x6800 else f"$10{a:04X}"
+                break
+        self.where[k] = self.where.get(k, 0) + 1
+        return "differ"
+
+    def summary(self) -> str:
+        n = self.same + self.differ
+        w = ", ".join(f"{k} x{v}" for k, v in sorted(self.where.items(), key=lambda e: -e[1])[:8])
+        return (f"ready when the state arrived {self.same}, differed from the look-ahead {self.differ}{f' ({w})' if w else ''}, "
+                f"next state came first {self.late}, errors {self.errors}; thinking {self.ms / max(1, n):.2f} ms on average, "
+                f"{self.ms_max:.1f} ms at most")
+
+
 class SockConn:
     """MAME とのソケットの読み書き（tss_pipe.PipeConn と同じ使い方）。届いている分をまとめて受け取り、行・バイト数で取り出す。
     以前は makefile(buffering=0) の readline を使っていて、1 バイトごとに受信の呼び出しをしていた（1 フレームに約 1,200 回。2026-12-23）"""
@@ -2667,6 +2846,10 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
     perfect = PERFECT
     charge = CHARGE
     orbc = ORB_CHARGE
+    bossc = BOSS_CHARGE
+    bossc_err = 0
+    revs = REVERSE_SHOT
+    revs_err = 0
     blure = BOSS_LURE
     attach_perfect(agent, perfect)
     seq = None
@@ -2688,6 +2871,11 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
     else:
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            # 受け取る前のデータを置く場所を、状態 3 回分あまりに広げる（先回りで考えている間に次の状態が届いても、MAME の送る側を待たせない）
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 0x40000)
+        except OSError:
+            pass
         srv.bind((host, port))
         srv.listen(1)
         print(f"[agent] listening on {host}:{port}", file=sys.stderr)
@@ -2711,6 +2899,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
         last_lc = None
         still = last_bits = 0
         nodecide = False
+        ahead = Ahead(GAME_SIM) if AHEAD else None
 
         def open_rec():
             from tss_record import RecordWriter, new_path
@@ -2723,6 +2912,223 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
             # side = 1 のときも、記録するのは入れ替えた見え方（2P 側の形）。入れ替えは 2 回で元に戻る（tss_side.swap_ram）
             return RecordWriter(path, {"mode": mode, "p1_cpu": p1_cpu, "start": time.strftime("%Y-%m-%d %H:%M:%S"),
                                        "agent": type(agent).__name__, "side": side})
+
+        def think(st: State, early: bool = False):
+            """1 フレームの見張り（編隊・被弾・送られた攻撃）と判断。2P の入力を bits に入れ、次のフレームに押すと見込む入力
+            （返事に付ける。None なら bits と同じ）を返す。early: 先回り（Ahead）。返事を送った後に、先読みした次の局面で考えている"""
+            nonlocal bits, skipped, decided, errors, mid_skips, orbc_err, blure_err, bossc_err, revs_err, still, last_lc, last_bits
+            ram = st.ram
+            if seq is not None and ram is not None:
+                try:
+                    seq_update(seq, ram, st.frame)
+                except Exception:
+                    pass
+            try:
+                # 被弾を数える（毎フレーム。手順の実行中かどうかは、このフレームを考える前の状態）
+                agent.track_hurt(st, perfect is not None and getattr(perfect, "active", None) is not None)
+            except Exception:
+                pass
+            try:
+                agent.observe(st)             # 送られた攻撃の出現・飛び出し（手順の実行中も毎フレーム）
+            except Exception:
+                pass
+            hint = None        # 次のフレームに押すと見込む入力（返事に付ける。None なら今の入力と同じ）
+            if mode == "record":
+                bits = 0
+            elif nodecide:
+                # 先読みはしない。練習（1P 側へ編隊を出す）など、2P を操作しない処理だけ動かす
+                try:
+                    if perfect is not None and type(perfect).__name__ == "Practice1P":
+                        perfect.step(st)
+                except Exception:
+                    pass
+                bits = 0
+            elif STUN_MASH and ram is not None and ram[0x5940] == STUN_STATE:
+                # 気絶中: ふだんの先読みはせず、下で連打だけする（気絶中は動けずボムも出せない）。
+                # 手順の側は、編隊の始まりなどを見落とさないように毎フレーム呼ぶ（返す入力は使わない）
+                try:
+                    if perfect is not None:
+                        perfect.step(st)
+                    _survey_note(perfect, st, "stun", agent)
+                except Exception:
+                    pass
+            elif (MID_LOGIC_SKIP and st.regs is not None and ram is not None and ram[0x5928]
+                  and not (FRAME_WAIT_PC[0] <= st.regs[17] <= FRAME_WAIT_PC[1])):
+                mid_skips += 1        # ゲームの処理の途中の局面: 考えずに前の入力のまま（MID_LOGIC_SKIP）
+                if perfect is not None and hasattr(perfect, "latch_menu_c") and perfect.latch_menu_c(ram):
+                    try:
+                        pb = perfect.step(st)        # 練習メニューの C のフレーム: 考えないフレームでも、ここで編隊を出し直す
+                        if pb is not None:
+                            bits = pb
+                    except Exception:
+                        pass
+            elif not early and conn.pending():
+                skipped += 1          # 次の状態がもう届いている: 考えずに前の入力で追いつく
+                if perfect is not None and hasattr(perfect, "latch_menu_c") and perfect.latch_menu_c(ram):
+                    try:
+                        pb = perfect.step(st)        # 練習メニューの C のフレーム: 考えないフレームでも、ここで編隊を出し直す
+                        if pb is not None:
+                            bits = pb
+                    except Exception:
+                        pass
+            else:
+                # 返ってきたリバースアタックをザコの爆風に誘い込み、ボスアタックを送れるなら、その動きにする（溜め撃ち・手順より先）
+                lb = None
+                if blure is not None:
+                    try:
+                        lb = blure.step(st, agent, perfect, charge, orbc)
+                    except Exception:
+                        blure._drop()
+                        blure_err += 1
+                        if blure_err == 1 or blure_err % 100 == 0:
+                            import traceback
+                            print(f"[boss-lure] ERROR at frame {st.frame} (#{blure_err}):\n{traceback.format_exc()}",
+                                  file=sys.stderr, flush=True)
+                # 考える処理で例外が出ても、止まらずに続ける（記録が途切れないように）。例外は 1 回目と 100 回ごとに表示する
+                try:
+                    if lb is None and charge is not None:
+                        # 溜め撃ち: 溜め始める・放す時刻を決め、agent.charge_fire を決める（手順より先。溜めている間は手順を始めない）
+                        try:
+                            charge.update(st, agent, perfect)
+                        except Exception:
+                            agent.charge_fire = None
+                            charge.errors += 1
+                            if charge.errors == 1 or charge.errors % 100 == 0:
+                                import traceback
+                                print(f"[charge] ERROR at frame {st.frame} (#{charge.errors}):\n{traceback.format_exc()}",
+                                      file=sys.stderr, flush=True)
+                        if perfect is not None:
+                            perfect.charge_hold = charge.busy()
+                    if lb is None and orbc is not None:
+                        # オーブの編隊: 溜め撃ち（段階 1）を溜めておき、オーブを起爆できる時刻に放す（ChargeEX の後、手順より先）
+                        try:
+                            orbc.update(st, agent, perfect, charge)
+                        except Exception:
+                            orbc.want = None
+                            agent.charge_fire = None if charge is None or not charge.busy() else agent.charge_fire
+                            orbc_err += 1
+                            if orbc_err == 1 or orbc_err % 100 == 0:
+                                import traceback
+                                print(f"[orb-charge] ERROR at frame {st.frame} (#{orbc_err}):\n{traceback.format_exc()}",
+                                      file=sys.stderr, flush=True)
+                    if bossc is not None:
+                        # 自分のボスの攻撃に合わせる溜め撃ち（ChargeEX・OrbCharge の後、手順より先）
+                        try:
+                            if perfect is not None and charge is None:
+                                perfect.charge_hold = False
+                            if lb is None:
+                                bossc.update(st, agent, perfect, charge, orbc)
+                            else:
+                                bossc.interrupted()
+                        except Exception:
+                            bossc.interrupted()
+                            bossc_err += 1
+                            if bossc_err == 1 or bossc_err % 100 == 0:
+                                import traceback
+                                print(f"[boss-charge] ERROR at frame {st.frame} (#{bossc_err}):\n{traceback.format_exc()}",
+                                      file=sys.stderr, flush=True)
+                    if revs is not None:
+                        # ティンカー＆リンカー: 溜め撃ちでリバースアタックを壊す（ほかの溜め撃ちの後、手順より先）
+                        try:
+                            if lb is None:
+                                revs.update(st, agent, perfect, (charge is not None and charge.busy())
+                                            or (orbc is not None and orbc.want is not None)
+                                            or (bossc is not None and bossc.want is not None) or agent.charge_fire is not None)
+                                revs.begin_plan(st)
+                            else:
+                                revs.interrupted()
+                        except Exception:
+                            revs.interrupted()
+                            revs_err += 1
+                            if revs_err == 1 or revs_err % 100 == 0:
+                                import traceback
+                                print(f"[reverse-shot] ERROR at frame {st.frame} (#{revs_err}):\n{traceback.format_exc()}",
+                                      file=sys.stderr, flush=True)
+                    try:
+                        pb = perfect.step(st) if perfect is not None and lb is None else None
+                    finally:
+                        if revs is not None:
+                            revs.end_plan(st)
+                    # ゲームが止まっている（練習メニューを開いている間など。$10BB0A のゲームの処理の回数が増えない）ときは、
+                    # 先読みをせずにすぐ返す（止まった局面の先読みは遅く、返事が遅れて MAME 側の送り待ちがあふれるのを防ぐ）
+                    # Lua が数えた回数（st.ticks）が届いていれば、それで見る（999.98 秒の上限の後も、止まっているかが分かる）
+                    lc = st.ticks if st.ticks is not None else (ram[0xBB0A:0xBB0C] if ram is not None else None)
+                    # ゲーム内時間が上限（59999 = 999.98 秒）で止まった後は、ゲームが進んでいても増えないので、止まったとはみなさない
+                    still = still + 1 if (lc is not None and lc == last_lc and lc != LOGIC_CAP_B) else 0
+                    last_lc = lc
+                    if lb is not None:
+                        bits = lb
+                        hint = lb & ~FIRE
+                        _survey_note(perfect, st, "boss-lure", agent)
+                    elif pb is not None:
+                        bits = pb
+                        _survey_note(perfect, st, "plan" if getattr(perfect, "active", None) else "perfect", agent)
+                        if NEXT_HINT and hasattr(perfect, "next_hint"):
+                            hint = _next_hint(perfect, bits)
+                        if orbc is not None:
+                            # 手順の最後のショットの後は、A を押し続けて溜める（手順が撃つ番になったら放す）
+                            bits = orbc.filter(bits, True)
+                            if hint is not None and orbc.want is not None:
+                                hint = (hint & ~FIRE) | (bits & FIRE)
+                    elif still >= 3:              # 処理落ち（1〜2 フレーム）ではなく、止まっている（メニューを開いているなど）
+                        bits = 0                  # 何も押さない（練習メニューは 2P のボタンでも動くので、押したままにしない）
+                    else:
+                        agent.goal = perfect.prep_goal(st) if hasattr(perfect, "prep_goal") else None
+                        if ZAKO_CLEAR is not None:
+                            cg = agent.clear_goal(st, perfect)   # 残ったザコを片付ける（次の編隊の待つ位置より先）
+                            if cg is not None:
+                                agent.goal = cg
+                        if orbc is not None:
+                            og = orbc.goal_for(st)      # 溜め撃ちでオーブを起爆できる位置（片付け・待つ位置より先）
+                            if og is not None:
+                                agent.goal = og
+                        if revs is not None:
+                            rg = revs.goal_for(st, agent.goal)      # 下端を越えるリバースアタックをねらえる位置
+                            if rg is not None:
+                                agent.goal = rg
+                        g0 = agent.goal
+                        bits = agent.decide(st)
+                        if getattr(perfect, "survey", None) is not None:
+                            _survey_note(perfect, st, _survey_cat(agent, perfect, st, g0, bits), agent)
+                        if NEXT_HINT and hasattr(agent, "next_hint"):
+                            hint = _next_hint(agent, bits)
+                        if agent.charge_fire is not None:
+                            # 溜め撃ち: A は押し続ける・放す（ふだんの動きの撃つ・撃たないは使わない）
+                            bits = (bits & ~FIRE) | agent.fire_at(1)
+                            if hint is not None:
+                                hint = (hint & ~FIRE) | (FIRE if agent.charge_fire == "hold" else 0)
+                        if orbc is not None:
+                            bits = orbc.filter(bits, False)   # 手順がこのフレームで終わった: 手順の間の押し続けを続ける
+                            if hint is not None and orbc.want is not None:
+                                hint = (hint & ~FIRE) | (bits & FIRE)
+                    if bossc is not None:
+                        bits = bossc.filter(bits, pb is not None)
+                        if hint is not None and bossc.want is not None:
+                            hint = (hint & ~FIRE) | (bits & FIRE)
+                    if revs is not None:
+                        b0 = bits
+                        bits = revs.filter(st, bits, pb is not None)
+                        if bossc is not None:
+                            bossc.last_fire = bool(bits & FIRE)
+                        if hint is not None and (revs.want is not None or bits != b0):
+                            hint = (hint & ~FIRE) | (bits & FIRE)
+                    last_bits = bits
+                except Exception:
+                    errors += 1
+                    if errors == 1 or errors % 100 == 0:
+                        import traceback
+                        print(f"[agent] ERROR at frame {st.frame} (#{errors}, continuing):\n{traceback.format_exc()}",
+                              file=sys.stderr, flush=True)
+                    bits = 0
+                decided += 1
+            if (STUN_MASH and mode != "record" and not nodecide and ram is not None
+                    and ram[0x5940] == STUN_STATE):
+                # 気絶中は連打だけ（遅れて考えなかったフレームも、押す・離すが交互になるように）
+                bits = STUN_PATTERN[0] if last_bits != STUN_PATTERN[0] else STUN_PATTERN[1]
+                last_bits = bits
+                hint = STUN_PATTERN[1] if bits == STUN_PATTERN[0] else STUN_PATTERN[0]
+            return hint
+
         try:
             while True:
                 raw = f.readline()
@@ -2792,163 +3198,26 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                         ram = None
                     st.ram = ram
                     st.regs = regs if ram is not None and regs is not None and len(regs) == 18 else None
-                    if seq is not None and ram is not None:
-                        try:
-                            seq_update(seq, ram, st.frame)
-                        except Exception:
-                            pass
-                    try:
-                        # 被弾を数える（毎フレーム。手順の実行中かどうかは、このフレームを考える前の状態）
-                        agent.track_hurt(st, perfect is not None and getattr(perfect, "active", None) is not None)
-                    except Exception:
-                        pass
-                    try:
-                        agent.observe(st)             # 送られた攻撃の出現・飛び出し（手順の実行中も毎フレーム）
-                    except Exception:
-                        pass
-                    hint = None        # 次のフレームに押すと見込む入力（返事に付ける。None なら今の入力と同じ）
-                    if mode == "record":
-                        bits = 0
-                    elif nodecide:
-                        # 先読みはしない。練習（1P 側へ編隊を出す）など、2P を操作しない処理だけ動かす
-                        try:
-                            if perfect is not None and type(perfect).__name__ == "Practice1P":
-                                perfect.step(st)
-                        except Exception:
-                            pass
-                        bits = 0
-                    elif STUN_MASH and ram is not None and ram[0x5940] == STUN_STATE:
-                        # 気絶中: ふだんの先読みはせず、下で連打だけする（気絶中は動けずボムも出せない）。
-                        # 手順の側は、編隊の始まりなどを見落とさないように毎フレーム呼ぶ（返す入力は使わない）
-                        try:
-                            if perfect is not None:
-                                perfect.step(st)
-                            _survey_note(perfect, st, "stun", agent)
-                        except Exception:
-                            pass
-                    elif (MID_LOGIC_SKIP and st.regs is not None and ram is not None and ram[0x5928]
-                          and not (FRAME_WAIT_PC[0] <= st.regs[17] <= FRAME_WAIT_PC[1])):
-                        mid_skips += 1        # ゲームの処理の途中の局面: 考えずに前の入力のまま（MID_LOGIC_SKIP）
-                        if perfect is not None and hasattr(perfect, "latch_menu_c") and perfect.latch_menu_c(ram):
-                            try:
-                                pb = perfect.step(st)        # 練習メニューの C のフレーム: 考えないフレームでも、ここで編隊を出し直す
-                                if pb is not None:
-                                    bits = pb
-                            except Exception:
-                                pass
-                    elif conn.pending():
-                        skipped += 1          # 次の状態がもう届いている: 考えずに前の入力で追いつく
-                        if perfect is not None and hasattr(perfect, "latch_menu_c") and perfect.latch_menu_c(ram):
-                            try:
-                                pb = perfect.step(st)        # 練習メニューの C のフレーム: 考えないフレームでも、ここで編隊を出し直す
-                                if pb is not None:
-                                    bits = pb
-                            except Exception:
-                                pass
+                    got = None
+                    if ahead is not None and ahead.st is not None:
+                        if mode == "agent" and not nodecide:
+                            got = ahead.check(st)
+                        else:
+                            ahead.st = None
+                    if got == "mid":              # ゲームの処理の途中の局面: 前の入力のまま。用意した判断は、処理が終わった局面で使う
+                        mid_skips += 1
+                        hint = None
+                    elif got == "same":
+                        bits, hint = ahead.out
+                        ph = agent.prev_hurt_state
+                        if ph is not None:        # 作った局面のフレームの番号は、処理の途中の局面の分だけ少ない
+                            agent.prev_hurt_state = (ph[0], st.frame) + ph[2:]
                     else:
-                        # 返ってきたリバースアタックをザコの爆風に誘い込み、ボスアタックを送れるなら、その動きにする（溜め撃ち・手順より先）
-                        lb = None
-                        if blure is not None:
-                            try:
-                                lb = blure.step(st, agent, perfect, charge, orbc)
-                            except Exception:
-                                blure._drop()
-                                blure_err += 1
-                                if blure_err == 1 or blure_err % 100 == 0:
-                                    import traceback
-                                    print(f"[boss-lure] ERROR at frame {st.frame} (#{blure_err}):\n{traceback.format_exc()}",
-                                          file=sys.stderr, flush=True)
-                        # 考える処理で例外が出ても、止まらずに続ける（記録が途切れないように）。例外は 1 回目と 100 回ごとに表示する
-                        try:
-                            if lb is None and charge is not None:
-                                # 溜め撃ち: 溜め始める・放す時刻を決め、agent.charge_fire を決める（手順より先。溜めている間は手順を始めない）
-                                try:
-                                    charge.update(st, agent, perfect)
-                                except Exception:
-                                    agent.charge_fire = None
-                                    charge.errors += 1
-                                    if charge.errors == 1 or charge.errors % 100 == 0:
-                                        import traceback
-                                        print(f"[charge] ERROR at frame {st.frame} (#{charge.errors}):\n{traceback.format_exc()}",
-                                              file=sys.stderr, flush=True)
-                                if perfect is not None:
-                                    perfect.charge_hold = charge.busy()
-                            if lb is None and orbc is not None:
-                                # オーブの編隊: 溜め撃ち（段階 1）を溜めておき、オーブを起爆できる時刻に放す（ChargeEX の後、手順より先）
-                                try:
-                                    orbc.update(st, agent, perfect, charge)
-                                except Exception:
-                                    orbc.want = None
-                                    agent.charge_fire = None if charge is None or not charge.busy() else agent.charge_fire
-                                    orbc_err += 1
-                                    if orbc_err == 1 or orbc_err % 100 == 0:
-                                        import traceback
-                                        print(f"[orb-charge] ERROR at frame {st.frame} (#{orbc_err}):\n{traceback.format_exc()}",
-                                              file=sys.stderr, flush=True)
-                            pb = perfect.step(st) if perfect is not None and lb is None else None
-                            # ゲームが止まっている（練習メニューを開いている間など。$10BB0A のゲームの処理の回数が増えない）ときは、
-                            # 先読みをせずにすぐ返す（止まった局面の先読みは遅く、返事が遅れて MAME 側の送り待ちがあふれるのを防ぐ）
-                            # Lua が数えた回数（st.ticks）が届いていれば、それで見る（999.98 秒の上限の後も、止まっているかが分かる）
-                            lc = st.ticks if st.ticks is not None else (ram[0xBB0A:0xBB0C] if ram is not None else None)
-                            # ゲーム内時間が上限（59999 = 999.98 秒）で止まった後は、ゲームが進んでいても増えないので、止まったとはみなさない
-                            still = still + 1 if (lc is not None and lc == last_lc and lc != LOGIC_CAP_B) else 0
-                            last_lc = lc
-                            if lb is not None:
-                                bits = lb
-                                hint = lb & ~FIRE
-                                _survey_note(perfect, st, "boss-lure", agent)
-                            elif pb is not None:
-                                bits = pb
-                                _survey_note(perfect, st, "plan" if getattr(perfect, "active", None) else "perfect", agent)
-                                if NEXT_HINT and hasattr(perfect, "next_hint"):
-                                    hint = _next_hint(perfect, bits)
-                                if orbc is not None:
-                                    # 手順の最後のショットの後は、A を押し続けて溜める（手順が撃つ番になったら放す）
-                                    bits = orbc.filter(bits, True)
-                                    if hint is not None and orbc.want is not None:
-                                        hint = (hint & ~FIRE) | (bits & FIRE)
-                            elif still >= 3:              # 処理落ち（1〜2 フレーム）ではなく、止まっている（メニューを開いているなど）
-                                bits = 0                  # 何も押さない（練習メニューは 2P のボタンでも動くので、押したままにしない）
-                            else:
-                                agent.goal = perfect.prep_goal(st) if hasattr(perfect, "prep_goal") else None
-                                if ZAKO_CLEAR is not None:
-                                    cg = agent.clear_goal(st, perfect)   # 残ったザコを片付ける（次の編隊の待つ位置より先）
-                                    if cg is not None:
-                                        agent.goal = cg
-                                if orbc is not None:
-                                    og = orbc.goal_for(st)      # 溜め撃ちでオーブを起爆できる位置（片付け・待つ位置より先）
-                                    if og is not None:
-                                        agent.goal = og
-                                g0 = agent.goal
-                                bits = agent.decide(st)
-                                if getattr(perfect, "survey", None) is not None:
-                                    _survey_note(perfect, st, _survey_cat(agent, perfect, st, g0, bits), agent)
-                                if NEXT_HINT and hasattr(agent, "next_hint"):
-                                    hint = _next_hint(agent, bits)
-                                if agent.charge_fire is not None:
-                                    # 溜め撃ち: A は押し続ける・放す（ふだんの動きの撃つ・撃たないは使わない）
-                                    bits = (bits & ~FIRE) | agent.fire_at(1)
-                                    if hint is not None:
-                                        hint = (hint & ~FIRE) | (FIRE if agent.charge_fire == "hold" else 0)
-                                if orbc is not None:
-                                    bits = orbc.filter(bits, False)   # 手順がこのフレームで終わった: 手順の間の押し続けを続ける
-                                    if hint is not None and orbc.want is not None:
-                                        hint = (hint & ~FIRE) | (bits & FIRE)
+                        if got == "differ":       # 届いた状態で考え直す
+                            agent.logic_t, agent.logic_prev = ahead.clock
                             last_bits = bits
-                        except Exception:
-                            errors += 1
-                            if errors == 1 or errors % 100 == 0:
-                                import traceback
-                                print(f"[agent] ERROR at frame {st.frame} (#{errors}, continuing):\n{traceback.format_exc()}",
-                                      file=sys.stderr, flush=True)
-                            bits = 0
-                        decided += 1
-                    if (STUN_MASH and mode != "record" and not nodecide and ram is not None
-                            and ram[0x5940] == STUN_STATE):
-                        # 気絶中は連打だけ（遅れて考えなかったフレームも、押す・離すが交互になるように）
-                        bits = STUN_PATTERN[0] if last_bits != STUN_PATTERN[0] else STUN_PATTERN[1]
-                        last_bits = bits
-                        hint = STUN_PATTERN[1] if bits == STUN_PATTERN[0] else STUN_PATTERN[0]
+                            decided -= 1
+                        hint = think(st)
                     if perfect is not None:
                         for addr, data in perfect.pop_writes():
                             for i, v in enumerate(data):
@@ -2959,6 +3228,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                         # 3 つ目の数は次のフレームに押すと見込む入力（NEXT_HINT）。MAME の Lua は、次のフレームへの返事が py_timeout
                         # までに来なかったとき、前の入力の代わりにこれを使う（古い版の Lua は 3 つ目の数を読まない）
                         f.write(b"A %d %d %d\n" % (bits, st.frame, bits if hint is None else hint))
+                    idle = not nodecide and mode == "agent"
                     nodecide = False
                     if record_dir:
                         if rec is None:
@@ -2966,10 +3236,34 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                         rec.write(st.frame, bits, st.regs, st.ram, st.ticks)
                         if rec.frames >= record_rotate:
                             rec.close(); rec = open_rec()
+                    seen = st                     # エージェントが最後に考えた局面
+                    if ahead is not None and ahead.st is not None:
+                        seen = ahead.st           # 処理の途中の局面だった: 用意した判断が残っている
+                    elif ahead is not None and idle and not conn.pending():
+                        # 先回り: 次の状態が届くまでの空き時間に、次の局面を作って、判断まで済ませておく
+                        sent, t0 = bits, time.perf_counter()
+                        try:
+                            nx = ahead.make(st, bits, side)
+                        except Exception:
+                            nx = ahead.st = None
+                            ahead.errors += 1
+                            if ahead.errors == 1 or ahead.errors % 100 == 0:
+                                import traceback
+                                print(f"[ahead] ERROR at frame {st.frame} (#{ahead.errors}):\n{traceback.format_exc()}",
+                                      file=sys.stderr, flush=True)
+                        if nx is not None:
+                            ahead.clock = agent.logic_t, agent.logic_prev
+                            agent.frame_t0 = t0
+                            hint = think(nx, True)
+                            ahead.out = bits, hint
+                            bits, seen = sent, nx
+                            t = 1000 * (time.perf_counter() - t0)
+                            ahead.ms, ahead.ms_max = ahead.ms + t, max(ahead.ms_max, t)
+                            ahead.late += conn.pending()
                     if (Agent.ENGULF_COUNT and GAME_SIM is not None and mode != "record"
                             and not conn.pending()):
                         try:
-                            agent.engulf_judge(st, GAME_SIM)      # 返事の後の空き時間に（数えるだけ）
+                            agent.engulf_judge(seen, GAME_SIM)    # 返事の後の空き時間に（数えるだけ）
                         except Exception:
                             pass
                     if log and st.frame % 60 == 0:
@@ -2990,10 +3284,18 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
             rec.close()
         agent.end_hurt_round()                # 途中で切れたラウンドの被弾も出す
         print(f"[agent] normal play: {agent.stats}", file=sys.stderr)
+        if ahead is not None:
+            print(f"[agent] think ahead: {ahead.summary()}", file=sys.stderr)
+        if getattr(GAME_SIM, "pool", None) is not None:
+            print(f"[agent] shared evaluation: {GAME_SIM.pool.summary()}", file=sys.stderr)
         if charge is not None:
             print(f"[agent] charge attacks: {charge.summary()}", file=sys.stderr)
         if orbc is not None:
             print(f"[agent] orb charge: {orbc.summary()}", file=sys.stderr)
+        if bossc is not None:
+            print(f"[agent] boss charge: {bossc.summary()}", file=sys.stderr)
+        if revs is not None:
+            print(f"[agent] reverse shot: {revs.summary()}", file=sys.stderr)
         if blure is not None:
             print(f"[agent] boss lure: {blure.summary()}", file=sys.stderr)
         if perfect is not None and hasattr(perfect, "aim_stats"):
@@ -3004,6 +3306,8 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                   file=sys.stderr)
             if getattr(perfect, "det_stats", None) is not None:
                 print(f"[agent] detonation check: gave up {perfect.det_stats['aborted']} plans", file=sys.stderr)
+                print(f"[agent] plan check after dodges: checked {perfect.det_stats['collapse_checked']}, "
+                      f"delayed the shots {perfect.det_stats['collapse_delayed']}, gave up {perfect.det_stats['collapsed']}", file=sys.stderr)
             if getattr(perfect, "os_stats", None) is not None:
                 o_ = perfect.os_stats
                 print(f"[agent] one-shot check: checked {o_['checked']}, kept the plan {o_['kept']}, switched {o_['switched']}; "
@@ -3054,8 +3358,9 @@ def main():
                     help="手順の途中で危ない物体が近いとき、手順を続けるのに必要な当たり判定の箱のすき間（ドット。既定 1）。"
                          "これ以下になるなら続けない（--no-continue-margin なら使わない）")
     ap.add_argument("--workers", type=int, default=0,
-                    help="候補の先読みを並べて行うプロセスの数（0 = しない。CPU のコア数 - 1 くらいがよい。最大 9 で十分。"
-                         "1 は並べられず受け渡しの分だけ遅いので、0 と同じに扱う）")
+                    help="動きの候補の評価を分担するプロセスの数（エージェント自身を含む。0 か 1 = 分担しない）。結果は同じで、"
+                         "評価にかかる時間が 2 で約 1/1.6、3 で約 1/2.1 になる。MAME も CPU を使うので、CPU のコア数 - 1 まで。"
+                         "4 より大きくしても、ほとんど変わらない（tss_score_pool.py）")
     ap.add_argument("--record", default=None, metavar="DIR", help="届いた状態をすべて DIR に記録する（tss_record.py）")
     ap.add_argument("--no-log-file", action="store_true",
                     help="--record のとき、コンソールに出すログ（標準出力・標準エラー出力）を DIR/agent_log_<日付>_<時刻>.txt にも"
@@ -3198,6 +3503,10 @@ def main():
                          "C の評価のときだけ）")
     ap.add_argument("--no-hle", action="store_true",
                     help="先読み（tss_fastsim）で、何も起きないループの繰り返しを C でまとめて進めるのをやめる（結果は同じで、まとめる方が速い）")
+    ap.add_argument("--no-dec", action="store_true",
+                    help="先読み（tss_fastsim）で、68000 の命令を先に解読した表から実行するのをやめる（結果は同じで、表を使う方が約 3 倍速い）")
+    ap.add_argument("--no-ahead", action="store_true",
+                    help="先回り（返事を送った後の空き時間に、次の局面を先読みで作って、判断まで済ませておく）をやめ、状態が届いてから考える")
     ap.add_argument("--no-death-c", action="store_true",
                     help="死神の動きの予測を C ではなく Python で計算する（結果は同じで、C の方が速い）")
     ap.add_argument("--no-stop-on-hit", action="store_true",
@@ -3230,6 +3539,14 @@ def main():
                     help="先読みで、はじかれた硬直・気絶（$105940 = 5・6）に入るのを被弾とみなさない（体力が減るときだけ被弾）")
     ap.add_argument("--no-inv-death", action="store_true",
                     help="気絶が解けた後の無敵時間（$10597C）を、死神の到達予測に反映しない")
+    ap.add_argument("--no-orb-over-charge", action="store_true",
+                    help="自分のフィールドにオーブが来るときも、溜め撃ち（段階 2）のエキストラアタックを優先する（既定ではオーブを優先し、"
+                         "溜めるのをやめる。tss_charge.ChargeEX.ORB_FIRST）")
+    ap.add_argument("--rescue-carry", type=int, default=None, metavar="N",
+                    help="手順どおりでは当たると分かり、かわし方を調べ切れていないとき、当たる N フレーム前には手順をやめて、"
+                         "ふだんの避け方に戻る（既定 16。2026-12-26 より前は 6）")
+    ap.add_argument("--no-collapse-check", action="store_true",
+                    help="かわした後に手順へ戻るとき、手順がもう起爆しないかを先読みで確かめて、だめならやめる処理を止める（COLLAPSE_CHECK）")
     ap.add_argument("--no-charge-ex", action="store_true",
                     help="溜め撃ち（段階 2）のエキストラアタックを送らない（既定では、相手に perfect/charge_ex.json の編隊"
                          "（今は編隊 12 と泡の編隊 32〜39）が出るときに送る。README_charge.md）")
@@ -3239,6 +3556,19 @@ def main():
     ap.add_argument("--no-orb-charge", action="store_true",
                     help="オーブの編隊で、溜め撃ち（段階 1）を溜めておき、オーブの近くのザコを撃ってオーブを起爆するしくみを止める"
                          "（tss_orb_charge.py）")
+    ap.add_argument("--no-boss-charge", action="store_true",
+                    help="自分が送ったボスの攻撃に合わせて、溜め撃ち（段階 2）のエキストラアタックを送るしくみを止める（tss_boss_charge.py）")
+    ap.add_argument("--boss-charge-plan-first", action="store_true",
+                    help="その溜め撃ちがパーフェクトの手順とぶつかるとき、手順をやめずに、溜め撃ちをあきらめる")
+    ap.add_argument("--no-boss-charge-early", action="store_true",
+                    help="その溜め撃ちを、ボスの攻撃の種類が分かる（送ってから 56 フレーム）前には溜め始めない")
+    ap.add_argument("--no-boss-charge-exact", action="store_true",
+                    help="リアリーのボスの炎に、エキストラアタックの到達をぴったり合わせるしくみを止める（ほかの攻撃と同じ合わせ方にする）")
+    ap.add_argument("--boss-charge-fever", action="store_true",
+                    help="その溜め撃ちを、自分のフィーバー中にも使う（合う回数は増えるが、攻撃の合計は減る）")
+    ap.add_argument("--no-reverse-shot", action="store_true",
+                    help="ティンカー＆リンカーの溜め撃ちを 8 方向に撃ち分けて、リバースアタックを壊し、エキストラアタックを送るしくみを止める"
+                         "（tss_reverse_shot.py）")
     ap.add_argument("--no-orb-plan-hold", action="store_true",
                     help="オーブの編隊で、手順の実行中（最後のショットの後）は押し続けない（ふだんの動きの間だけ溜める）")
     ap.add_argument("--charge-config", default=None, metavar="JSON",
@@ -3258,7 +3588,7 @@ def main():
         tee_console(a.record)
     script_dir = os.path.dirname(os.path.abspath(__file__))
     sys.path.insert(0, script_dir)          # tss_sim.py / tss_record.py は同じフォルダに置く
-    global STOP_ON_HIT, SKIP_DISPLAY, C_SCORE, EVAL_BUDGET_MS, FRAME_EVAL_MS, DEATH_C, SIM_HLE
+    global STOP_ON_HIT, SKIP_DISPLAY, C_SCORE, EVAL_BUDGET_MS, FRAME_EVAL_MS, DEATH_C, SIM_HLE, SIM_DEC
     STOP_ON_HIT = not a.no_stop_on_hit
     C_SCORE = not a.no_c_score
     if a.eval_budget is not None:
@@ -3267,12 +3597,14 @@ def main():
         FRAME_EVAL_MS = a.frame_eval
     DEATH_C = not a.no_death_c
     SIM_HLE = not a.no_hle
+    SIM_DEC = not a.no_dec
     SKIP_DISPLAY = not a.no_skip_display
     if a.rom:
         global GAME_SIM, EVAL_POOL, VALUE_NET, EVAL_SHM
         GAME_SIM = new_game_sim(a.rom, a.bios, a.sim)
         print(f"[agent] lookahead: {type(GAME_SIM).__module__}.{type(GAME_SIM).__name__}"
-              + (f" (skip display: {'on' if GAME_SIM.skip_display else 'off'})" if hasattr(GAME_SIM, "skip_display") else ""),
+              + (f" (skip display: {'on' if GAME_SIM.skip_display else 'off'}, pre-decoded: "
+                 f"{'on' if getattr(GAME_SIM.core, 'dec', False) else 'off'})" if hasattr(GAME_SIM, "skip_display") else ""),
               file=sys.stderr)
         m_, s_ = SPD.read_tables(GAME_SIM.u.mem_read)
         if m_ != SPD.MOVE or s_ != SPD.SHOT:
@@ -3284,19 +3616,25 @@ def main():
             from tss_learn import ValueNet
             VALUE_NET = ValueNet.load(value_path)
             print(f"[agent] value net {value_path}", file=sys.stderr)
-        if a.workers == 1:
-            # 処理プロセスが 1 つでは並べて行えず、受け渡しの分だけ遅くなる（2026-12-03 の測定: 9 候補で 35 ms、
-            # 使わないとき 29.5 ms）。使わないときと同じにする
-            print("[agent] --workers 1 is slower than no workers (no parallelism, only overhead); using no workers",
-                  file=sys.stderr)
-        if a.workers > 1:
+        shared = 1                               # 候補の評価を分担するプロセスの数（エージェント自身を含む）
+        if a.workers > 1 and C_SCORE and VALUE_NET is None and getattr(GAME_SIM, "FAST_SCORE", False):
+            # C の評価（score_plans）を、手伝いのプロセスと分担する（2026-12-26）
+            if a.workers > (os.cpu_count() or a.workers):
+                print(f"[agent] WARNING: --workers {a.workers} is more than the {os.cpu_count()} CPU cores of this PC", file=sys.stderr)
+            from tss_score_pool import ScorePool
+            GAME_SIM.pool = ScorePool(a.workers, os.path.abspath(a.rom), os.path.abspath(a.bios) if a.bios else None,
+                                      log=lambda m: print(m, file=sys.stderr, flush=True),
+                                      skip_display=SKIP_DISPLAY, hle=SIM_HLE, dec=SIM_DEC)
+            shared = len(GAME_SIM.pool)
+        elif a.workers > 1:
+            # 学習済みの評価（--value）・unicorn・--no-c-score のとき: 以前の、候補ごとに Python で評価する方式
             import multiprocessing as mp
             from multiprocessing import shared_memory
             EVAL_SHM = shared_memory.SharedMemory(create=True, size=RAM_SIZE)
             EVAL_POOL = mp.Pool(min(a.workers, len(MOVES)), initializer=_worker_init,
                                 initargs=(script_dir, os.path.abspath(a.rom), os.path.abspath(a.bios) if a.bios else None,
                                           value_path, a.sim, EVAL_SHM.name, not a.no_stop_on_hit,
-                                          not a.no_skip_display))
+                                          not a.no_skip_display, not a.no_hle, not a.no_dec))
             import atexit
 
             def _free_shm():
@@ -3309,7 +3647,8 @@ def main():
                 except Exception:
                     pass
             atexit.register(_free_shm)
-        print(f"[agent] predictor ready (workers {a.workers})", file=sys.stderr)
+            shared = min(a.workers, len(MOVES))
+        print("[agent] predictor ready" + (f" (evaluation shared by {shared} processes)" if shared > 1 else ""), file=sys.stderr)
     global PERFECT
     lib_path = a.perfect
     if lib_path == "auto":
@@ -3360,6 +3699,9 @@ def main():
         PERFECT.DEATH_RUN = not a.no_death_run
         PERFECT.BUBBLE12 = not a.no_bubble12
         PERFECT.DET_DEADLINE = not a.no_det_deadline
+        PERFECT.COLLAPSE_CHECK = not a.no_collapse_check
+        if a.rescue_carry is not None:
+            PERFECT.RESCUE_CARRY_MIN = a.rescue_carry
         PERFECT.ONE_SHOT = not a.no_one_shot
         PERFECT.FEVER_BRIDGE = not a.no_fever_bridge
         PERFECT.FEVER_SPAWN = not a.no_fever_spawn
@@ -3388,6 +3730,7 @@ def main():
         from tss_charge import ChargeEX, CONFIG_PATH
         cpath = a.charge_config or CONFIG_PATH
         CHARGE = ChargeEX(cpath)
+        CHARGE.ORB_FIRST = not a.no_orb_over_charge
         print(f"[agent] charge attacks: level {CHARGE.level} extra attacks for the opponent's formations "
               f"{sorted(CHARGE.targets)} ({cpath})", file=sys.stderr)
     global ORB_CHARGE
@@ -3397,6 +3740,22 @@ def main():
         ORB_CHARGE = OrbCharge(GAME_SIM, log=lambda m: print(m, file=sys.stderr, flush=True))
         print(f"[agent] orb charge: hold a level-1 charge in orb formations"
               + (" (also after the plan's last shot)" if OrbCharge.PLAN_HOLD else ""), file=sys.stderr)
+    global BOSS_CHARGE
+    if not (a.no_boss_charge or a.practice_1p or a.perfect_demo or a.perfect_menu) and hasattr(GAME_SIM, "core"):   # 速い先読み（_tss_fastsim）があるときだけ
+        from tss_boss_charge import BossCharge
+        from tss_charge import ChargeEX as _CEX, CONFIG_PATH as _CP
+        BossCharge.PLAN_FIRST = a.boss_charge_plan_first
+        BossCharge.EARLY_LIST = not a.no_boss_charge_early
+        BossCharge.EXACT_ON = not a.no_boss_charge_exact
+        BossCharge.FEVER_OK = a.boss_charge_fever
+        BOSS_CHARGE = BossCharge(GAME_SIM, _CEX(a.charge_config or _CP), log=lambda m: print(m, file=sys.stderr, flush=True))
+        print("[agent] boss charge: time level-2 extra attacks to our boss's attack"
+              + (" (perfect plans come first)" if BossCharge.PLAN_FIRST else ""), file=sys.stderr)
+    global REVERSE_SHOT
+    if not (a.no_reverse_shot or a.practice_1p or a.perfect_demo or a.perfect_menu):
+        from tss_reverse_shot import ReverseShot
+        REVERSE_SHOT = ReverseShot(log=lambda m: print(m, file=sys.stderr, flush=True))
+        print("[agent] reverse shot: as Tinker & Linker, destroy reverse attacks below the bottom edge with the charge shot (fast extra attacks)", file=sys.stderr)
     global BOSS_LURE
     if not (a.no_boss_lure or a.practice_1p or a.perfect_demo or a.perfect_menu) and hasattr(GAME_SIM, "core"):   # 速い先読み（_tss_fastsim）があるときだけ
         from tss_boss_lure import BossLure
@@ -3422,12 +3781,17 @@ def main():
     Agent.CENTER_HOLD = a.center_hold
     if a.bomb_frames is not None:
         Agent.DANGER_BOMB = a.bomb_frames
-    global STUN_MASH, MID_LOGIC_SKIP, HIT_STATES_REAL, INV_DEATH, NEXT_HINT
+    global STUN_MASH, MID_LOGIC_SKIP, HIT_STATES_REAL, INV_DEATH, NEXT_HINT, AHEAD
     INV_DEATH = not a.no_inv_death
     STUN_MASH = not a.no_stun_mash
     HIT_STATES_REAL = not a.no_stun_hit
     MID_LOGIC_SKIP = not a.no_mid_logic_skip
     NEXT_HINT = not a.no_next_hint
+    # 先回りは、C の先読み（tss_fastsim）があり、処理の途中の局面で考えない設定のときだけ
+    # デモと練習では先回りをしない（編隊を RAM に書き込む・1P が C を押した瞬間を見るため、届いた状態で考える必要がある）
+    AHEAD = (not (a.no_ahead or a.perfect_demo or a.perfect_menu or a.practice_1p) and MID_LOGIC_SKIP
+             and getattr(GAME_SIM, "FAST_INPUTS", False))
+    print(f"[agent] think ahead: {'on' if AHEAD else 'off'}", file=sys.stderr)
     Agent.LURE = not a.no_lure
     Agent.ATT_QUEUE = not a.no_attack_queue
     Agent.FIRE_MATCH = not a.no_fire_match

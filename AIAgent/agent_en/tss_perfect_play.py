@@ -18,6 +18,7 @@ Plan types (the library's "type"):
             decided on the spot from the frames the shot takes to reach (based on the time the detonating zako is destroyed)
 All plans are written in frames counted one at a time from the state where the formation starts.
 """
+import copy
 import json
 import struct
 import time
@@ -97,6 +98,12 @@ class _LureStop(Exception):
     pass
 
 
+def no_input(sim):
+    """The value to pass as the 1P input of a lookahead when 1P presses nothing (an integer for simulators that accept one, so
+    that Python is not called every frame)"""
+    return 0 if getattr(sim, "FAST_INPUTS", False) else (lambda _i: 0)
+
+
 class OneShotController(P.PlanController):
     """Control for the one-shot move (ONE_SHOT): shoot exactly one zako of the formation. Pick one target (low health,
     and near the spot a shot fired now would meet it) and keep it until it dies or leaves. Move under it and fire only
@@ -114,31 +121,30 @@ class OneShotController(P.PlanController):
     def __call__(self, _t):
         self.frame += 1
         t = self.frame
-        came, chain = bytes(self.sim.u.mem_read(0x100000 + S2 + 0x50E, 2))
-        blk = bytes(self.sim.u.mem_read(0x100000 + P.P2F, 30 * 0x100))
-        zs = {}
-        for k in range(30):
-            o = k * 0x100
-            if blk[o + 0x28] and blk[o + 0x7B] in P.ZAKO_KINDS:
-                y, x = struct.unpack(">HH", blk[o:o + 4])
-                vx, vy = struct.unpack(">hh", blk[o + 0x68:o + 0x6C])
-                zs[k] = (x, y, vx, vy, blk[o + 0x90])
-        if came - chain - len(zs) > self.lost0:
+        rd = self.sim.u.mem_read
+        came, chain = rd(0x100000 + S2 + 0x50E, 2)
+        blk = rd(0x100000 + P.P2F, 30 * 0x100)
+        live = P.mask_slots(P.zako_mask(blk, 0))
+        if came - chain - len(live) > self.lost0:
             self.done = True
-        py, px = struct.unpack(">HH", bytes(self.sim.u.mem_read(0x105900, 4)))
-        if self.done or not zs:
+        py, px = struct.unpack(">HH", rd(0x105900, 4))
+        if self.done or not live:
             self.prev_fire = False
             return self._move_bits(t, px, py, px, py)
-        aim = {}
-        for k, (zx, zy, vx, vy, hp) in zs.items():
+        zs, aim = {}, {}
+        for k in live:
+            o = k * 0x100
+            zy, zx = struct.unpack_from(">HH", blk, o)
+            vx, vy = struct.unpack_from(">hh", blk, o + 0x68)
+            zs[k] = (zx, zy, vx, vy, blk[o + 0x90])
             kf = P.TimedController._flight(None, py, zy, vy)
             if kf is not None:
                 aim[k] = zx + vx * kf
-        fly = sum(1 for a in P.SHOT_OBJS if self.sim.u.mem_read(a + 0x28, 1)[0])
+        fly = lambda: sum(1 for a in P.SHOT_OBJS if rd(a + 0x28, 1)[0])      # shots in the air (counted only when it could fire)
         if self.column is not None:
             bits = self._move_bits(t, px, py, self.column, None)
-            if not self.prev_fire and any(abs(gx - px) <= self.AIM_TOL and fly < min(2, max(1, zs[k][4]))
-                                          for k, gx in aim.items()):
+            hp = [] if self.prev_fire else [zs[k][4] for k, gx in aim.items() if abs(gx - px) <= self.AIM_TOL]
+            if hp and fly() < min(2, max(1, max(hp))):
                 bits |= 16
                 self.fired += 1
             self.prev_fire = bool(bits & 16)
@@ -151,7 +157,7 @@ class OneShotController(P.PlanController):
             return self._move_bits(t, px, py, zx, max(0x5000, zy - 0x1000))
         gx = aim[self.target]
         bits = self._move_bits(t, px, py, gx, None)
-        if abs(gx - px) <= self.AIM_TOL and fly < min(2, max(1, zs[self.target][4])) and not self.prev_fire:
+        if abs(gx - px) <= self.AIM_TOL and not self.prev_fire and fly() < min(2, max(1, zs[self.target][4])):
             bits |= 16
             self.fired += 1
         self.prev_fire = bool(bits & 16)
@@ -181,9 +187,9 @@ class SpawnShotController(P.PlanController):
     def __call__(self, _t):
         self.frame += 1
         t = self.frame
-        came, chain = bytes(self.sim.u.mem_read(0x100000 + S2 + 0x50E, 2))
-        blk = bytes(self.sim.u.mem_read(0x100000 + P.P2F, 30 * 0x100))
-        alive = sum(1 for o in range(0, 30 * 0x100, 0x100) if blk[o + 0x28] and blk[o + 0x7B] in P.ZAKO_KINDS)
+        rd = self.sim.u.mem_read
+        came, chain = rd(0x100000 + S2 + 0x50E, 2)
+        alive = len(P.mask_slots(P.zako_mask(rd(0x100000 + P.P2F, 30 * 0x100), 0)))
         if self.lost0 is None:
             self.lost0 = came - chain - alive       # the value at the first state is the base
         elif came < self.came_last:
@@ -191,7 +197,7 @@ class SpawnShotController(P.PlanController):
         self.came_last = came
         if came - chain - alive > self.lost0:
             self.killed = True
-        py, px = struct.unpack(">HH", bytes(self.sim.u.mem_read(0x105900, 4)))
+        py, px = struct.unpack(">HH", rd(0x105900, 4))
         while self.k < len(self.targets):
             tf, _x, hp, _y = self.targets[self.k]
             if self.n >= hp or t > tf + self.LATE + 2 * (hp - 1):
@@ -204,8 +210,8 @@ class SpawnShotController(P.PlanController):
             return self._move_bits(t, px, py, px, py)
         tf, gx, hp, gy = self.targets[self.k]
         bits = self._move_bits(t, px, py, gx, gy)
-        fly = sum(1 for a in P.SHOT_OBJS if self.sim.u.mem_read(a + 0x28, 1)[0])
-        if t >= tf and abs(gx - px) <= self.AIM_TOL and fly < 2 and not self.prev_fire:
+        if (t >= tf and abs(gx - px) <= self.AIM_TOL and not self.prev_fire
+                and sum(1 for a in P.SHOT_OBJS if rd(a + 0x28, 1)[0]) < 2):
             bits |= 16
             self.n += 1
             self.fired += 1
@@ -549,7 +555,9 @@ class PerfectPlayer:
         self.agent_char = None   # 2P's character ($10D007)
         self.det_extra = 0       # detonation deadline (DET_DEADLINE): delay the deadline by as much as rescues delayed the shots
         self.det_why = None
-        self.det_stats = {"aborted": 0}
+        self.det_stats = {"aborted": 0, "collapsed": 0, "collapse_checked": 0, "collapse_delayed": 0}
+        self.collapse_at = None  # the plan has not been checked since going back after a dodge (time of going back)
+        self.collapse_i = self.collapse_to = 0   # next shot delay to try (index into COLLAPSE_DELAYS) / retries after running out of time
         self.os_stats = {"checked": 0, "switched": 0, "kept": 0, "sims": 0, "bridge_checked": 0, "bridged": 0, "spawned": 0,
                          "next_checked": 0, "next_spawned": 0}
         # spawn shot into the next formation (SPAWN_NEXT): state, look-ahead job, its (state, logic time), at formation over
@@ -576,7 +584,7 @@ class PerfectPlayer:
         self.frame_deadline = None   # reply deadline for this frame (time.time(); none if FRAME_BUDGET is None)
         self.soft_deadline = None    # this frame's soft deadline (FRAME_SOFT; used for work that can be put off)
         self.soft_on = False         # while True, _time_left returns the time left until the soft deadline
-        self.rescue_resume = None    # when rescue candidates could not all be checked in time: (key, last t checked, candidate number, time used)
+        self.rescue_resume = {}      # when rescue candidates could not all be checked in time: only_dodges -> (key, last t checked, candidate number, time used)
         self.aim_stats = {"checked": 0, "danger": 0, "shift": 0, "no_shift": 0, "cancelled": 0, "deferred": 0,
                           "prefiltered": 0}
         # Comparison for the formula filter (with AIM_PRE_DRY): (band of the formula's chance, whether the lookahead came within AIM_SAFE) -> count.
@@ -734,27 +742,24 @@ class PerfectPlayer:
 
     def _lure_sim(self, s, t, ctl):
         """Lookahead when moving by ctl's control without firing. (frame the formation ended (lookahead index) or None, hit?, (appeared, by explosions))"""
-        ram = s.ram
         sim = self.plan_sim
-        life0 = ram[LIFE]
+        rd = sim.u.mem_read
+        life0 = s.ram[LIFE]
         st = {"over": None, "hurt": False, "i": None}
 
         # The state before lookahead frame i (from 1) is the agent's state at time t + i - 1. The input the agent returns at that time
         # takes effect in the game from the next logic run (= lookahead frame i), so frame i is given the input of time t + i - 1
         # (2026-12-03: previously the input of t + i was given, predicting the player one frame ahead of reality)
         def inp(i):
-            m = bytes(sim.u.mem_read(0x100000 + S2, 0x520))
-            if m[0x14] < life0:
+            if rd(0x100000 + LIFE, 1)[0] < life0:
                 st["hurt"] = True
                 raise _LureStop()
-            if m[0x50A] != 0:
-                blk = bytes(sim.u.mem_read(0x100000 + P.P2F, 30 * 0x100))
-                if not any(blk[o + 0x28] and blk[o + 0x7B] in (1, 2, 3) for o in range(0, 30 * 0x100, 0x100)):
-                    st["over"], st["i"] = (m[0x50E], m[0x50F]), i - 1
-                    raise _LureStop()
+            if rd(0x100000 + S2 + 0x50A, 1)[0] != 0 and not P.zako_mask(rd(0x100000 + P.P2F, 30 * 0x100), 0):
+                st["over"], st["i"] = tuple(rd(0x100000 + S2 + 0x50E, 2)), i - 1
+                raise _LureStop()
             return ctl(t + i - 1)
         try:
-            sim.predict_run(ram, s.regs, self.LURE_CHECK_MAX, p2_input=inp)
+            P.run_quiet(sim, s.ram, s.regs, self.LURE_CHECK_MAX, inp)
         except _LureStop:
             pass
         return st["i"], st["hurt"], st["over"]
@@ -771,18 +776,27 @@ class PerfectPlayer:
         except StopIteration as e:
             return e.value
 
-    def _run_lure_job(self):
-        """Advance lure_job until the soft time (FRAME_SOFT) is used up (at least one lookahead). (result, finished)"""
-        job = self.lure_job
+    # The checks that are split into single lookaheads (moving to an edge, one-shot, chain bridge, spawn shot) take a
+    # few ms per lookahead. If the next one started just before the soft time (FRAME_SOFT), the reply would miss the frame
+    # (16.7 ms). So if JOB_MARGIN times the longest one of this frame does not fit in the time left, the rest is done in the next
+    # frame (2026-12-26; until then, new ones were started until the soft time had passed)
+    JOB_MARGIN = 1.2
+
+    def _run_job(self, job, what):
+        """Advance job, which yields after every lookahead, while the next one is expected to fit in the soft time (FRAME_SOFT);
+        at least one lookahead. (result, finished). what: the name shown in the log when it fails"""
+        longest = 0.0
         try:
             while True:
+                t0 = time.perf_counter()
                 next(job)
-                if self._soft_left() <= 0:
+                longest = max(longest, time.perf_counter() - t0)
+                if self._soft_left() <= longest * self.JOB_MARGIN:
                     return None, False
         except StopIteration as e:
             return e.value, True
         except Exception as e:
-            self.log(f"[perfect] lure check failed ({e})")
+            self.log(f"[perfect] {what} check failed ({e})")
             return None, True
 
     def _lure_job(self, key):
@@ -868,6 +882,8 @@ class PerfectPlayer:
         self.aim_checked, self.pre_dodge = set(), None
         self.move_check_next = -1
         self.det_extra = 0
+        self.collapse_at = None
+        self.collapse_i = self.collapse_to = 0
         # formation 12: split by missed bubbles (tss_bubble12.Bubble12). Not used for same-HP formations, which have no bubbles
         self.bubble12 = None
         self.cur_even = self.EVEN_PLANS and bool(ram[S2 + 0x512])
@@ -1043,8 +1059,8 @@ class PerfectPlayer:
                     # shorten the end wait (hundreds of frames) so the game chooses the next formation at once (= judges the perfect and adds the bonus)
                     self.shim.u.mem_write(0x100000 + S2 + 0x502, b"\0\x08")
             else:
-                # Check the one-shot move and the fever chain bridge (one look-ahead per step; past the soft time
-                # (FRAME_SOFT), go on next frame).
+                # Check the one-shot move and the fever chain bridge (one look-ahead per step; if the next one does not fit
+                # in the soft time (FRAME_SOFT), go on next frame; _run_job).
                 #   Chain bridge: in a fever, while the 2P chain (hit count $D8F1) goes on, shoot one zako of this
                 #     formation into it (detonate while the previous formation's chain is still alive, or stretch a chain
                 #     that is about to stop)
@@ -1074,7 +1090,7 @@ class PerfectPlayer:
                     self.os_job = None              # a zako was lost outside the chain meanwhile (the plan's detonation etc.)
                 if self.os_job is not None:
                     self.os_ctx = (s, t, ctl)
-                    g, done = self._run_os_job()
+                    g, done = self._run_job(self.os_job, "one-shot")
                     if done:
                         self.os_job = None
                         self.os_next = t + (self.BRIDGE_EVERY if self.os_mode == "bridge" else self.ONE_SHOT_EVERY)
@@ -1093,16 +1109,16 @@ class PerfectPlayer:
                         and s.regs is not None and t >= self.lure_next and self.lure_tries < self.LURE_TRIES
                         and ram[S2 + 0x50F] > 0 and ram[S2 + 0x50A] != 0):
                     # the chain has started and all zako have appeared: look ahead whether moving to the edge without firing
-                    # still gives a perfect. The check is split per lookahead (up to LURE_CHECK_MAX frames); once the soft
-                    # time (FRAME_SOFT) has passed, it continues in the next frame (2026-12-09: 8 lookaheads in a row in
-                    # one frame once took 77 ms)
+                    # still gives a perfect. The check is split per lookahead (up to LURE_CHECK_MAX frames); if the next one
+                    # does not fit in the soft time (FRAME_SOFT), it continues in the next frame (_run_job; 2026-12-09:
+                    # 8 lookaheads in a row in one frame once took 77 ms)
                     self.lure_next = t + self.LURE_RETRY
                     self.lure_tries += 1
                     self.lure_job = self._lure_job(key)
                 g = None
                 if self.lure_job is not None and self.lure is None and s.regs is not None:
                     self.lure_ctx = (s, t)
-                    g, done = self._run_lure_job()
+                    g, done = self._run_job(self.lure_job, "lure")
                     if done:
                         self.lure_job = None
                     if g:
@@ -1151,6 +1167,16 @@ class PerfectPlayer:
                     self.dodging = None
                     self.log(f"[perfect] formation {key}: t={t} back to the plan"
                              + (f" (after waiting {waited} frames)" if waited else ""))
+                    self.collapse_at = t if self.COLLAPSE_CHECK and not self.demo else None
+                    self.collapse_i = self.collapse_to = 0
+                if self.collapse_at is not None and self.oneshot is None and self.lure is None:
+                    why = self._collapsed(s, key, ctl, entry, t)
+                    if why:
+                        self.det_stats["collapsed"] += 1
+                        self._finish(False, f"plan check after a dodge at t={t}: {why}, back to normal play")
+                        self.prev_ptr = ptr
+                        return None
+                    entry = self.active[1]
                 if not self.demo and self.AIM_DODGE:
                     # attacks launching midway through the plan: if they will come down aimed at the plan position, side-step just before launch to divert the aim
                     try:
@@ -2131,7 +2157,7 @@ class PerfectPlayer:
             b = plan_bits(c, t + i - 1)[0]
             out.append(b)
             return b
-        self.plan_sim.predict_run(s.ram, s.regs, n, p2_input=inp)
+        P.run_quiet(self.plan_sim, s.ram, s.regs, n, inp)
         out += [0] * (n - len(out))
         return out[:n]
 
@@ -2466,8 +2492,13 @@ class PerfectPlayer:
         def inp(i):
             return plan_bits(c, t + i - 1)[0]
         n = lin + self.AIM_AFTER
-        pred = self.plan_sim.predict_run(s.ram, s.regs, n, kinds=(10, 11, 12), p2_input=inp)
-        me = self.plan_sim.last_player_path
+        sim = self.plan_sim
+        keep, sim.record_boxes = sim.record_boxes, False        # only the attack objects and our position are used
+        try:
+            pred = sim.predict_run(s.ram, s.regs, n, kinds=(10, 11, 12), p2_input=inp)
+        finally:
+            sim.record_boxes = keep
+        me = sim.last_player_path
         att = []
         for fr in pred:
             p = [(x, y) for sl, k_, x, y, hp in fr if sl == slot]
@@ -2558,6 +2589,7 @@ class PerfectPlayer:
         (life dropped?, closest distance to a formation zako center from a0 to a0 + k + SHIFT_AFTER)"""
         from tss_dodge import clone_controller
         sim = self.plan_sim
+        rd = sim.u.mem_read
         c = clone_controller(ctl)
         c.sim = sim
         life0 = s.ram[LIFE]
@@ -2570,20 +2602,19 @@ class PerfectPlayer:
         def inp(i):
             tt = t + i - 1
             if tt > a0:
-                if bytes(sim.u.mem_read(0x10D014, 1))[0] < life0:
+                if rd(0x100000 + LIFE, 1)[0] < life0:
                     st["hurt"] = True
                     raise _LureStop()
-                m = bytes(sim.u.mem_read(0x100000, 0x6000))     # objects on 2P's field and the player ($103400-$1059FF)
-                py, px = struct.unpack(">HH", m[0x5900:0x5904])
-                for o in range(P.P2F, P.P2F + 30 * 0x100, 0x100):
-                    if m[o + 0x28] and m[o + 0x7B] in (1, 2, 3):
-                        zy, zx = struct.unpack(">HH", m[o:o + 4])
-                        st["min"] = min(st["min"], max(abs(zx - px), abs(zy - py)))
+                blk = rd(0x100000 + P.P2F, 30 * 0x100)
+                py, px = struct.unpack(">HH", rd(0x105900, 4))
+                for k_ in P.mask_slots(P.zako_mask(blk, 0)):
+                    zy, zx = struct.unpack_from(">HH", blk, k_ * 0x100)
+                    st["min"] = min(st["min"], max(abs(zx - px), abs(zy - py)))
             if not plan_only and a0 <= tt < a0 + k + lag:
                 return d
             return plan_bits(c, tt)[0]
         try:
-            sim.predict_run(s.ram, s.regs, max(1, end - t + 1), p2_input=inp)
+            P.run_quiet(sim, s.ram, s.regs, max(1, end - t + 1), inp)
         except _LureStop:
             pass
         return st["hurt"], st["min"]
@@ -2778,7 +2809,7 @@ class PerfectPlayer:
 
         def inp(i):
             tt = t + i - 1
-            if i > 1 and bytes(sim.u.mem_read(0x100000 + LIFE, 1))[0] < life0:
+            if i > 1 and sim.u.mem_read(0x100000 + LIFE, 1)[0] < life0:
                 hurt[0] = True
                 raise _LureStop()
             b = pre[i - 1] if i - 1 < len(pre) else plan_bits(c, tt)[0]
@@ -2890,7 +2921,9 @@ class PerfectPlayer:
     # The rescue lookahead is cut off at this deadline; if candidates remain and the hit when following the plan is more than RESCUE_CARRY_MIN frames away,
     # continue the plan for one frame and check the remaining candidates on the next frame (up to RESCUE_BUDGET seconds in total)
     FRAME_BUDGET = None
-    RESCUE_CARRY_MIN = 6
+    # 2026-12-26: 6 -> 16. With 6, the plan went on without a safe dodge after a hit was predicted, and when it was stopped there was no way
+    # out and a bomb was used (third record of 12/26, formation 13; there was a way out until 4 frames before). --rescue-carry changes it
+    RESCUE_CARRY_MIN = 16
     # FRAME_SOFT: the soft time for one frame (seconds; 2026-12-09). Work that can be carried to the next frame (rescue
     # lookaheads while the hit when following the plan is still some frames away, the aim-shift check, the check of moving
     # to the edge to lure attacks) is cut at this time. Using up to FRAME_BUDGET makes the reply miss the frame (16.7 ms)
@@ -2925,6 +2958,7 @@ class PerfectPlayer:
         import types, time
         from tss_dodge import clone_controller
         sim = self.plan_sim
+        rd = sim.u.mem_read
         c = clone_controller(alt if alt is not None else ctl)
         c.sim = sim
         e2 = entry
@@ -2944,37 +2978,34 @@ class PerfectPlayer:
             if dl is not None and time.time() > dl:
                 st["res"] = "out of time"
                 raise _LureStop()
-            # read only the field objects ($100000-$105FFF; _filter_fire also looks only here) and 2P's values ($10D000-)
-            # (copying all 64KB makes each lookahead several times slower)
-            ram = bytes(sim.u.mem_read(0x100000, 0x6000))
-            s2 = bytes(sim.u.mem_read(0x100000 + S2, 0x520))
-            if s2[0x14] < life0:
+            # Read only the objects of the 2P field (_filter_fire also looks only at these) and 2P's life and formation values
+            # (copying a wider range takes more time)
+            if rd(0x100000 + LIFE, 1)[0] < life0:
                 st["res"] = f"hit at t={tt}"
                 raise _LureStop()
-            cur = {o // 0x100 for o in range(0, 30 * 0x100, 0x100)
-                   if ram[P.P2F + o + 0x28] and ram[P.P2F + o + 0x7B] in P.ZAKO_KINDS}
-            chain = s2[0x50F]
-            if st["prev"] is not None:
-                died = st["prev"] - cur
-                st["lost"] += max(0, len(died) - (chain - st["chain"]) % 256)
+            blk = rd(0x100000 + P.P2F, 30 * 0x100)
+            cur = P.zako_mask(blk, 0)
+            over, _, _, _, n_, chain = rd(0x100000 + S2 + 0x50A, 6)      # script finished, number that came, number destroyed by explosions
+            died = 0 if st["prev"] is None else st["prev"] & ~cur
+            if died:
+                st["lost"] += max(0, len(P.mask_slots(died)) - (chain - st["chain"]) % 256)
                 if st["lost"] >= 2:
                     st["res"] = f"2 zako lost outside the chain by t={tt}"
                     raise _LureStop()
             st["prev"], st["chain"] = cur, chain
-            if s2[0x50A] != 0 and not cur:
-                n_, c_ = s2[0x50E], s2[0x50F]
-                st["res"] = "perfect" if (n_ > 0 and c_ + 1 == n_) else f"over at t={tt}: {c_} of {n_} by explosion"
+            if over != 0 and not cur:
+                st["res"] = "perfect" if (n_ > 0 and chain + 1 == n_) else f"over at t={tt}: {chain} of {n_} by explosion"
                 st["end"] = tt
                 raise _LureStop()
             if dodge is not None and tt < t + dodge[1]:
                 b = dodge[0]
             else:
                 b_, u_ = plan_bits(c, tt)
-                b = b_ if alt is not None else PerfectPlayer._filter_fire(fp, b_, u_, key, e2, ram)
+                b = b_ if alt is not None else PerfectPlayer._filter_fire(fp, b_, u_, key, e2, blk, P.P2F)
             out.append(b)
             return b
         try:
-            sim.predict_run(s.ram, s.regs, self.RESCUE_MAX, p2_input=inp)
+            P.run_quiet(sim, s.ram, s.regs, self.RESCUE_MAX, inp)
         except _LureStop:
             pass
         res = st["res"] or f"not over by t={t + self.RESCUE_MAX}"
@@ -3048,9 +3079,10 @@ class PerfectPlayer:
         # whether this continues one that timed out on the previous frame (same formation, same kind of rescue, continuing from the previous frame)
         rk = (key, only_dodges)
         start, spent = 0, 0.0
-        rr = self.rescue_resume
-        self.rescue_resume = None
-        if rr is not None and rr[0] == rk and 0 < t - rr[1] <= 2:
+        # (2026-12-26: the place to resume is kept for each kind of rescue. A frame can check twice, so resuming at the same t is also
+        # allowed. Before, there was only one place, and checking both kinds in turn started over from the first candidate every frame)
+        rr = self.rescue_resume.pop(only_dodges, None)
+        if rr is not None and rr[0] == rk and 0 <= t - rr[1] <= 2:
             start, spent = rr[2], rr[3]
         else:
             self.rescue_stats["dodge_checked" if only_dodges else "tried"] += 1
@@ -3086,7 +3118,7 @@ class PerfectPlayer:
                 break
         ms = int((time.time() - t0) * 1000)
         if found is None and timed_out and i < len(cands) and time.time() - t0 + spent <= self.RESCUE_BUDGET:
-            self.rescue_resume = (rk, t, i, spent + time.time() - t0)
+            self.rescue_resume[only_dodges] = (rk, t, i, spent + time.time() - t0)
             self.rescue_stats["out_of_time"] += 1
             if self.RESCUE_DEBUG:
                 self.log(f"[perfect] formation {key}: t={t} rescue ({why}): out of time after {i} of {len(cands)} ({ms} ms)")
@@ -3159,14 +3191,15 @@ class PerfectPlayer:
     # shot_targets_by_char)
     SHOT_CHECK = True
 
-    def _filter_fire(self, bits, t, key, entry, ram):
+    def _filter_fire(self, bits, t, key, entry, ram, base=0):
         """Do not fire if the zako targeted by the shot the plan is about to fire is already at or below the target HP (or has no bubble left, or is gone).
-        Handles formation zako that come out with reduced HP, e.g. early in stage 1"""
+        Handles formation zako that come out with reduced HP, e.g. early in stage 1.
+        ram: the RAM from byte base on (counted from $100000). Only the objects of the 2P field are used"""
         # remember the order zako appeared (from the plan start)
-        for z in P.Env.zako(ram):
-            if z[0] not in self.zorder_seen:
-                self.zorder_seen.add(z[0])
-                self.zorder.append(z[0])
+        for z in P.mask_slots(P.zako_mask(ram, P.P2F - base)):
+            if z not in self.zorder_seen:
+                self.zorder_seen.add(z)
+                self.zorder.append(z)
         if not (bits & 16) or not self.SHOT_CHECK:
             return bits
         tg = entry_shot_targets(entry, shot_char(self))
@@ -3184,7 +3217,7 @@ class PerfectPlayer:
         f, k, hp0, bub0 = tg[rec]
         if k >= len(self.zorder):
             return bits                       # the target has not appeared yet (differs from the plan): fire as is
-        o = P.P2F + self.zorder[k] * 0x100
+        o = P.P2F - base + self.zorder[k] * 0x100
         alive = ram[o + 0x28] and ram[o + 0x7B] in P.ZAKO_KINDS
         hp, bub = ram[o + 0x90], ram[o + 0x7C]
         skip = None
@@ -3346,13 +3379,14 @@ class PerfectPlayer:
         next formation ends (it is not over until zako have come out once)"""
         ram = s.ram
         sim = self.plan_sim
+        rd = sim.u.mem_read
         seen = [not after_over]
         life0 = ram[LIFE]
         st = dict(over=None, hurt=False, came=0, chain=0, peak=ram[S2 + 0x8F1], sent=0, wr=ram[S2 + 0xAF1], shot=None,
                   bridge=0, hist=[ram[S2 + 0x8F1]] * 3, hp=0)
 
         def inp(i):
-            m = bytes(sim.u.mem_read(0x100000 + S2, 0xAF2))
+            m = rd(0x100000 + S2, 0xAF2)
             st["peak"] = max(st["peak"], m[0x8F1])
             k = (m[0xAF1] - st["wr"]) & 31
             st["sent"] += k
@@ -3369,16 +3403,14 @@ class PerfectPlayer:
                 st["bridge"] = st["hist"][-3]
                 st["shot"] = t + i - 2            # plan time the one-shot zako died
             if m[0x50A] != 0 or not seen[0]:
-                blk = bytes(sim.u.mem_read(0x100000 + P.P2F, 30 * 0x100))
-                live = any(blk[o + 0x28] and blk[o + 0x7B] in (1, 2, 3) for o in range(0, 30 * 0x100, 0x100))
-                if live:
+                if P.zako_mask(rd(0x100000 + P.P2F, 30 * 0x100), 0):
                     seen[0] = True
                 elif m[0x50A] != 0 and seen[0]:
                     st["over"] = i - 1
                     raise _LureStop()
             return ctl(t + i - 1)
         try:
-            sim.predict_run(ram, s.regs, self.LURE_CHECK_MAX, p2_input=inp, p1_input=p1)
+            P.run_quiet(sim, ram, s.regs, self.LURE_CHECK_MAX, inp, p1)
         except _LureStop:
             pass
         return st
@@ -3397,6 +3429,7 @@ class PerfectPlayer:
         from that time move that way for k frames (no fire). The same dict as _chain_sim, plus hit_t (plan time of a hit)"""
         from tss_dodge import clone_controller
         sim = self.plan_sim
+        rd = sim.u.mem_read
         c = clone_controller(ctl)
         c.sim = sim
         fp = self._fire_ns()
@@ -3406,7 +3439,7 @@ class PerfectPlayer:
 
         def inp(i):
             tt = t + i - 1
-            m = bytes(sim.u.mem_read(0x100000 + S2, 0xAF2))
+            m = rd(0x100000 + S2, 0xAF2)
             st["peak"] = max(st["peak"], m[0x8F1])
             st["sent"] += (m[0xAF1] - st["wr"]) & 31
             st["wr"] = m[0xAF1]
@@ -3414,18 +3447,17 @@ class PerfectPlayer:
             if m[0x14] < life0:
                 st["hurt"], st["hit_t"] = True, tt
                 raise _LureStop()
-            ram = bytes(sim.u.mem_read(0x100000, 0x6000))
-            if m[0x50A] != 0 and not any(ram[P.P2F + o + 0x28] and ram[P.P2F + o + 0x7B] in P.ZAKO_KINDS
-                                         for o in range(0, 30 * 0x100, 0x100)):
+            blk = rd(0x100000 + P.P2F, 30 * 0x100)
+            if m[0x50A] != 0 and not P.zako_mask(blk, 0):
                 st["over"] = i - 1
                 raise _LureStop()
             for td, d, k in dodges:
                 if td <= tt < td + k:
                     return d
             b_, u_ = plan_bits(c, tt)
-            return PerfectPlayer._filter_fire(fp, b_, u_, key, entry, ram)
+            return PerfectPlayer._filter_fire(fp, b_, u_, key, entry, blk, P.P2F)
         try:
-            sim.predict_run(ram0, s.regs, self.LURE_CHECK_MAX, p2_input=inp, p1_input=p1)
+            P.run_quiet(sim, ram0, s.regs, self.LURE_CHECK_MAX, inp, p1)
         except _LureStop:
             pass
         return st
@@ -3482,7 +3514,7 @@ class PerfectPlayer:
         # Also check with 1P doing nothing (attacks sent from 1P's chains are unknown to the look-ahead, so a chain that
         # goes on by catching them may not happen. In a test the shot counted on the previous chain going on, it ended
         # first, and the perfect was lost)
-        idle = lambda _i: 0
+        idle = no_input(self.plan_sim)
         rq = self._plan_chain_sim(s, key, ctl, entry, t, dodges, p1=idle)
         self.os_stats["sims"] += 1
         yield
@@ -3514,27 +3546,26 @@ class PerfectPlayer:
         have come out once). Also returns, third, dict(made=frame zako first appeared, sent=attacks put on the send queue,
         hp=their total health (attack_level), peak=top hit count, fever=[fever or not, per frame])"""
         sim = self.plan_sim
+        rd = sim.u.mem_read
         tr, out, end = {}, [], [None]
         info = dict(made=None, sent=0, hp=0, peak=s.ram[S2 + 0x8F1], fever=[], wr=s.ram[S2 + 0xAF1])
 
         def inp(i):
-            m = bytes(sim.u.mem_read(0x100000 + P.P2F, 30 * 0x100))
-            live = set()
-            for k in range(30):
+            m = rd(0x100000 + P.P2F, 30 * 0x100)
+            live = P.mask_slots(P.zako_mask(m, 0))
+            for k in live:
                 o = k * 0x100
-                if m[o + 0x28] and m[o + 0x7B] in P.ZAKO_KINDS:
-                    live.add(k)
-                    y, x = struct.unpack(">HH", m[o:o + 4])
-                    if k not in tr:
-                        tr[k] = [k, m[o + 0x7B], m[o + 0x90], None, []]
-                        out.append(tr[k])
-                    g = tr[k]
-                    if g[3] is None and g[4] and (x, y) != g[4][-1][1:]:
-                        g[3] = i
-                    g[4].append((i, x, y))
+                y, x = struct.unpack_from(">HH", m, o)
+                if k not in tr:
+                    tr[k] = [k, m[o + 0x7B], m[o + 0x90], None, []]
+                    out.append(tr[k])
+                g = tr[k]
+                if g[3] is None and g[4] and (x, y) != g[4][-1][1:]:
+                    g[3] = i
+                g[4].append((i, x, y))
             for k in [k for k in tr if k not in live]:
                 del tr[k]
-            w = bytes(sim.u.mem_read(0x100000 + S2, 0xAF2))
+            w = rd(0x100000 + S2, 0xAF2)
             if end[0] is None and not w[0x8F1]:
                 end[0] = i
             info["peak"] = max(info["peak"], w[0x8F1])
@@ -3549,7 +3580,7 @@ class PerfectPlayer:
                 raise _LureStop()
             return 0
         try:
-            sim.predict_run(s.ram, s.regs, self.LURE_CHECK_MAX, p2_input=inp, p1_input=lambda _i: 0)
+            P.run_quiet(sim, s.ram, s.regs, self.LURE_CHECK_MAX, inp)
         except _LureStop:
             pass
         return out, end[0], info
@@ -3638,7 +3669,7 @@ class PerfectPlayer:
             best = add
         tg, r = best
         # More attacks sent even with 1P doing nothing (do not count on catching attacks sent from 1P)
-        idle = lambda _i: 0
+        idle = no_input(self.plan_sim)
         rq = self._plan_chain_sim(s, self.active[0], ctl, self.active[1], t, dodges, p1=idle)
         self.os_stats["sims"] += 1
         yield
@@ -3688,7 +3719,7 @@ class PerfectPlayer:
         base_sent = info["sent"] + n - 1
         base_hp = info["hp"] + sum(attack_level(h) + 1 for h in range(2, n + 1))
         base_peak = max(info["peak"], n)
-        idle = lambda _i: 0
+        idle = no_input(self.plan_sim)
         key = lambda r: (r["hp"], r["peak"])
 
         def run(tg, s_=s, t_=0, p1=idle):
@@ -3770,7 +3801,7 @@ class PerfectPlayer:
             return None
         if self.xs_job is not None:
             self.xs_ctx = (s, L)
-            g, done = self._run_job(self.xs_job)
+            g, done = self._run_job(self.xs_job, "spawn shot")
             if done:
                 self.xs_job = None
             if g:
@@ -3824,32 +3855,6 @@ class PerfectPlayer:
             self.log(f"[perfect] f={s.frame} spawn shot into the next formation: danger nearby, but predicted safe: continue")
         return True
 
-    def _run_job(self, job):
-        """Run the look-ahead job up to the soft time limit (FRAME_SOFT; at least one look-ahead). (result, finished)"""
-        try:
-            while True:
-                next(job)
-                if self._soft_left() <= 0:
-                    return None, False
-        except StopIteration as e:
-            return e.value, True
-        except Exception as e:
-            self.log(f"[perfect] spawn shot check failed ({e})")
-            return None, True
-
-    def _run_os_job(self):
-        """Run os_job until the soft time (FRAME_SOFT), at least one look-ahead. (result, finished)"""
-        try:
-            while True:
-                next(self.os_job)
-                if self._soft_left() <= 0:
-                    return None, False
-        except StopIteration as e:
-            return e.value, True
-        except Exception as e:
-            self.log(f"[perfect] one-shot check failed ({e})")
-            return None, True
-
     def _os_columns(self, s):
         """X candidates to wait at for the one-shot move (the X of each zako now; nearest to the player first, 8+ dots apart)"""
         x0, x1 = P.PlanController.FIELD[:2]
@@ -3869,20 +3874,31 @@ class PerfectPlayer:
     DET_DEADLINE = True
     DET_GRACE = 30
 
-    def _det_late(self, ram, entry, t):
-        """True if the detonation deadline has passed with no detonation (the reason in self.det_why).
-        Same-HP formations use "det_at_even", and orb formations the orb plans' (orb_plans) "det_at_orb" (not used when a normal plan
-        runs in an orb formation, since the orb changes the detonation time). Not used in Fever formations"""
+    def _det_plan(self, entry):
+        """Detonation time of the plan (before any delay). None where it is not used (fever, not measured)"""
         if getattr(self, "cur_fever", False):
-            return False
+            return None
         even, orb = getattr(self, "cur_even", False), getattr(self, "cur_orb", False)
         d = entry.get("det_at_even" if even else "det_at_orb" if orb else "det_at")
         if not d:
-            return False
+            return None
         ch = self.agent_char
         det = d.get(str(self.CHAR_ALIAS.get(ch, ch))) if ch is not None else None
         if det is None:
             det = max(d.values())   # not measured for this character: the latest time among the characters
+        return det
+
+    def _det_limit(self, entry):
+        det = self._det_plan(entry)
+        return None if det is None else det + self.det_extra + self.DET_GRACE
+
+    def _det_late(self, ram, entry, t):
+        """True if the detonation deadline has passed with no detonation (the reason in self.det_why).
+        Same-HP formations use "det_at_even", and orb formations the orb plans' (orb_plans) "det_at_orb" (not used when a normal plan
+        runs in an orb formation, since the orb changes the detonation time). Not used in Fever formations"""
+        det = self._det_plan(entry)
+        if det is None:
+            return False
         limit = det + self.det_extra + self.DET_GRACE
         if t <= limit:
             return False
@@ -3891,6 +3907,112 @@ class PerfectPlayer:
         self.det_why = (f"no detonation by t={limit} (planned at t={det}"
                         + (f", shots delayed by {self.det_extra}" if self.det_extra else "") + ")")
         return True
+
+    # Check that the plan has not collapsed (COLLAPSE_CHECK; disable with --no-collapse-check; 2026-12-24): when going back to the plan after a dodge
+    # and nothing has been detonated yet, look ahead along the rest of the plan up to the detonation deadline. If, after all remaining shots, no zako
+    # is destroyed by an explosion and the deadline passes or the player is hit, the plan has collapsed. If delaying the remaining shots
+    # (COLLAPSE_DELAYS) gives a perfect, do that; otherwise give up the plan once that is less than COLLAPSE_LEAD frames away (and shoot the zako in normal play while there is still room).
+    # In formation 15 of the play test on 12/24, going back after a dodge was late and every shot fired on the way missed, yet the player went to the
+    # corner as planned, waited there, was cornered by the descending zako and used a bomb
+    COLLAPSE_CHECK = True
+    COLLAPSE_DELAYS = (6, 12, 18, 24)
+    COLLAPSE_LEAD = 60         # if the hit or the deadline is further away than this, do not give up yet; check again COLLAPSE_EVERY frames later
+    COLLAPSE_EVERY = 8
+    COLLAPSE_WITHIN = 6        # if there is not enough time, put it off to the next frame for up to this many frames
+
+    def _collapsed(self, s, key, ctl, entry, t):
+        """The reason if the plan has collapsed, else None (see above). If delaying the shots fixes it, delay them and return None"""
+        ram = s.ram
+        if t < self.collapse_at:
+            return None
+        t0, self.collapse_at = self.collapse_at, None
+        if (self.plan_sim is None or s.regs is None or self.evaluator is None or ram[S2 + 0x50F]
+                or ram[S2 + 0x50E] > len(P.Env.zako(ram))):
+            return None
+        if self._time_left() <= 0.006 and t - t0 < self.COLLAPSE_WITHIN:
+            self.collapse_at = t0
+            return None
+        self.det_stats["collapse_checked"] += 1
+        limit = self._det_limit(entry)
+        if limit is None:
+            return None
+        # 1P does not dodge in the look-ahead, so with little life left it would be K.O.ed and every zako on the field would vanish: check with full life
+        s = copy.copy(s)
+        ram = bytearray(ram)
+        ram[LIFE1] = 40
+        s.ram = bytes(ram)
+        try:
+            r = self._plan_until_detonation(s, key, ctl, entry, t, limit)
+            if r is None:
+                return None
+            shots = [i for i, _f in plan_shots(ctl, t)]
+            delays = self.COLLAPSE_DELAYS if shots else ()
+            longest = 0.0
+            while self.collapse_i < len(delays):
+                if r[1] - t > self.COLLAPSE_WITHIN and (self._time_left() <= 0.004
+                                                        or (longest and self._soft_left() <= longest * self.JOB_MARGIN)):
+                    self.collapse_at = t + 1              # out of time (or the next one does not fit in the soft time): continue in the next frame
+                    return None
+                dl = delays[self.collapse_i]
+                self.collapse_i += 1
+                t1 = time.perf_counter()
+                c = self._full_check(s, key, ctl, entry, t, None, shots, dl)
+                longest = max(longest, time.perf_counter() - t1)
+                if c == "timeout" and self.collapse_to < len(delays):
+                    self.collapse_i -= 1                  # ran out of time midway: same delay again in the next frame
+                    self.collapse_to += 1
+                    self.collapse_at = t + 1
+                    return None
+                if c and c != "timeout" and c[0]:
+                    self.active[1] = shift_shot_targets(entry, ctl, t, self.st_used, shots, dl, shot_char(self))
+                    shift_shots(ctl, shots, dl, t)
+                    self.det_extra += dl
+                    self.det_stats["collapse_delayed"] += 1
+                    self.log(f"[perfect] formation {key}: t={t} the plan would not detonate after the dodge ({r[0]}): "
+                             f"delay the {len(shots)} remaining shots by {dl} ({c[2]})")
+                    return None
+            self.collapse_i = self.collapse_to = 0
+            if r[1] - t > self.COLLAPSE_LEAD:
+                self.collapse_at = t + self.COLLAPSE_EVERY     # still far away: go on with the plan and check again later (it may recover by then)
+                return None
+            return f"it would not detonate any more ({r[0]})"
+        except Exception as e:
+            self.log(f"[perfect] collapse check failed ({e})")
+            return None
+
+    def _plan_until_detonation(self, s, key, ctl, entry, t, limit):
+        """Look ahead along the rest of the plan until the detonation (any zako destroyed by the chain, or gone). None if it detonates; (description, time) if it does
+        not detonate after all remaining shots and the limit passes or the player is hit. None if hit before the last shot or with a shot in flight (left to the dodging)"""
+        from tss_dodge import clone_controller
+        sim = self.plan_sim
+        rd = sim.u.mem_read
+        c = clone_controller(ctl)
+        c.sim = sim
+        fp = self._fire_ns()
+        life0 = s.ram[LIFE]
+        shots = plan_shots(ctl, t)
+        last = max((f for _i, f in shots), default=t)
+        st = {"res": None}
+
+        def inp(i):
+            tt = t + i - 1
+            if rd(0x100000 + LIFE, 1)[0] < life0:
+                st["res"] = (f"hit at t={tt}", tt) if tt > last and not PerfectPlayer._shots_up(rd(0x100000, 0x6000)) else None
+                raise _LureStop()
+            blk = rd(0x100000 + P.P2F, 30 * 0x100)
+            came, chain = rd(0x100000 + S2 + 0x50E, 2)
+            if chain or came > len(P.mask_slots(P.zako_mask(blk, 0))):
+                raise _LureStop()
+            if tt > limit:
+                st["res"] = (f"nothing destroyed by t={limit}", limit)
+                raise _LureStop()
+            b_, u_ = plan_bits(c, tt)
+            return PerfectPlayer._filter_fire(fp, b_, u_, key, entry, blk, P.P2F)
+        try:
+            P.run_quiet(sim, s.ram, s.regs, max(1, limit - t + 3), inp)
+        except _LureStop:
+            pass
+        return st["res"]
 
     def _perfect_lost(self, ram, t):
         """The perfect condition is "destroyed by explosions + 1 = appeared". If 2 or more zako disappeared other than by the chain (destroyed by shots, left the screen),

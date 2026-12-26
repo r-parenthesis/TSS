@@ -105,7 +105,7 @@ def _or_input(fn, mask):
 
 class FastSim:
     def __init__(self, rom_zip: str, bios_zip: Optional[str] = None, bios_name: str = "sp-s2.sp1",
-                 skip_display: bool = True, hle: bool = True):
+                 skip_display: bool = True, hle: bool = True, dec: bool = True):
         p = _p1_to_cpu(_read_zip(rom_zip, "224-p1.p1"))
         c = self.core = _tss_fastsim.Core()
         # same mapping as GameSim
@@ -128,6 +128,10 @@ class FastSim:
         # Also works with an old _tss_fastsim (without hle)
         if hasattr(c, "hle"):
             c.hle = hle
+        # Decode the instructions once and run them from that table (fastsim_src/fs_dec.c, 2026-12-26; the results are the same).
+        # Old builds (without dec) also work. In builds that cannot use it (MSVC etc.), dec stays False even if set to True
+        if hasattr(c, "dec"):
+            c.dec = dec
         c.mem_write(STOP, b"\x4e\x71" * 8)
         sin_tab = [min(65535, round(65536 * abs(math.sin(i * math.pi / 128)))) for i in range(256)]
         for i, v in ((64, 1), (192, 1), (94, 48634), (222, 48634), (110, 26580), (238, 26580)):
@@ -147,6 +151,8 @@ class FastSim:
             import random
             r = list(range(256)); random.Random(1).shuffle(r); rng = bytes(r)
         c.mem_write(0xC04200, rng)
+        if hasattr(c, "prepare"):
+            c.prepare()                                       # build the table now (so that the first lookahead is not slow)
         self.u = _U(c)
         self.max_insn_per_frame = 300000
         # states that never reach the first frame boundary (2026-12-09): (ram, regs, instructions run without reaching it).
@@ -245,6 +251,8 @@ class FastSim:
 
     # candidates can be evaluated together inside C (score_plans; same results as tss_p2_agent.score_candidate)
     FAST_SCORE = True
+    # Share the evaluation of the candidates among several CPU cores (tss_score_pool.ScorePool; --workers of the agent). None: evaluate in this process only
+    pool = None
 
     def score_plans(self, ram: bytes, regs, frames: int, kinds, plans, p1_input, stop_on_hit: bool, params,
                     share: int = 0, budget: float = 0.0):
@@ -266,11 +274,14 @@ class FastSim:
             # not even one frame advances: every candidate keeps the values it had when the evaluation began
             # (the same as score_reset and score_result in C)
             return [(frames + 1, params[1], False, False, 0, 0.0, frames + 1, 0) for _ in plans]
-        c.mem_write(RAM_BASE, bytes(ram))
         if self.p2_or:
             plans = [_or_input(list(pl), self.p2_or) for pl in plans]
-        return c.score(tuple(regs), frames, kinds, plans, p1_input, ram[0xFD96], ram[0xFD9C],
-                       self.max_insn_per_frame, ram[0xD014] if stop_on_hit else -1, params, share, float(budget))
+        a = (tuple(regs), frames, kinds, p1_input, ram[0xFD96], ram[0xFD9C], self.max_insn_per_frame,
+             ram[0xD014] if stop_on_hit else -1, params, share, float(budget))
+        if self.pool is not None:
+            return self.pool.score(c, bytes(ram), a, plans, share, budget)
+        c.mem_write(RAM_BASE, bytes(ram))
+        return c.score(*a[:3], plans, *a[3:])
 
     # ---- calling the routines once per frame (same as GameSim.predict_field / predict) ----
     _LONG_COUNTERS = (0x108204, 0x108208, 0x10820C, 0x108220, 0x108224)
