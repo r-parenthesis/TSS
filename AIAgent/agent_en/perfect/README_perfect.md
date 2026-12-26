@@ -2208,7 +2208,8 @@ attacks (sometimes 8 lookaheads in a row in one frame), and lookaheads from stat
    hit when following the plan is still some frames away, the aim-shift check, the check of moving to the edge to lure
    attacks) is cut at this time instead of `--frame-budget` (30 ms). The aim-shift check is put off to the next frame when less
    than `AIM_MIN_SOFT` (8 ms) of the soft time is left. The check of moving to the edge is split per lookahead and continues
-   from the next frame's state (`lure_job`).
+   from the next frame's state (`lure_job`). Since 2026-12-26, a lookahead is not started when it is not expected to fit in
+   this time ("Faster lookaheads and checks" below).
 4. **Do not repeat lookaheads from states that advance no frame** (`_stuck` in `tss_fastsim.FastSim`). Depending on where the
    CPU was when Lua took the state, about 0.2% of recorded states never reach the first frame boundary. The lookahead inputs
    are applied at frame boundaries, so a state that did not reach a boundary within some number of instructions does not
@@ -2491,6 +2492,7 @@ In recordings of 9 scenes with a reaper, 38% of the replies did not make it with
 
 1. **Faster lookahead** (`--no-hle` disables part of it) and **reaper prediction in C** (disable with `--no-death-c`).
    Neither changes the results (README_fastsim.md). The reaper prediction used to take about 2.8 ms per frame on average.
+   (On 2026-12-26 the lookahead became about 3 times faster still; disable with `--no-dec`. See "Faster lookaheads and checks" below.)
 2. **What is loaded at startup is excluded from garbage collection** (`gc.freeze`). Each time the millions of values in the plan JSON etc. were
    re-examined, about once per 1,000 frames, the reply stopped for around 200 ms.
 3. **The state from MAME is received in bulk** (`SockConn`). Previously there was one receive call per byte (about 1,200 per frame).
@@ -2513,3 +2515,39 @@ Time to reply when the recorded states are sent in order at 60 fps (Linux; the l
 With all time limits removed, the replies before and now were the same in all 10,481 states.
 In 63 free-running matches each from scenes with a reaper (run in the lookahead emulator, where the game waits for the reply), 2P was hit 0 times both before and now,
 and used 1 bomb before and 3 now. Timing on Windows and in real MAME matches has not been measured.
+
+## Faster lookaheads and checks (2026-12-26)
+
+To make fewer replies miss the frame (16.7 ms), the lookahead itself and the Python called during lookaheads became faster, and
+checks that are not expected to finish in time are now put off to the next frame.
+
+1. **Decode the instructions beforehand in the lookahead** (disable with `--no-dec`; README_fastsim.md, "Decoding the
+   instructions beforehand"). Lookaheads became about 3 times faster. The results do not change.
+2. **Lighter Python called every frame during lookaheads**. The lookaheads for the one-shot, the chain bridge, the rescue and others
+   inspect the position in a Python function every frame. With the faster lookahead, this part came to take most of the time.
+   - The slots that hold a formation zako are found without checking the 30 objects one by one (`tss_perfect.zako_mask`).
+   - Lookaheads whose returned list is not used make no record of each frame (`tss_perfect.run_quiet`).
+   - Only the needed parts of the RAM are read. When 1P presses nothing in the lookahead, no Python is called for 1P's input (`no_input`).
+
+   When the old and the new functions were run one after the other from the same positions during matches, the results of about
+   14,000 lookaheads were all the same. One lookahead of the one-shot check went from 4.1 to 1.3 ms (together with 1).
+3. **Put the next lookahead off to the next frame when it is not expected to fit in the soft time `FRAME_SOFT` (12 ms)**
+   (`PerfectPlayer._run_job`, `JOB_MARGIN`). The checks of moving to the edge, the one-shot, the chain bridge and the spawn shot, and
+   the check after a dodge of whether the plan has collapsed, are split per lookahead. Before, new lookaheads were started until the
+   soft time had passed, so the reply was late when one started just before it. Now one is started only if 1.2 times the longest one of
+   this frame fits in the time left. Because of this, a check can finish about one frame later.
+
+Comparison (matches with the game run in the lookahead emulator; 2P with 9 characters, 24 matches each, 3,000 frames per match; Linux,
+3 matches at the same time):
+
+| | Before | Now |
+|---|---|---|
+| Mean time to reply | 2.86 ms | 1.73 ms |
+| 99% | 17.1 ms | 9.9 ms |
+| Replies over 16 ms | 929 (1.3%) | 83 (0.1%) |
+| Perfects (per minute) | 8.5 | 8.6 |
+| Attacks sent (per minute) | 78 | 79 |
+| Hits on 2P / bombs used by 2P | 0 / 3 | 0 / 2 |
+
+Most of the replies that still take more than 16 ms are the rescue and the check of dodges. When a decision is urgent, they use up to
+`--frame-budget` (30 ms). Timing on Windows and in real MAME matches has not been measured.

@@ -329,15 +329,14 @@ class OrbCharge:
 
             def inp(i):
                 if i == self.HARMLESS_T:
-                    m = bytes(self.sim.u.mem_read(0x100000 + S2 + 0x50E, 2))
-                    blk = bytes(self.sim.u.mem_read(0x100000 + P.P2F, 30 * 0x100))
-                    alive = sum(1 for o in range(0, 30 * 0x100, 0x100) if blk[o + 0x28] and blk[o + 0x7B] in P.ZAKO_KINDS)
-                    out["lost"] = m[0] - m[1] - alive
+                    rd = self.sim.u.mem_read
+                    came, chain = rd(0x100000 + S2 + 0x50E, 2)
+                    out["lost"] = came - chain - len(P.mask_slots(P.zako_mask(rd(0x100000 + P.P2F, 30 * 0x100), 0)))
                     raise _Stop()
                 return p2(i)
             self.stats["sims"] += 1
             try:
-                self.sim.predict_run(st.ram, st.regs, self.HARMLESS_T + 1, p2_input=inp)
+                P.run_quiet(self.sim, st.ram, st.regs, self.HARMLESS_T + 1, inp)
             except _Stop:
                 pass
             return out.get("lost")
@@ -368,7 +367,7 @@ class OrbCharge:
             return ctl(i)
         self.stats["sims"] += 1
         try:
-            self.sim.predict_run(st.ram, st.regs, horizon, p2_input=inp)
+            P.run_quiet(self.sim, st.ram, st.regs, horizon, inp)
         except _Stop:
             pass
         if res["kill"] is not None and (ctl.rel is None or res["kill"] < ctl.rel):
@@ -395,7 +394,7 @@ class OrbCharge:
             return ctl(i)
         self.stats["sims"] += 1
         try:
-            self.sim.predict_run(st.ram, st.regs, self.BASE_H, p2_input=inp)
+            P.run_quiet(self.sim, st.ram, st.regs, self.BASE_H, inp)
         except _Stop:
             pass
         return (now, res["kill"], res["esc"], slot)

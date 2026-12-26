@@ -105,7 +105,7 @@ def _or_input(fn, mask):
 
 class FastSim:
     def __init__(self, rom_zip: str, bios_zip: Optional[str] = None, bios_name: str = "sp-s2.sp1",
-                 skip_display: bool = True, hle: bool = True):
+                 skip_display: bool = True, hle: bool = True, dec: bool = True):
         p = _p1_to_cpu(_read_zip(rom_zip, "224-p1.p1"))
         c = self.core = _tss_fastsim.Core()
         # same mapping as GameSim
@@ -128,6 +128,10 @@ class FastSim:
         # Also works with an old _tss_fastsim (without hle)
         if hasattr(c, "hle"):
             c.hle = hle
+        # Decode the instructions once and run them from that table (fastsim_src/fs_dec.c, 2026-12-26; the results are the same).
+        # Old builds (without dec) also work. In builds that cannot use it (MSVC etc.), dec stays False even if set to True
+        if hasattr(c, "dec"):
+            c.dec = dec
         c.mem_write(STOP, b"\x4e\x71" * 8)
         sin_tab = [min(65535, round(65536 * abs(math.sin(i * math.pi / 128)))) for i in range(256)]
         for i, v in ((64, 1), (192, 1), (94, 48634), (222, 48634), (110, 26580), (238, 26580)):
@@ -147,6 +151,8 @@ class FastSim:
             import random
             r = list(range(256)); random.Random(1).shuffle(r); rng = bytes(r)
         c.mem_write(0xC04200, rng)
+        if hasattr(c, "prepare"):
+            c.prepare()                                       # build the table now (so that the first lookahead is not slow)
         self.u = _U(c)
         self.max_insn_per_frame = 300000
         # states that never reach the first frame boundary (2026-12-09): (ram, regs, instructions run without reaching it).

@@ -732,6 +732,7 @@ VALUE_NET = None         # trained state evaluation (tss_learn.ValueNet). Loaded
 # skip display processing in the lookahead (tss_fastsim) (disable with --no-skip-display)
 SKIP_DISPLAY = True
 SIM_HLE = True           # fast-forward uneventful loop iterations in C during lookahead (disable with --no-hle; fastsim_src/fs_hle.c)
+SIM_DEC = True           # in lookaheads, run the 68000 instructions from a table decoded beforehand (--no-dec turns it off; fastsim_src/fs_dec.c, 2026-12-26)
 
 # Evaluate candidates inside C (score_plans of tss_fastsim; disable with --no-c-score; 2026-12-08).
 # Same results as score_candidate, and faster because the record is not turned into Python values. For moves that change
@@ -759,7 +760,7 @@ def new_game_sim(rom, bios, kind: str = "auto"):
     if kind in ("auto", "fast"):
         try:
             from tss_fastsim import FastSim
-            return FastSim(rom, bios, skip_display=SKIP_DISPLAY, hle=SIM_HLE)
+            return FastSim(rom, bios, skip_display=SKIP_DISPLAY, hle=SIM_HLE, dec=SIM_DEC)
         except ImportError:
             if kind == "fast":
                 raise
@@ -778,10 +779,10 @@ _W_RAM = (None, None)        # (number, RAM)
 
 
 def _worker_init(script_dir, rom, bios, value_path=None, sim_kind="auto", shm_name=None, stop_on_hit=True,
-                 skip_display=True):
-    global _W_SIM, VALUE_NET, _W_SHM, STOP_ON_HIT, SKIP_DISPLAY
+                 skip_display=True, hle=True, dec=True):
+    global _W_SIM, VALUE_NET, _W_SHM, STOP_ON_HIT, SKIP_DISPLAY, SIM_HLE, SIM_DEC
     STOP_ON_HIT = stop_on_hit
-    SKIP_DISPLAY = skip_display
+    SKIP_DISPLAY, SIM_HLE, SIM_DEC = skip_display, hle, dec
     if script_dir not in sys.path:
         sys.path.insert(0, script_dir)
     _W_SIM = new_game_sim(rom, bios, sim_kind)
@@ -3301,6 +3302,8 @@ def main():
                          "the earlier of this and --eval-budget applies; C evaluation only)")
     ap.add_argument("--no-hle", action="store_true",
                     help="do not fast-forward uneventful loop iterations in C during lookahead (tss_fastsim) (same results; fast-forwarding is faster)")
+    ap.add_argument("--no-dec", action="store_true",
+                    help="in the lookahead (tss_fastsim), do not run the 68000 instructions from the pre-decoded table (the results are the same; about 3 times as fast with the table)")
     ap.add_argument("--no-death-c", action="store_true",
                     help="compute the reaper prediction in Python instead of C (same results; C is faster)")
     ap.add_argument("--no-stop-on-hit", action="store_true",
@@ -3383,7 +3386,7 @@ def main():
         tee_console(a.record)
     script_dir = os.path.dirname(os.path.abspath(__file__))
     sys.path.insert(0, script_dir)          # tss_sim.py / tss_record.py go in the same folder
-    global STOP_ON_HIT, SKIP_DISPLAY, C_SCORE, EVAL_BUDGET_MS, FRAME_EVAL_MS, DEATH_C, SIM_HLE
+    global STOP_ON_HIT, SKIP_DISPLAY, C_SCORE, EVAL_BUDGET_MS, FRAME_EVAL_MS, DEATH_C, SIM_HLE, SIM_DEC
     STOP_ON_HIT = not a.no_stop_on_hit
     C_SCORE = not a.no_c_score
     if a.eval_budget is not None:
@@ -3392,12 +3395,14 @@ def main():
         FRAME_EVAL_MS = a.frame_eval
     DEATH_C = not a.no_death_c
     SIM_HLE = not a.no_hle
+    SIM_DEC = not a.no_dec
     SKIP_DISPLAY = not a.no_skip_display
     if a.rom:
         global GAME_SIM, EVAL_POOL, VALUE_NET, EVAL_SHM
         GAME_SIM = new_game_sim(a.rom, a.bios, a.sim)
         print(f"[agent] lookahead: {type(GAME_SIM).__module__}.{type(GAME_SIM).__name__}"
-              + (f" (skip display: {'on' if GAME_SIM.skip_display else 'off'})" if hasattr(GAME_SIM, "skip_display") else ""),
+              + (f" (skip display: {'on' if GAME_SIM.skip_display else 'off'}, pre-decoded: "
+                 f"{'on' if getattr(GAME_SIM.core, 'dec', False) else 'off'})" if hasattr(GAME_SIM, "skip_display") else ""),
               file=sys.stderr)
         m_, s_ = SPD.read_tables(GAME_SIM.u.mem_read)
         if m_ != SPD.MOVE or s_ != SPD.SHOT:
@@ -3421,7 +3426,7 @@ def main():
             EVAL_POOL = mp.Pool(min(a.workers, len(MOVES)), initializer=_worker_init,
                                 initargs=(script_dir, os.path.abspath(a.rom), os.path.abspath(a.bios) if a.bios else None,
                                           value_path, a.sim, EVAL_SHM.name, not a.no_stop_on_hit,
-                                          not a.no_skip_display))
+                                          not a.no_skip_display, not a.no_hle, not a.no_dec))
             import atexit
 
             def _free_shm():

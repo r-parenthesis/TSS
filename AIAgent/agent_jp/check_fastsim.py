@@ -10,7 +10,8 @@ perfect/char_bases/*.tssrec の局面から、いくつかの入力で 24 フレ
 また、表示の処理を飛ばす版（エージェントが使う）が飛ばさない版と同じ結果になるか、エージェントと同じ入力の渡し方
 （整数の並び・整数・被弾で止める）が関数で渡した場合と同じ結果になるか、候補をまとめて C で評価した結果（score_plans）が
 tss_p2_agent.score_candidate と同じになるか（共通の始まりを 1 回だけ進める share、自動で使う share = -1 も）、
-手順の操作のよける向きを C で計算した結果（avoid_pick）が Python の計算と同じになるかも確かめる。最後に速さも測る。
+手順の操作のよける向きを C で計算した結果（avoid_pick）が Python の計算と同じになるか、小さいループの早送り（hle）・命令を先に
+解読した表（dec）・死神の予測の C 版を使う場合と使わない場合で結果が同じかも確かめる。最後に速さも測る。
 
 --make-reference: 正解のファイル（fastsim_reference.json）を作り直す（開発用。記録する値を変えたときなど）。
 --unicorn: tss_sim.py（unicorn）の結果とも比べる（unicorn が入っていれば）。
@@ -162,6 +163,45 @@ def check_hle(rom, bios, FastSim) -> bool:
         bad += r[0] != r[1]
     print(f"loop fast-forward: {n - bad}/{n} same results ({STOP_FRAMES} frames)")
     return not bad
+
+
+def check_dec(rom, bios, FastSim) -> bool:
+    """命令を先に解読した表から実行する処理（fastsim_src/fs_dec.c）: 使わない場合と、先読みの結果・RAM・レジスタ・クロック数・
+    異常の回数がすべて同じか。RAM・レジスタ・PC をでたらめに変えた局面（番地の誤り・命令数の上限に届く場合を含む）でも比べる"""
+    import random
+    a, b = FastSim(rom, bios, dec=False), FastSim(rom, bios, dec=True)
+    if not getattr(b.core, "dec", False):
+        print("pre-decoded table: this _tss_fastsim does not have it (an old build, or a compiler that cannot use it); skipped")
+        return True
+    rnd = random.Random(1)
+
+    def same(ram, regs, frames, seq) -> bool:
+        r = []
+        for sim in (a, b):
+            sim.record_boxes = True
+            sim.core.faults = 0
+            out = sim.predict_run(ram, regs, frames, p2_input=seq, p1_input=seq)
+            r.append((digest(sim, out), sim.core.get_regs(), sim.core.last_cycles, sim.core.faults, sim.core.rom_writes))
+        return r[0] == r[1]
+
+    n = bad = n2 = bad2 = 0
+    for name, rec, inp in cases():
+        pat = INPUTS[int(name.rsplit("#", 1)[1])]
+        n += 1
+        bad += not same(rec.ram, rec.regs, STOP_FRAMES, [pat[i % len(pat)] for i in range(STOP_FRAMES)])
+        for kind in ("ram", "regs", "pc"):
+            ram, regs = bytearray(rec.ram), list(rec.regs)
+            if kind == "ram":
+                for _ in range(rnd.choice((1, 8, 64))):
+                    ram[rnd.randrange(0x10000)] = rnd.randrange(256)
+            elif kind == "regs":
+                regs[rnd.randrange(16)] = rnd.getrandbits(32)
+            else:
+                regs[17] = rnd.randrange(0x400, 0x30000) & ~1
+            n2 += 1
+            bad2 += not same(bytes(ram), regs, 6, list(inp))
+    print(f"pre-decoded table: {n - bad}/{n} same results ({STOP_FRAMES} frames), {n2 - bad2}/{n2} from broken states")
+    return not bad and not bad2
 
 
 def check_death() -> bool:
@@ -342,8 +382,9 @@ def main():
     ok = ok and check_score(fast)
     # 手順の操作のよける向きを C で計算した結果（avoid_pick）が、Python の計算と同じか
     ok = ok and check_avoid(fast)
-    # 小さいループの早送り・死神の予測の C 版が、使わない場合と同じ結果か（2026-12-23）
+    # 小さいループの早送り・命令を先に解読した表・死神の予測の C 版が、使わない場合と同じ結果か（2026-12-23・2026-12-26）
     ok = check_hle(a.rom, a.bios, FastSim) and ok
+    ok = check_dec(a.rom, a.bios, FastSim) and ok
     ok = check_death() and ok
     # 速さ
     name, rec, inp = next(iter(cases()))
@@ -354,6 +395,12 @@ def main():
         for _ in range(n):
             s_.predict_run(rec.ram, rec.regs, FRAMES, p2_input=inp, p1_input=[0] * FRAMES)
         print(f"speed: {(time.perf_counter() - t) / n * 1000:.2f} ms per {FRAMES}-frame lookahead{label}")
+    if getattr(fast.core, "dec", False):
+        fast.core.dec = False
+        t = time.perf_counter()
+        for _ in range(n):
+            fast.predict_run(rec.ram, rec.regs, FRAMES, p2_input=inp, p1_input=[0] * FRAMES)
+        print(f"speed: {(time.perf_counter() - t) / n * 1000:.2f} ms per {FRAMES}-frame lookahead (without the pre-decoded table)")
     print("OK" if ok else "NG")
     sys.exit(0 if ok else 1)
 

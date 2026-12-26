@@ -728,6 +728,7 @@ VALUE_NET = None         # 学習済みの局面の評価（tss_learn.ValueNet�
 # 先読み（tss_fastsim）で画面の表示の処理を飛ばす（--no-skip-display で止める）
 SKIP_DISPLAY = True
 SIM_HLE = True           # 先読みで、何も起きないループの繰り返しを C でまとめて進める（--no-hle で止める。fastsim_src/fs_hle.c）
+SIM_DEC = True           # 先読みで、68000 の命令を先に解読した表から実行する（--no-dec で止める。fastsim_src/fs_dec.c。2026-12-26）
 
 # 候補の評価を C の中で行う（tss_fastsim の score_plans。--no-c-score で止める。2026-12-08）。
 # score_candidate と同じ結果で、記録を Python の値にしないぶん速い。途中で向きを変える動きは、同じ始まりを 1 回だけ進める。
@@ -753,7 +754,7 @@ def new_game_sim(rom, bios, kind: str = "auto"):
     if kind in ("auto", "fast"):
         try:
             from tss_fastsim import FastSim
-            return FastSim(rom, bios, skip_display=SKIP_DISPLAY, hle=SIM_HLE)
+            return FastSim(rom, bios, skip_display=SKIP_DISPLAY, hle=SIM_HLE, dec=SIM_DEC)
         except ImportError:
             if kind == "fast":
                 raise
@@ -772,10 +773,10 @@ _W_RAM = (None, None)        # (番号, RAM)
 
 
 def _worker_init(script_dir, rom, bios, value_path=None, sim_kind="auto", shm_name=None, stop_on_hit=True,
-                 skip_display=True):
-    global _W_SIM, VALUE_NET, _W_SHM, STOP_ON_HIT, SKIP_DISPLAY
+                 skip_display=True, hle=True, dec=True):
+    global _W_SIM, VALUE_NET, _W_SHM, STOP_ON_HIT, SKIP_DISPLAY, SIM_HLE, SIM_DEC
     STOP_ON_HIT = stop_on_hit
-    SKIP_DISPLAY = skip_display
+    SKIP_DISPLAY, SIM_HLE, SIM_DEC = skip_display, hle, dec
     if script_dir not in sys.path:
         sys.path.insert(0, script_dir)
     _W_SIM = new_game_sim(rom, bios, sim_kind)
@@ -3262,6 +3263,8 @@ def main():
                          "C の評価のときだけ）")
     ap.add_argument("--no-hle", action="store_true",
                     help="先読み（tss_fastsim）で、何も起きないループの繰り返しを C でまとめて進めるのをやめる（結果は同じで、まとめる方が速い）")
+    ap.add_argument("--no-dec", action="store_true",
+                    help="先読み（tss_fastsim）で、68000 の命令を先に解読した表から実行するのをやめる（結果は同じで、表を使う方が約 3 倍速い）")
     ap.add_argument("--no-death-c", action="store_true",
                     help="死神の動きの予測を C ではなく Python で計算する（結果は同じで、C の方が速い）")
     ap.add_argument("--no-stop-on-hit", action="store_true",
@@ -3343,7 +3346,7 @@ def main():
         tee_console(a.record)
     script_dir = os.path.dirname(os.path.abspath(__file__))
     sys.path.insert(0, script_dir)          # tss_sim.py / tss_record.py は同じフォルダに置く
-    global STOP_ON_HIT, SKIP_DISPLAY, C_SCORE, EVAL_BUDGET_MS, FRAME_EVAL_MS, DEATH_C, SIM_HLE
+    global STOP_ON_HIT, SKIP_DISPLAY, C_SCORE, EVAL_BUDGET_MS, FRAME_EVAL_MS, DEATH_C, SIM_HLE, SIM_DEC
     STOP_ON_HIT = not a.no_stop_on_hit
     C_SCORE = not a.no_c_score
     if a.eval_budget is not None:
@@ -3352,12 +3355,14 @@ def main():
         FRAME_EVAL_MS = a.frame_eval
     DEATH_C = not a.no_death_c
     SIM_HLE = not a.no_hle
+    SIM_DEC = not a.no_dec
     SKIP_DISPLAY = not a.no_skip_display
     if a.rom:
         global GAME_SIM, EVAL_POOL, VALUE_NET, EVAL_SHM
         GAME_SIM = new_game_sim(a.rom, a.bios, a.sim)
         print(f"[agent] lookahead: {type(GAME_SIM).__module__}.{type(GAME_SIM).__name__}"
-              + (f" (skip display: {'on' if GAME_SIM.skip_display else 'off'})" if hasattr(GAME_SIM, "skip_display") else ""),
+              + (f" (skip display: {'on' if GAME_SIM.skip_display else 'off'}, pre-decoded: "
+                 f"{'on' if getattr(GAME_SIM.core, 'dec', False) else 'off'})" if hasattr(GAME_SIM, "skip_display") else ""),
               file=sys.stderr)
         m_, s_ = SPD.read_tables(GAME_SIM.u.mem_read)
         if m_ != SPD.MOVE or s_ != SPD.SHOT:
@@ -3381,7 +3386,7 @@ def main():
             EVAL_POOL = mp.Pool(min(a.workers, len(MOVES)), initializer=_worker_init,
                                 initargs=(script_dir, os.path.abspath(a.rom), os.path.abspath(a.bios) if a.bios else None,
                                           value_path, a.sim, EVAL_SHM.name, not a.no_stop_on_hit,
-                                          not a.no_skip_display))
+                                          not a.no_skip_display, not a.no_hle, not a.no_dec))
             import atexit
 
             def _free_shm():

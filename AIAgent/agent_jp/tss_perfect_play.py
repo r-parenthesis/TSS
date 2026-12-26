@@ -97,6 +97,11 @@ class _LureStop(Exception):
     pass
 
 
+def no_input(sim):
+    """先読みの 1P に、何も押さない入力として渡す値（整数を渡せるシミュレーターでは、毎フレーム Python を呼ばないように整数）"""
+    return 0 if getattr(sim, "FAST_INPUTS", False) else (lambda _i: 0)
+
+
 class OneShotController(P.PlanController):
     """1 匹撃ち（ONE_SHOT）の操作。編隊のザコを 1 匹だけショットで倒す。狙うザコを 1 匹決め（体力が少なく、今撃つと
     届くまでのフレーム数から求めた位置が近いもの）、倒れるか消えるまで変えない。その下へ動き、空中のショットが
@@ -114,31 +119,30 @@ class OneShotController(P.PlanController):
     def __call__(self, _t):
         self.frame += 1
         t = self.frame
-        came, chain = bytes(self.sim.u.mem_read(0x100000 + S2 + 0x50E, 2))
-        blk = bytes(self.sim.u.mem_read(0x100000 + P.P2F, 30 * 0x100))
-        zs = {}
-        for k in range(30):
-            o = k * 0x100
-            if blk[o + 0x28] and blk[o + 0x7B] in P.ZAKO_KINDS:
-                y, x = struct.unpack(">HH", blk[o:o + 4])
-                vx, vy = struct.unpack(">hh", blk[o + 0x68:o + 0x6C])
-                zs[k] = (x, y, vx, vy, blk[o + 0x90])
-        if came - chain - len(zs) > self.lost0:
+        rd = self.sim.u.mem_read
+        came, chain = rd(0x100000 + S2 + 0x50E, 2)
+        blk = rd(0x100000 + P.P2F, 30 * 0x100)
+        live = P.mask_slots(P.zako_mask(blk, 0))
+        if came - chain - len(live) > self.lost0:
             self.done = True
-        py, px = struct.unpack(">HH", bytes(self.sim.u.mem_read(0x105900, 4)))
-        if self.done or not zs:
+        py, px = struct.unpack(">HH", rd(0x105900, 4))
+        if self.done or not live:
             self.prev_fire = False
             return self._move_bits(t, px, py, px, py)
-        aim = {}
-        for k, (zx, zy, vx, vy, hp) in zs.items():
+        zs, aim = {}, {}
+        for k in live:
+            o = k * 0x100
+            zy, zx = struct.unpack_from(">HH", blk, o)
+            vx, vy = struct.unpack_from(">hh", blk, o + 0x68)
+            zs[k] = (zx, zy, vx, vy, blk[o + 0x90])
             kf = P.TimedController._flight(None, py, zy, vy)
             if kf is not None:
                 aim[k] = zx + vx * kf
-        fly = sum(1 for a in P.SHOT_OBJS if self.sim.u.mem_read(a + 0x28, 1)[0])
+        fly = lambda: sum(1 for a in P.SHOT_OBJS if rd(a + 0x28, 1)[0])      # 空中のショットの数（撃てるときだけ調べる）
         if self.column is not None:
             bits = self._move_bits(t, px, py, self.column, None)
-            if not self.prev_fire and any(abs(gx - px) <= self.AIM_TOL and fly < min(2, max(1, zs[k][4]))
-                                          for k, gx in aim.items()):
+            hp = [] if self.prev_fire else [zs[k][4] for k, gx in aim.items() if abs(gx - px) <= self.AIM_TOL]
+            if hp and fly() < min(2, max(1, max(hp))):
                 bits |= 16
                 self.fired += 1
             self.prev_fire = bool(bits & 16)
@@ -151,7 +155,7 @@ class OneShotController(P.PlanController):
             return self._move_bits(t, px, py, zx, max(0x5000, zy - 0x1000))
         gx = aim[self.target]
         bits = self._move_bits(t, px, py, gx, None)
-        if abs(gx - px) <= self.AIM_TOL and fly < min(2, max(1, zs[self.target][4])) and not self.prev_fire:
+        if abs(gx - px) <= self.AIM_TOL and not self.prev_fire and fly() < min(2, max(1, zs[self.target][4])):
             bits |= 16
             self.fired += 1
         self.prev_fire = bool(bits & 16)
@@ -179,9 +183,9 @@ class SpawnShotController(P.PlanController):
     def __call__(self, _t):
         self.frame += 1
         t = self.frame
-        came, chain = bytes(self.sim.u.mem_read(0x100000 + S2 + 0x50E, 2))
-        blk = bytes(self.sim.u.mem_read(0x100000 + P.P2F, 30 * 0x100))
-        alive = sum(1 for o in range(0, 30 * 0x100, 0x100) if blk[o + 0x28] and blk[o + 0x7B] in P.ZAKO_KINDS)
+        rd = self.sim.u.mem_read
+        came, chain = rd(0x100000 + S2 + 0x50E, 2)
+        alive = len(P.mask_slots(P.zako_mask(rd(0x100000 + P.P2F, 30 * 0x100), 0)))
         if self.lost0 is None:
             self.lost0 = came - chain - alive       # 最初の局面の値を基準にする
         elif came < self.came_last:
@@ -189,7 +193,7 @@ class SpawnShotController(P.PlanController):
         self.came_last = came
         if came - chain - alive > self.lost0:
             self.killed = True
-        py, px = struct.unpack(">HH", bytes(self.sim.u.mem_read(0x105900, 4)))
+        py, px = struct.unpack(">HH", rd(0x105900, 4))
         while self.k < len(self.targets):
             tf, _x, hp, _y = self.targets[self.k]
             if self.n >= hp or t > tf + self.LATE + 2 * (hp - 1):
@@ -202,8 +206,8 @@ class SpawnShotController(P.PlanController):
             return self._move_bits(t, px, py, px, py)
         tf, gx, hp, gy = self.targets[self.k]
         bits = self._move_bits(t, px, py, gx, gy)
-        fly = sum(1 for a in P.SHOT_OBJS if self.sim.u.mem_read(a + 0x28, 1)[0])
-        if t >= tf and abs(gx - px) <= self.AIM_TOL and fly < 2 and not self.prev_fire:
+        if (t >= tf and abs(gx - px) <= self.AIM_TOL and not self.prev_fire
+                and sum(1 for a in P.SHOT_OBJS if rd(a + 0x28, 1)[0]) < 2):
             bits |= 16
             self.n += 1
             self.fired += 1
@@ -730,27 +734,24 @@ class PerfectPlayer:
 
     def _lure_sim(self, s, t, ctl):
         """撃たずに ctl の操作で動いたときの先読み。(編隊が終わったフレーム（先読みの番号）or None, 被弾したか, (出た数, 爆発の数))"""
-        ram = s.ram
         sim = self.plan_sim
-        life0 = ram[LIFE]
+        rd = sim.u.mem_read
+        life0 = s.ram[LIFE]
         st = {"over": None, "hurt": False, "i": None}
 
         # 先読みの i フレーム目（1 から）の前の局面は、エージェントの時刻 t + i - 1 の局面。エージェントがその時刻に返す入力は、
         # ゲームでは次の処理（= 先読みの i フレーム目）から効くので、i フレーム目には時刻 t + i - 1 の入力を与える
         # （2026-12-03: 以前は t + i の入力を与えていて、自機が実際より 1 フレーム先に動く予測になっていた）
         def inp(i):
-            m = bytes(sim.u.mem_read(0x100000 + S2, 0x520))
-            if m[0x14] < life0:
+            if rd(0x100000 + LIFE, 1)[0] < life0:
                 st["hurt"] = True
                 raise _LureStop()
-            if m[0x50A] != 0:
-                blk = bytes(sim.u.mem_read(0x100000 + P.P2F, 30 * 0x100))
-                if not any(blk[o + 0x28] and blk[o + 0x7B] in (1, 2, 3) for o in range(0, 30 * 0x100, 0x100)):
-                    st["over"], st["i"] = (m[0x50E], m[0x50F]), i - 1
-                    raise _LureStop()
+            if rd(0x100000 + S2 + 0x50A, 1)[0] != 0 and not P.zako_mask(rd(0x100000 + P.P2F, 30 * 0x100), 0):
+                st["over"], st["i"] = tuple(rd(0x100000 + S2 + 0x50E, 2)), i - 1
+                raise _LureStop()
             return ctl(t + i - 1)
         try:
-            sim.predict_run(ram, s.regs, self.LURE_CHECK_MAX, p2_input=inp)
+            P.run_quiet(sim, s.ram, s.regs, self.LURE_CHECK_MAX, inp)
         except _LureStop:
             pass
         return st["i"], st["hurt"], st["over"]
@@ -767,18 +768,26 @@ class PerfectPlayer:
         except StopIteration as e:
             return e.value
 
-    def _run_lure_job(self):
-        """lure_job を、目安の時間（FRAME_SOFT）まで進める（先読みは少なくとも 1 回）。(結果, 終わったか)"""
-        job = self.lure_job
+    # 先読み 1 回ごとに区切る確認（端へ動く動き・1 匹撃ち・連爆つなぎ・出口撃ち）は、1 回に数 ms かかる。目安の時間（FRAME_SOFT）の
+    # 直前に次の 1 回を始めると、返事が 1 フレーム（16.7 ms）に間に合わなくなるので、このフレームでいちばん長かった 1 回の
+    # JOB_MARGIN 倍が残りの時間に収まらなければ、続きは次のフレームに回す（2026-12-26。以前は、目安の時間を過ぎるまで始めていた）
+    JOB_MARGIN = 1.2
+
+    def _run_job(self, job, what):
+        """先読み 1 回ごとに yield する job を、目安の時間（FRAME_SOFT）に収まる見込みの間だけ進める（先読みは少なくとも 1 回）。
+        (結果, 終わったか)。what: 失敗したときにログに出す名前"""
+        longest = 0.0
         try:
             while True:
+                t0 = time.perf_counter()
                 next(job)
-                if self._soft_left() <= 0:
+                longest = max(longest, time.perf_counter() - t0)
+                if self._soft_left() <= longest * self.JOB_MARGIN:
                     return None, False
         except StopIteration as e:
             return e.value, True
         except Exception as e:
-            self.log(f"[perfect] lure check failed ({e})")
+            self.log(f"[perfect] {what} check failed ({e})")
             return None, True
 
     def _lure_job(self, key):
@@ -1040,8 +1049,8 @@ class PerfectPlayer:
                     # 終わりの待ち（数百フレーム）を縮めて、ゲームがすぐ次の編隊を選ぶ（= パーフェクトの判定と加点をする）ようにする
                     self.shim.u.mem_write(0x100000 + S2 + 0x502, b"\0\x08")
             else:
-                # 1 匹撃ち・フィーバーの連爆つなぎを確かめる（先読み 1 回ごとに区切り、目安の時間（FRAME_SOFT）を過ぎたら
-                # 次のフレームで続きから）。
+                # 1 匹撃ち・フィーバーの連爆つなぎを確かめる（先読み 1 回ごとに区切り、目安の時間（FRAME_SOFT）に収まらなければ
+                # 次のフレームで続きから。_run_job）。
                 #   連爆つなぎ: フィーバー中、2P の連爆（Hit数 $D8F1）が続いている間に、この編隊のザコを 1 匹撃って
                 #     連爆に加える（前の編隊の連爆が残っているうちに起爆する・止まりそうな連爆を伸ばす）
                 #   1 匹撃ち: 起爆の前に、爆風が残っているか、残っていた連鎖・爆風がこの編隊のザコを倒し始めた（連鎖の外で
@@ -1069,7 +1078,7 @@ class PerfectPlayer:
                     self.os_job = None              # 確かめている間に、連鎖の外でザコが消えた（手順の起爆など）
                 if self.os_job is not None:
                     self.os_ctx = (s, t, ctl)
-                    g, done = self._run_os_job()
+                    g, done = self._run_job(self.os_job, "one-shot")
                     if done:
                         self.os_job = None
                         self.os_next = t + (self.BRIDGE_EVERY if self.os_mode == "bridge" else self.ONE_SHOT_EVERY)
@@ -1088,15 +1097,15 @@ class PerfectPlayer:
                         and s.regs is not None and t >= self.lure_next and self.lure_tries < self.LURE_TRIES
                         and ram[S2 + 0x50F] > 0 and ram[S2 + 0x50A] != 0):
                     # 連爆が始まり、ザコが出そろった: 撃たずに端へ動いてもパーフェクトになるか、先読みで確かめる。
-                    # 先読み 1 回（最大 LURE_CHECK_MAX フレーム）ごとに区切り、目安の時間（FRAME_SOFT）を過ぎたら次のフレームで
-                    # 続きから確かめる（2026-12-09: 1 フレームで続けて 8 回先読みし、77 ms かかったことがあった）
+                    # 先読み 1 回（最大 LURE_CHECK_MAX フレーム）ごとに区切り、目安の時間（FRAME_SOFT）に収まらなければ次のフレームで
+                    # 続きから確かめる（_run_job。2026-12-09: 1 フレームで続けて 8 回先読みし、77 ms かかったことがあった）
                     self.lure_next = t + self.LURE_RETRY
                     self.lure_tries += 1
                     self.lure_job = self._lure_job(key)
                 g = None
                 if self.lure_job is not None and self.lure is None and s.regs is not None:
                     self.lure_ctx = (s, t)
-                    g, done = self._run_lure_job()
+                    g, done = self._run_job(self.lure_job, "lure")
                     if done:
                         self.lure_job = None
                     if g:
@@ -2119,7 +2128,7 @@ class PerfectPlayer:
             b = plan_bits(c, t + i - 1)[0]
             out.append(b)
             return b
-        self.plan_sim.predict_run(s.ram, s.regs, n, p2_input=inp)
+        P.run_quiet(self.plan_sim, s.ram, s.regs, n, inp)
         out += [0] * (n - len(out))
         return out[:n]
 
@@ -2450,8 +2459,13 @@ class PerfectPlayer:
         def inp(i):
             return plan_bits(c, t + i - 1)[0]
         n = lin + self.AIM_AFTER
-        pred = self.plan_sim.predict_run(s.ram, s.regs, n, kinds=(10, 11, 12), p2_input=inp)
-        me = self.plan_sim.last_player_path
+        sim = self.plan_sim
+        keep, sim.record_boxes = sim.record_boxes, False        # 使うのは、攻撃の物体と自機の位置だけ
+        try:
+            pred = sim.predict_run(s.ram, s.regs, n, kinds=(10, 11, 12), p2_input=inp)
+        finally:
+            sim.record_boxes = keep
+        me = sim.last_player_path
         att = []
         for fr in pred:
             p = [(x, y) for sl, k_, x, y, hp in fr if sl == slot]
@@ -2542,6 +2556,7 @@ class PerfectPlayer:
         (体力が減ったか, a0 から a0 + k + SHIFT_AFTER までの、編隊ザコの中心との最も近い距離)"""
         from tss_dodge import clone_controller
         sim = self.plan_sim
+        rd = sim.u.mem_read
         c = clone_controller(ctl)
         c.sim = sim
         life0 = s.ram[LIFE]
@@ -2554,20 +2569,19 @@ class PerfectPlayer:
         def inp(i):
             tt = t + i - 1
             if tt > a0:
-                if bytes(sim.u.mem_read(0x10D014, 1))[0] < life0:
+                if rd(0x100000 + LIFE, 1)[0] < life0:
                     st["hurt"] = True
                     raise _LureStop()
-                m = bytes(sim.u.mem_read(0x100000, 0x6000))     # 2P のフィールドの物体と自機（$103400〜$1059FF）
-                py, px = struct.unpack(">HH", m[0x5900:0x5904])
-                for o in range(P.P2F, P.P2F + 30 * 0x100, 0x100):
-                    if m[o + 0x28] and m[o + 0x7B] in (1, 2, 3):
-                        zy, zx = struct.unpack(">HH", m[o:o + 4])
-                        st["min"] = min(st["min"], max(abs(zx - px), abs(zy - py)))
+                blk = rd(0x100000 + P.P2F, 30 * 0x100)
+                py, px = struct.unpack(">HH", rd(0x105900, 4))
+                for k_ in P.mask_slots(P.zako_mask(blk, 0)):
+                    zy, zx = struct.unpack_from(">HH", blk, k_ * 0x100)
+                    st["min"] = min(st["min"], max(abs(zx - px), abs(zy - py)))
             if not plan_only and a0 <= tt < a0 + k + lag:
                 return d
             return plan_bits(c, tt)[0]
         try:
-            sim.predict_run(s.ram, s.regs, max(1, end - t + 1), p2_input=inp)
+            P.run_quiet(sim, s.ram, s.regs, max(1, end - t + 1), inp)
         except _LureStop:
             pass
         return st["hurt"], st["min"]
@@ -2757,7 +2771,7 @@ class PerfectPlayer:
 
         def inp(i):
             tt = t + i - 1
-            if i > 1 and bytes(sim.u.mem_read(0x100000 + LIFE, 1))[0] < life0:
+            if i > 1 and sim.u.mem_read(0x100000 + LIFE, 1)[0] < life0:
                 hurt[0] = True
                 raise _LureStop()
             b = pre[i - 1] if i - 1 < len(pre) else plan_bits(c, tt)[0]
@@ -2904,6 +2918,7 @@ class PerfectPlayer:
         import types, time
         from tss_dodge import clone_controller
         sim = self.plan_sim
+        rd = sim.u.mem_read
         c = clone_controller(alt if alt is not None else ctl)
         c.sim = sim
         e2 = entry
@@ -2923,37 +2938,34 @@ class PerfectPlayer:
             if dl is not None and time.time() > dl:
                 st["res"] = "out of time"
                 raise _LureStop()
-            # 読むのは、フィールドの物体（$100000〜$105FFF。_filter_fire もここだけを見る）と 2P の値（$10D000〜）だけ
-            # （64KB をまるごと写すと、1 回の先読みが数倍遅くなる）
-            ram = bytes(sim.u.mem_read(0x100000, 0x6000))
-            s2 = bytes(sim.u.mem_read(0x100000 + S2, 0x520))
-            if s2[0x14] < life0:
+            # 読むのは、2P のフィールドの物体（_filter_fire もここだけを見る）と、2P の体力・編隊の値だけ
+            # （広い範囲を写すと、そのぶん遅くなる）
+            if rd(0x100000 + LIFE, 1)[0] < life0:
                 st["res"] = f"hit at t={tt}"
                 raise _LureStop()
-            cur = {o // 0x100 for o in range(0, 30 * 0x100, 0x100)
-                   if ram[P.P2F + o + 0x28] and ram[P.P2F + o + 0x7B] in P.ZAKO_KINDS}
-            chain = s2[0x50F]
-            if st["prev"] is not None:
-                died = st["prev"] - cur
-                st["lost"] += max(0, len(died) - (chain - st["chain"]) % 256)
+            blk = rd(0x100000 + P.P2F, 30 * 0x100)
+            cur = P.zako_mask(blk, 0)
+            over, _, _, _, n_, chain = rd(0x100000 + S2 + 0x50A, 6)      # 台本が終わったか・出た数・爆発で倒れた数
+            died = 0 if st["prev"] is None else st["prev"] & ~cur
+            if died:
+                st["lost"] += max(0, len(P.mask_slots(died)) - (chain - st["chain"]) % 256)
                 if st["lost"] >= 2:
                     st["res"] = f"2 zako lost outside the chain by t={tt}"
                     raise _LureStop()
             st["prev"], st["chain"] = cur, chain
-            if s2[0x50A] != 0 and not cur:
-                n_, c_ = s2[0x50E], s2[0x50F]
-                st["res"] = "perfect" if (n_ > 0 and c_ + 1 == n_) else f"over at t={tt}: {c_} of {n_} by explosion"
+            if over != 0 and not cur:
+                st["res"] = "perfect" if (n_ > 0 and chain + 1 == n_) else f"over at t={tt}: {chain} of {n_} by explosion"
                 st["end"] = tt
                 raise _LureStop()
             if dodge is not None and tt < t + dodge[1]:
                 b = dodge[0]
             else:
                 b_, u_ = plan_bits(c, tt)
-                b = b_ if alt is not None else PerfectPlayer._filter_fire(fp, b_, u_, key, e2, ram)
+                b = b_ if alt is not None else PerfectPlayer._filter_fire(fp, b_, u_, key, e2, blk, P.P2F)
             out.append(b)
             return b
         try:
-            sim.predict_run(s.ram, s.regs, self.RESCUE_MAX, p2_input=inp)
+            P.run_quiet(sim, s.ram, s.regs, self.RESCUE_MAX, inp)
         except _LureStop:
             pass
         res = st["res"] or f"not over by t={t + self.RESCUE_MAX}"
@@ -3138,14 +3150,15 @@ class PerfectPlayer:
     # 撃ち込み先の体力の確認（tss_shot_targets.py が手順に入れた shot_targets を使う。キャラクターで違う分は shot_targets_by_char）
     SHOT_CHECK = True
 
-    def _filter_fire(self, bits, t, key, entry, ram):
+    def _filter_fire(self, bits, t, key, entry, ram, base=0):
         """手順が撃とうとしたショットの撃ち込み先のザコが、すでに目標の体力以下（または泡がもうない・もういない）なら撃たない。
-        ステージ 1 の序盤など、体力が減った状態で出てくる編隊ザコに対応する"""
+        ステージ 1 の序盤など、体力が減った状態で出てくる編隊ザコに対応する。
+        ram: RAM の base 番目（$100000 から）から後。見るのは 2P のフィールドの物体だけ"""
         # ザコの出た順を覚える（手順の始まりから）
-        for z in P.Env.zako(ram):
-            if z[0] not in self.zorder_seen:
-                self.zorder_seen.add(z[0])
-                self.zorder.append(z[0])
+        for z in P.mask_slots(P.zako_mask(ram, P.P2F - base)):
+            if z not in self.zorder_seen:
+                self.zorder_seen.add(z)
+                self.zorder.append(z)
         if not (bits & 16) or not self.SHOT_CHECK:
             return bits
         tg = entry_shot_targets(entry, shot_char(self))
@@ -3163,7 +3176,7 @@ class PerfectPlayer:
         f, k, hp0, bub0 = tg[rec]
         if k >= len(self.zorder):
             return bits                       # 撃ち込み先がまだ出ていない（手順と違う）: そのまま撃つ
-        o = P.P2F + self.zorder[k] * 0x100
+        o = P.P2F - base + self.zorder[k] * 0x100
         alive = ram[o + 0x28] and ram[o + 0x7B] in P.ZAKO_KINDS
         hp, bub = ram[o + 0x90], ram[o + 0x7C]
         skip = None
@@ -3313,13 +3326,14 @@ class PerfectPlayer:
         （ザコが一度出るまでは終わりとみなさない）"""
         ram = s.ram
         sim = self.plan_sim
+        rd = sim.u.mem_read
         seen = [not after_over]
         life0 = ram[LIFE]
         st = dict(over=None, hurt=False, came=0, chain=0, peak=ram[S2 + 0x8F1], sent=0, wr=ram[S2 + 0xAF1], shot=None,
                   bridge=0, hist=[ram[S2 + 0x8F1]] * 3, hp=0)
 
         def inp(i):
-            m = bytes(sim.u.mem_read(0x100000 + S2, 0xAF2))
+            m = rd(0x100000 + S2, 0xAF2)
             st["peak"] = max(st["peak"], m[0x8F1])
             k = (m[0xAF1] - st["wr"]) & 31
             st["sent"] += k
@@ -3336,16 +3350,14 @@ class PerfectPlayer:
                 st["bridge"] = st["hist"][-3]
                 st["shot"] = t + i - 2            # 1 匹撃ちで撃ったザコが倒れた手順の時刻
             if m[0x50A] != 0 or not seen[0]:
-                blk = bytes(sim.u.mem_read(0x100000 + P.P2F, 30 * 0x100))
-                live = any(blk[o + 0x28] and blk[o + 0x7B] in (1, 2, 3) for o in range(0, 30 * 0x100, 0x100))
-                if live:
+                if P.zako_mask(rd(0x100000 + P.P2F, 30 * 0x100), 0):
                     seen[0] = True
                 elif m[0x50A] != 0 and seen[0]:
                     st["over"] = i - 1
                     raise _LureStop()
             return ctl(t + i - 1)
         try:
-            sim.predict_run(ram, s.regs, self.LURE_CHECK_MAX, p2_input=inp, p1_input=p1)
+            P.run_quiet(sim, ram, s.regs, self.LURE_CHECK_MAX, inp, p1)
         except _LureStop:
             pass
         return st
@@ -3364,6 +3376,7 @@ class PerfectPlayer:
         その時刻から k フレーム、その方向へ動く（撃たない）。_chain_sim と同じ dict に、hit_t（被弾した手順の時刻）を足す"""
         from tss_dodge import clone_controller
         sim = self.plan_sim
+        rd = sim.u.mem_read
         c = clone_controller(ctl)
         c.sim = sim
         fp = self._fire_ns()
@@ -3373,7 +3386,7 @@ class PerfectPlayer:
 
         def inp(i):
             tt = t + i - 1
-            m = bytes(sim.u.mem_read(0x100000 + S2, 0xAF2))
+            m = rd(0x100000 + S2, 0xAF2)
             st["peak"] = max(st["peak"], m[0x8F1])
             st["sent"] += (m[0xAF1] - st["wr"]) & 31
             st["wr"] = m[0xAF1]
@@ -3381,18 +3394,17 @@ class PerfectPlayer:
             if m[0x14] < life0:
                 st["hurt"], st["hit_t"] = True, tt
                 raise _LureStop()
-            ram = bytes(sim.u.mem_read(0x100000, 0x6000))
-            if m[0x50A] != 0 and not any(ram[P.P2F + o + 0x28] and ram[P.P2F + o + 0x7B] in P.ZAKO_KINDS
-                                         for o in range(0, 30 * 0x100, 0x100)):
+            blk = rd(0x100000 + P.P2F, 30 * 0x100)
+            if m[0x50A] != 0 and not P.zako_mask(blk, 0):
                 st["over"] = i - 1
                 raise _LureStop()
             for td, d, k in dodges:
                 if td <= tt < td + k:
                     return d
             b_, u_ = plan_bits(c, tt)
-            return PerfectPlayer._filter_fire(fp, b_, u_, key, entry, ram)
+            return PerfectPlayer._filter_fire(fp, b_, u_, key, entry, blk, P.P2F)
         try:
-            sim.predict_run(ram0, s.regs, self.LURE_CHECK_MAX, p2_input=inp, p1_input=p1)
+            P.run_quiet(sim, ram0, s.regs, self.LURE_CHECK_MAX, inp, p1)
         except _LureStop:
             pass
         return st
@@ -3448,7 +3460,7 @@ class PerfectPlayer:
             return None
         # 1P が何もしない場合でも確かめる（1P の連爆から送られてくる攻撃は先読みで分からず、それを巻き込んで連爆が続く
         # 見込みは外れうる。試験で、前の連爆が続く見込みで撃ったが、実際は先に終わり、パーフェクトを失った）
-        idle = lambda _i: 0
+        idle = no_input(self.plan_sim)
         rq = self._plan_chain_sim(s, key, ctl, entry, t, dodges, p1=idle)
         self.os_stats["sims"] += 1
         yield
@@ -3480,27 +3492,26 @@ class PerfectPlayer:
         3 つ目に dict(made=ザコが初めて出たフレーム, sent=送る攻撃の待ち行列に積んだ数, hp=その体力の合計（attack_level）,
         peak=Hit数の最大, fever=[各フレームのフィーバー中か]) も返す"""
         sim = self.plan_sim
+        rd = sim.u.mem_read
         tr, out, end = {}, [], [None]
         info = dict(made=None, sent=0, hp=0, peak=s.ram[S2 + 0x8F1], fever=[], wr=s.ram[S2 + 0xAF1])
 
         def inp(i):
-            m = bytes(sim.u.mem_read(0x100000 + P.P2F, 30 * 0x100))
-            live = set()
-            for k in range(30):
+            m = rd(0x100000 + P.P2F, 30 * 0x100)
+            live = P.mask_slots(P.zako_mask(m, 0))
+            for k in live:
                 o = k * 0x100
-                if m[o + 0x28] and m[o + 0x7B] in P.ZAKO_KINDS:
-                    live.add(k)
-                    y, x = struct.unpack(">HH", m[o:o + 4])
-                    if k not in tr:
-                        tr[k] = [k, m[o + 0x7B], m[o + 0x90], None, []]
-                        out.append(tr[k])
-                    g = tr[k]
-                    if g[3] is None and g[4] and (x, y) != g[4][-1][1:]:
-                        g[3] = i
-                    g[4].append((i, x, y))
+                y, x = struct.unpack_from(">HH", m, o)
+                if k not in tr:
+                    tr[k] = [k, m[o + 0x7B], m[o + 0x90], None, []]
+                    out.append(tr[k])
+                g = tr[k]
+                if g[3] is None and g[4] and (x, y) != g[4][-1][1:]:
+                    g[3] = i
+                g[4].append((i, x, y))
             for k in [k for k in tr if k not in live]:
                 del tr[k]
-            w = bytes(sim.u.mem_read(0x100000 + S2, 0xAF2))
+            w = rd(0x100000 + S2, 0xAF2)
             if end[0] is None and not w[0x8F1]:
                 end[0] = i
             info["peak"] = max(info["peak"], w[0x8F1])
@@ -3515,7 +3526,7 @@ class PerfectPlayer:
                 raise _LureStop()
             return 0
         try:
-            sim.predict_run(s.ram, s.regs, self.LURE_CHECK_MAX, p2_input=inp, p1_input=lambda _i: 0)
+            P.run_quiet(sim, s.ram, s.regs, self.LURE_CHECK_MAX, inp)
         except _LureStop:
             pass
         return out, end[0], info
@@ -3602,7 +3613,7 @@ class PerfectPlayer:
             best = add
         tg, r = best
         # 1P が何もしない場合でも、送る攻撃が増えるか（1P から送られてくる攻撃を巻き込む見込みに頼らない）
-        idle = lambda _i: 0
+        idle = no_input(self.plan_sim)
         rq = self._plan_chain_sim(s, self.active[0], ctl, self.active[1], t, dodges, p1=idle)
         self.os_stats["sims"] += 1
         yield
@@ -3650,7 +3661,7 @@ class PerfectPlayer:
         base_sent = info["sent"] + n - 1
         base_hp = info["hp"] + sum(attack_level(h) + 1 for h in range(2, n + 1))
         base_peak = max(info["peak"], n)
-        idle = lambda _i: 0
+        idle = no_input(self.plan_sim)
         key = lambda r: (r["hp"], r["peak"])
 
         def run(tg, s_=s, t_=0, p1=idle):
@@ -3732,7 +3743,7 @@ class PerfectPlayer:
             return None
         if self.xs_job is not None:
             self.xs_ctx = (s, L)
-            g, done = self._run_job(self.xs_job)
+            g, done = self._run_job(self.xs_job, "spawn shot")
             if done:
                 self.xs_job = None
             if g:
@@ -3785,32 +3796,6 @@ class PerfectPlayer:
             x["safe_logged"] = True
             self.log(f"[perfect] f={s.frame} spawn shot into the next formation: danger nearby, but predicted safe: continue")
         return True
-
-    def _run_job(self, job):
-        """先読みの job を、目安の時間（FRAME_SOFT）まで進める（先読みは少なくとも 1 回）。(結果, 終わったか)"""
-        try:
-            while True:
-                next(job)
-                if self._soft_left() <= 0:
-                    return None, False
-        except StopIteration as e:
-            return e.value, True
-        except Exception as e:
-            self.log(f"[perfect] spawn shot check failed ({e})")
-            return None, True
-
-    def _run_os_job(self):
-        """os_job を、目安の時間（FRAME_SOFT）まで進める（先読みは少なくとも 1 回）。(結果, 終わったか)"""
-        try:
-            while True:
-                next(self.os_job)
-                if self._soft_left() <= 0:
-                    return None, False
-        except StopIteration as e:
-            return e.value, True
-        except Exception as e:
-            self.log(f"[perfect] one-shot check failed ({e})")
-            return None, True
 
     def _os_columns(self, s):
         """1 匹撃ちで待つ X の候補（ザコの今の X。自機に近い順、8 ドット以上離れたもの）"""
@@ -3902,13 +3887,17 @@ class PerfectPlayer:
                 return None
             shots = [i for i, _f in plan_shots(ctl, t)]
             delays = self.COLLAPSE_DELAYS if shots else ()
+            longest = 0.0
             while self.collapse_i < len(delays):
-                if self._time_left() <= 0.004 and r[1] - t > self.COLLAPSE_WITHIN:
-                    self.collapse_at = t + 1              # 時間切れ: 次のフレームで続きから試す
+                if r[1] - t > self.COLLAPSE_WITHIN and (self._time_left() <= 0.004
+                                                        or (longest and self._soft_left() <= longest * self.JOB_MARGIN)):
+                    self.collapse_at = t + 1              # 時間切れ（か、次の 1 回が目安の時間に収まらない）: 次のフレームで続きから試す
                     return None
                 dl = delays[self.collapse_i]
                 self.collapse_i += 1
+                t1 = time.perf_counter()
                 c = self._full_check(s, key, ctl, entry, t, None, shots, dl)
+                longest = max(longest, time.perf_counter() - t1)
                 if c == "timeout" and self.collapse_to < len(delays):
                     self.collapse_i -= 1                  # 途中で時間切れ: 次のフレームで同じ量から
                     self.collapse_to += 1
@@ -3936,6 +3925,7 @@ class PerfectPlayer:
         起爆せず、limit を過ぎるか当たるなら、(その説明, 時刻)。撃ち終える前か、ショットが飛んでいる間に当たる（かわす処理に任せる）なら None"""
         from tss_dodge import clone_controller
         sim = self.plan_sim
+        rd = sim.u.mem_read
         c = clone_controller(ctl)
         c.sim = sim
         fp = self._fire_ns()
@@ -3946,22 +3936,20 @@ class PerfectPlayer:
 
         def inp(i):
             tt = t + i - 1
-            ram = bytes(sim.u.mem_read(0x100000, 0x6000))
-            s2 = bytes(sim.u.mem_read(0x100000 + S2, 0x520))
-            if s2[0x14] < life0:
-                st["res"] = (f"hit at t={tt}", tt) if tt > last and not PerfectPlayer._shots_up(ram) else None
+            if rd(0x100000 + LIFE, 1)[0] < life0:
+                st["res"] = (f"hit at t={tt}", tt) if tt > last and not PerfectPlayer._shots_up(rd(0x100000, 0x6000)) else None
                 raise _LureStop()
-            alive = sum(1 for o in range(0, 30 * 0x100, 0x100)
-                        if ram[P.P2F + o + 0x28] and ram[P.P2F + o + 0x7B] in P.ZAKO_KINDS)
-            if s2[0x50F] or s2[0x50E] > alive:
+            blk = rd(0x100000 + P.P2F, 30 * 0x100)
+            came, chain = rd(0x100000 + S2 + 0x50E, 2)
+            if chain or came > len(P.mask_slots(P.zako_mask(blk, 0))):
                 raise _LureStop()
             if tt > limit:
                 st["res"] = (f"nothing destroyed by t={limit}", limit)
                 raise _LureStop()
             b_, u_ = plan_bits(c, tt)
-            return PerfectPlayer._filter_fire(fp, b_, u_, key, entry, ram)
+            return PerfectPlayer._filter_fire(fp, b_, u_, key, entry, blk, P.P2F)
         try:
-            sim.predict_run(s.ram, s.regs, max(1, limit - t + 3), p2_input=inp)
+            P.run_quiet(sim, s.ram, s.regs, max(1, limit - t + 3), inp)
         except _LureStop:
             pass
         return st["res"]

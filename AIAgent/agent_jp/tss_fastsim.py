@@ -105,7 +105,7 @@ def _or_input(fn, mask):
 
 class FastSim:
     def __init__(self, rom_zip: str, bios_zip: Optional[str] = None, bios_name: str = "sp-s2.sp1",
-                 skip_display: bool = True, hle: bool = True):
+                 skip_display: bool = True, hle: bool = True, dec: bool = True):
         p = _p1_to_cpu(_read_zip(rom_zip, "224-p1.p1"))
         c = self.core = _tss_fastsim.Core()
         # GameSim と同じ割り当て
@@ -128,6 +128,10 @@ class FastSim:
         # 古い版の _tss_fastsim（hle がない）でも動く
         if hasattr(c, "hle"):
             c.hle = hle
+        # 命令を先に解読しておき、その表から実行する（fastsim_src/fs_dec.c。2026-12-26。結果は同じ）。古い版（dec がない）でも動く。
+        # 使えないビルド（MSVC など）では、dec を True にしても False のまま
+        if hasattr(c, "dec"):
+            c.dec = dec
         c.mem_write(STOP, b"\x4e\x71" * 8)
         sin_tab = [min(65535, round(65536 * abs(math.sin(i * math.pi / 128)))) for i in range(256)]
         for i, v in ((64, 1), (192, 1), (94, 48634), (222, 48634), (110, 26580), (238, 26580)):
@@ -147,6 +151,8 @@ class FastSim:
             import random
             r = list(range(256)); random.Random(1).shuffle(r); rng = bytes(r)
         c.mem_write(0xC04200, rng)
+        if hasattr(c, "prepare"):
+            c.prepare()                                       # 表を今作っておく（最初の先読みを遅くしない）
         self.u = _U(c)
         self.max_insn_per_frame = 300000
         # 最初のフレームの区切りまで進まない局面（2026-12-09）: (ram, regs, 進まなかった命令数)。先読みが命令数の上限まで
