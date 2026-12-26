@@ -39,7 +39,8 @@ does not give a working agent (`tss_speeds.py` and others are missing).
    (`fast inputs`), the lookahead that stops at a hit (`stop on hit`), evaluating candidates together (`score`, also with
    `share` and `share = -1`), the avoiding direction of plan controllers (`avoid`; C against Python), the fast-forward of
    small loops (`loop fast-forward`), the table of pre-decoded instructions (`pre-decoded table`) and the reaper prediction
-   (`reaper prediction`) each give the same results. When a result differs
+   (`reaper prediction`), a lookahead continued from the state one frame ahead (`next state`) and the shared evaluation of the
+   candidates (`shared evaluation`) each give the same results. When a result differs
    from the reference, the differing parts are shown (`objects` (object lists), `path` (player positions), `boxes` (the
    record of hitboxes etc.), `ram`, `regs`). After changing the recorded values, rebuild the reference file with
    `--make-reference` (it was rebuilt on 2026-12-08 to include the player state `pstate` added to the record).
@@ -52,6 +53,12 @@ does not give a working agent (`tss_speeds.py` and others are missing).
    ```
    python tss_p2_agent.py --rom twinspri.zip --bios neogeo.zip --workers 3
    ```
+
+   `--workers 3` shares the evaluation of the candidate moves among 3 processes, the agent itself included (see "Sharing the evaluation of
+   the candidates among several CPU cores" below). `[agent] predictor ready (evaluation shared by 3 processes)` shows that it is shared.
+   MAME needs CPU time too, so use at most the number of CPU cores - 1. The agent also runs without it, and the chosen moves are the same.
+   `[agent] think ahead: on` means that the agent thinks about the next state in the idle time after sending a reply (turned off by
+   `--no-ahead`).
 
    `--sim unicorn` uses the previous version, `--sim fast` uses only the fast version (error if missing).
    If you use only the fast version, unicorn does not need to be installed.
@@ -220,7 +227,8 @@ version: 16/16 perfects, no errors.
     and the part close to the clock cycle limit are run one instruction at a time with the previous code. The place where a lookahead
     stops and the clock counts do not change either.
   - Lookaheads from agent states became about 3.3 times faster with `predict_run` and about 3.9 times faster with `score_plans`
-    (gcc on Linux; 0.30 -> 0.11 ms per lookahead for `check_fastsim.py`). The speed on Windows has not been measured.
+    (gcc on Linux; 0.30 -> 0.11 ms per lookahead for `check_fastsim.py`). The speed on Windows has not been measured, but a test play
+    there showed `pre-decoded: on`, so the table works on Windows (2026-12-26).
   - The table takes about 8 MB more memory per agent process.
   - It works only with compilers that can turn the call at the end of a handler into a jump (gcc / clang with optimization). Whether
     they really became jumps is checked at startup, and the table is not used if they did not. Builds that cannot use it (MSVC,
@@ -230,5 +238,25 @@ version: 16/16 perfects, no errors.
     results, RAM, registers, flags, clock counts and fault counts were all the same. The `pre-decoded table` line of
     `check_fastsim.py` also checks this.
 - The agent also works with an old `.pyd` that lacks these four (the fast-forward, the shortcut for memory accesses, the reaper prediction, the pre-decoded table); it is just not faster.
+- **Sharing the evaluation of the candidates among several CPU cores** (`tss_score_pool.py`, `FastSim.pool`; `--workers N` of the agent; 2026-12-26):
+  the candidates given to `score_plans` are shared among N processes, the agent itself included. It works with the existing `.pyd` files.
+  - Inside one process, the extension module can run only one lookahead at a time (it holds a single 68000 state). That is why the work is
+    shared among processes, not threads. The RAM (64 KB) is written once into shared memory; the inputs of the candidates and the results
+    go through pipes (about 0.05 ms for a round trip).
+  - The agent itself also evaluates, starting from the most important candidates. When a helper process is late (for example because other
+    programs are using the CPU), the agent waits a little and then evaluates that part itself. A late helper is not used for a while, and a
+    process that has ended is removed and the rest go on.
+  - In 1,713 evaluations from real match records, all results were the same as with one process. One evaluation took 1.67 ms on average with
+    1 process, 1.02 ms with 2, 0.78 ms with 3 and 0.70 ms with 4 (Linux, 4 CPU cores; not measured on Windows).
+  - Each helper process takes about 30 MB of memory.
+  - Only the evaluation of the usual candidate moves is shared. Lookaheads in which Python inspects the states on the way (the one-shot,
+    luring boss attacks, the rescue, etc.) are not.
+  - From 2026-12-08 until partway through 2026-12-26, giving `--workers` 2 or more switched the evaluation in C off and went back to the
+    older, slower way (Python evaluates each candidate). That way is now used only with the learned value (`--value`), unicorn or
+    `--no-c-score`.
+- **Building the state one frame ahead** (thinking ahead in the agent, `tss_p2_agent.Ahead`; turned off by `--no-ahead`; 2026-12-26): the RAM
+  (`sim.u.mem_read`) and registers (`sim.core.get_regs()`) after running `predict_run` for just one frame are the same as in the next state
+  that arrives, except for fields used only for drawing and places that change with the buttons 1P presses. In the idle time after sending a
+  reply, the agent already makes the decision for this state (`perfect/README_perfect.md`, "Thinking about the next state in the idle time").
 - Musashi has one CPU per process. Several `FastSim` objects can be created in one process, but they do not run in parallel
-  (to run in parallel, use separate processes with `--workers` as before).
+  (to run in parallel, use separate processes, as `tss_score_pool.py` above does).

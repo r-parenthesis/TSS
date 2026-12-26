@@ -107,7 +107,7 @@ def compare(ref_cases: dict, got: dict):
     return len(ref_cases) - len(bad), bad, per_part
 
 
-def check_score(sim) -> bool:
+def check_score(sim, jobs) -> bool:
     """score_plans vs tss_p2_agent.score_candidate"""
     try:
         import tss_p2_agent as A
@@ -139,7 +139,53 @@ def check_score(sim) -> bool:
             total += 1
             if [tuple(g) for g in got] != ref:
                 bad += 1
+        jobs.append((rec, plans, params, ref, (0, k, -1) if auto else (0, k)))
     print(f"score: {total - bad}/{total} same results")
+    return not bad
+
+
+def check_shared(rom, bios, sim, jobs) -> bool:
+    """候補の評価を 3 つのプロセスで分担した結果（tss_score_pool。エージェントの --workers）が、1 つのプロセスでの結果と同じか。
+    jobs: check_score で評価した候補と、その結果"""
+    import tss_p2_agent as A
+    from tss_score_pool import ScorePool
+    bad = n = 0
+    pool = ScorePool(3, os.path.abspath(rom), os.path.abspath(bios) if bios else None, skip_display=sim.skip_display)
+    try:
+        if len(pool) != 3:
+            print(f"shared evaluation: only {len(pool)} of 3 processes could be started")
+            return False
+        sim.pool = pool
+        for rec, plans, params, ref, shares in jobs:
+            for share in shares:
+                got = sim.score_plans(rec.ram, rec.regs, FRAMES, A.DODGE_KINDS, plans, rec.ram[0xFD96], True, params, share=share)
+                n += 1
+                bad += [tuple(g) for g in got] != ref
+        late = pool.late
+    finally:
+        sim.pool = None
+        pool.close()
+    print(f"shared evaluation: {n - bad}/{n} same results (3 processes" + (f"; a helper was late {late} times" if late else "") + ")")
+    return not bad
+
+
+def check_next(sim) -> bool:
+    """1 フレーム先の局面（RAM とレジスタ）を作り、そこから続けて先読みした結果が、まとめて先読みした結果と同じか。
+    エージェントの先回り（tss_p2_agent.Ahead）が、作った次の局面で考えられることの確かめ"""
+    bad = n = 0
+
+    def end():                          # 先読みの終わりの RAM とレジスタ
+        return bytes(sim.u.mem_read(0x100000, 0x10000)), tuple(sim.core.get_regs())
+    sim.record_boxes = True
+    for name, rec, inp in cases():
+        full = sim.predict_run(rec.ram, rec.regs, FRAMES, p2_input=inp, p1_input=0)
+        want = (full[1:], sim.last_player_path[1:], sim.last_boxes[1:], end())
+        sim.predict_run(rec.ram, rec.regs, 1, p2_input=inp, p1_input=0)
+        ram, regs = end()
+        out = sim.predict_run(ram, regs, FRAMES - 1, p2_input=inp[1:], p1_input=0)
+        n += 1
+        bad += (out, sim.last_player_path, sim.last_boxes, end()) != want
+    print(f"next state: {n - bad}/{n} same results")
     return not bad
 
 
@@ -379,7 +425,12 @@ def main():
     # 候補をまとめて C の中で評価する（score_plans。エージェントが使う）: tss_p2_agent.score_candidate と同じ結果か。
     # 途中で向きを変える候補（最初の 6 フレームが同じ）で、始まりを 1 回だけ進める方式（share）も確かめる。
     # 分かれる位置がいろいろな候補で、共通の始まりを自動で使う方式（share = -1）も確かめる
-    ok = ok and check_score(fast)
+    jobs = []                                     # 分担の確かめ（check_shared）で使う
+    ok = ok and check_score(fast, jobs)
+    # 1 フレーム先の局面から続けた先読みと、候補の評価の分担（2026-12-26）
+    ok = check_next(fast) and ok
+    if jobs:
+        ok = check_shared(a.rom, a.bios, fast, jobs) and ok
     # 手順の操作のよける向きを C で計算した結果（avoid_pick）が、Python の計算と同じか
     ok = ok and check_avoid(fast)
     # 小さいループの早送り・命令を先に解読した表・死神の予測の C 版が、使わない場合と同じ結果か（2026-12-23・2026-12-26）

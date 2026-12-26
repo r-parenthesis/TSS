@@ -1453,6 +1453,9 @@ To reduce reply delays further, the lookahead of normal movement (when not runni
 3. **`--workers 1` is now treated the same as no workers**. One worker process cannot parallelize and is only slower due to the handoff
    (35 ms vs 29.5 ms). With 4 or more CPU cores, about `--workers 3` is recommended.
 
+(2026-12-26: `--workers` now works differently: N processes, the agent itself included, share the evaluation in C. See "Thinking about the
+next state in the idle time, and sharing the evaluation among several CPU cores" below.)
+
 ## Hits in the 2026-12-04 test play and what was fixed
 
 In a test play (against Ria Til), 2P was hit twice.
@@ -2114,8 +2117,8 @@ Near the reaper, one decision took 30-40 ms on average (one frame is about 16.7 
 
 1 and 2 do not change the results (12,300 matches with `score_candidate`: 67 states x 41 candidates x stopping at a hit or not;
 without a limit, the closed loops with Python and C evaluation gave the same inputs for 12 states x 60 frames). The `score` line of
-`check_fastsim.py` checks this too. With the learned value (`--value`), `--workers` or unicorn, evaluation is done in Python as before
-(and the time limit is not used).
+`check_fastsim.py` checks this too. With the learned value (`--value`) or unicorn, evaluation is done in Python as before (and the time
+limit is not used). `--workers` 2 or more also used to go back to the evaluation in Python; since 2026-12-26 it shares the evaluation in C.
 
 Speed (per state in this environment, stopping at a hit):
 
@@ -2551,3 +2554,52 @@ Comparison (matches with the game run in the lookahead emulator; 2P with 9 chara
 
 Most of the replies that still take more than 16 ms are the rescue and the check of dodges. When a decision is urgent, they use up to
 `--frame-budget` (30 ms). Timing on Windows and in real MAME matches has not been measured.
+
+## Thinking about the next state in the idle time, and sharing the evaluation among several CPU cores (`Ahead`, `--workers`, 2026-12-26)
+
+Two mechanisms make the replies still earlier. Neither changes how the moves are chosen.
+
+1. **Thinking about the next state in the idle time** (thinking ahead; `tss_p2_agent.Ahead`; on by default, turned off by `--no-ahead`).
+   Until now Python only waited between sending a reply and the next state arriving (about 16 ms, while MAME runs the next frame). In this
+   time the state one frame ahead is now built with the lookahead and the input just sent, and the decision for it is made. When the next
+   state arrives, it is compared with the built one; if they are the same, the prepared input is sent at once. If not, the agent thinks
+   about the state that arrived, as before.
+   - The buttons 1P (the opponent) will press are unknown, so the lookahead assumes that 1P keeps holding the current ones. In frames where
+     1P changes the buttons, the state being thought about is one frame old only for the 1P player, shots and charge gauge. The 2P field
+     is the same.
+   - When other values differ too (1P used a bomb, the random numbers shifted, the reply was late and the game went on with another input,
+     etc.), the prepared input is not used. In the 56,247 states of three real match records this happened 52 times (0.09%). After a
+     difference, thinking ahead pauses for a short while (4 decisions; doubled each time it differs again).
+   - When the next state arrives before the thinking has finished, it is compared in the same way after the thinking ends.
+   - Not used in demo and practice (`--perfect-demo`, `--perfect-menu`, `--practice-1p`) and with `--sim unicorn`.
+   - When the connection to MAME ends, the number of times it was used etc. is shown in the line
+     `[agent] think ahead: ready when the state arrived ...`.
+2. **Sharing the evaluation of the candidates among several CPU cores** (`--workers N`, `tss_score_pool.py`; README_fastsim.md explains how).
+   The candidates of the evaluation in C (`score_plans`) are shared among N processes, the agent itself included. The evaluation takes about
+   1/1.6 of the time with 2 and about 1/2.1 with 3.
+   - The results are the same as without sharing: all replies were identical for all 79,729 states of three real match records (compared
+     with `--no-ahead`).
+   - Until now, `--workers` (2 or more) could not be used together with the evaluation in C (2026-12-08); giving it switched back to
+     evaluating each candidate in Python. In the version just before this section, the agent was faster without it (the mean time to
+     reply was 1.09 ms without it and 1.22 ms with `--workers 3`).
+   - The evaluation takes only about 15% of the time of a decision, so almost all of the gain comes from 1. Number 2 helps when thinking
+     ahead could not be used and when there is much to think about.
+
+Comparison (matches with the game run in the lookahead emulator at the real pace, 16.9 ms per frame; the opponent is the previous version; 2P
+with 9 characters, 24 matches each, 3,000 frames per match; Linux, 4 CPU cores, 3 matches at the same time):
+
+| | Before | Now (`--workers 3`) |
+|---|---|---|
+| Mean time to reply | 1.44 ms | 0.36 ms |
+| 95% | 4.4 ms | 0.5 ms |
+| 99% | 7.9 ms | 1.0 ms |
+| Replies over 8 ms | 693 | 33 |
+| Replies over 16 ms | 31 | 11 |
+| Perfects (per minute) | 8.5 | 9.0 |
+| Attacks sent (per minute) | 79 | 82 |
+| Hits on 2P / bombs used by 2P | 0 / 1 | 0 / 0 |
+
+In 70,192 of the 72,000 frames the input was ready when the state arrived (the next state came before the thinking had finished 40 times).
+The replies that still take more than 8 ms are situations in which the thinking does not fit in one frame even ahead of time (in the cases
+examined, the check of dodges and the rescue). The differences in strength are within the random variation.
+Not yet checked on Windows and in real MAME matches.

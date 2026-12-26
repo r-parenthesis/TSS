@@ -251,6 +251,8 @@ class FastSim:
 
     # candidates can be evaluated together inside C (score_plans; same results as tss_p2_agent.score_candidate)
     FAST_SCORE = True
+    # Share the evaluation of the candidates among several CPU cores (tss_score_pool.ScorePool; --workers of the agent). None: evaluate in this process only
+    pool = None
 
     def score_plans(self, ram: bytes, regs, frames: int, kinds, plans, p1_input, stop_on_hit: bool, params,
                     share: int = 0, budget: float = 0.0):
@@ -272,11 +274,14 @@ class FastSim:
             # not even one frame advances: every candidate keeps the values it had when the evaluation began
             # (the same as score_reset and score_result in C)
             return [(frames + 1, params[1], False, False, 0, 0.0, frames + 1, 0) for _ in plans]
-        c.mem_write(RAM_BASE, bytes(ram))
         if self.p2_or:
             plans = [_or_input(list(pl), self.p2_or) for pl in plans]
-        return c.score(tuple(regs), frames, kinds, plans, p1_input, ram[0xFD96], ram[0xFD9C],
-                       self.max_insn_per_frame, ram[0xD014] if stop_on_hit else -1, params, share, float(budget))
+        a = (tuple(regs), frames, kinds, p1_input, ram[0xFD96], ram[0xFD9C], self.max_insn_per_frame,
+             ram[0xD014] if stop_on_hit else -1, params, share, float(budget))
+        if self.pool is not None:
+            return self.pool.score(c, bytes(ram), a, plans, share, budget)
+        c.mem_write(RAM_BASE, bytes(ram))
+        return c.score(*a[:3], plans, *a[3:])
 
     # ---- calling the routines once per frame (same as GameSim.predict_field / predict) ----
     _LONG_COUNTERS = (0x108204, 0x108208, 0x10820C, 0x108220, 0x108224)

@@ -110,7 +110,7 @@ def compare(ref_cases: dict, got: dict):
     return len(ref_cases) - len(bad), bad, per_part
 
 
-def check_score(sim) -> bool:
+def check_score(sim, jobs) -> bool:
     """score_plans vs tss_p2_agent.score_candidate"""
     try:
         import tss_p2_agent as A
@@ -142,7 +142,53 @@ def check_score(sim) -> bool:
             total += 1
             if [tuple(g) for g in got] != ref:
                 bad += 1
+        jobs.append((rec, plans, params, ref, (0, k, -1) if auto else (0, k)))
     print(f"score: {total - bad}/{total} same results")
+    return not bad
+
+
+def check_shared(rom, bios, sim, jobs) -> bool:
+    """Whether the evaluation of the candidates shared by 3 processes (tss_score_pool; --workers of the agent) gives the same results as
+    one process. jobs: the candidates evaluated in check_score and their results"""
+    import tss_p2_agent as A
+    from tss_score_pool import ScorePool
+    bad = n = 0
+    pool = ScorePool(3, os.path.abspath(rom), os.path.abspath(bios) if bios else None, skip_display=sim.skip_display)
+    try:
+        if len(pool) != 3:
+            print(f"shared evaluation: only {len(pool)} of 3 processes could be started")
+            return False
+        sim.pool = pool
+        for rec, plans, params, ref, shares in jobs:
+            for share in shares:
+                got = sim.score_plans(rec.ram, rec.regs, FRAMES, A.DODGE_KINDS, plans, rec.ram[0xFD96], True, params, share=share)
+                n += 1
+                bad += [tuple(g) for g in got] != ref
+        late = pool.late
+    finally:
+        sim.pool = None
+        pool.close()
+    print(f"shared evaluation: {n - bad}/{n} same results (3 processes" + (f"; a helper was late {late} times" if late else "") + ")")
+    return not bad
+
+
+def check_next(sim) -> bool:
+    """Whether looking ahead from the state one frame ahead (its RAM and registers) gives the same results as looking ahead in one go.
+    This checks that the agent can think about the next state it has built (tss_p2_agent.Ahead)"""
+    bad = n = 0
+
+    def end():                          # RAM and registers at the end of a lookahead
+        return bytes(sim.u.mem_read(0x100000, 0x10000)), tuple(sim.core.get_regs())
+    sim.record_boxes = True
+    for name, rec, inp in cases():
+        full = sim.predict_run(rec.ram, rec.regs, FRAMES, p2_input=inp, p1_input=0)
+        want = (full[1:], sim.last_player_path[1:], sim.last_boxes[1:], end())
+        sim.predict_run(rec.ram, rec.regs, 1, p2_input=inp, p1_input=0)
+        ram, regs = end()
+        out = sim.predict_run(ram, regs, FRAMES - 1, p2_input=inp[1:], p1_input=0)
+        n += 1
+        bad += (out, sim.last_player_path, sim.last_boxes, end()) != want
+    print(f"next state: {n - bad}/{n} same results")
     return not bad
 
 
@@ -383,7 +429,12 @@ def main():
     # Evaluating candidates together inside C (score_plans; used by the agent): same results as tss_p2_agent.score_candidate?
     # Also checks running a shared start only once (share) with candidates that change direction (same first 6 frames)
     # Also checks shared starts found automatically (share = -1) with candidates that branch at various points
-    ok = ok and check_score(fast)
+    jobs = []                                     # used by the check of the shared evaluation (check_shared)
+    ok = ok and check_score(fast, jobs)
+    # Lookahead continued from the state one frame ahead, and the shared evaluation of the candidates (2026-12-26)
+    ok = check_next(fast) and ok
+    if jobs:
+        ok = check_shared(a.rom, a.bios, fast, jobs) and ok
     # whether the avoiding direction of plan controllers computed in C (avoid_pick) is the same as the Python code
     ok = ok and check_avoid(fast)
     # Are the results the same with and without the loop fast-forward, the table of pre-decoded instructions and the C reaper prediction? (2026-12-23, 2026-12-26)

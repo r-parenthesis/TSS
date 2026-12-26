@@ -249,6 +249,8 @@ class FastSim:
 
     # 候補をまとめて C の中で評価できること（score_plans。tss_p2_agent.score_candidate と同じ結果）
     FAST_SCORE = True
+    # 候補の評価を、複数の CPU コアに分ける（tss_score_pool.ScorePool。エージェントの --workers）。None なら、このプロセスだけで評価する
+    pool = None
 
     def score_plans(self, ram: bytes, regs, frames: int, kinds, plans, p1_input, stop_on_hit: bool, params,
                     share: int = 0, budget: float = 0.0):
@@ -267,11 +269,14 @@ class FastSim:
         if self._stuck_hit(ram, regs, self.max_insn_per_frame * max(1, frames)):
             # 1 フレームも進まない: どの候補も、評価を始めたときの値のまま（C の score_reset と score_result と同じ）
             return [(frames + 1, params[1], False, False, 0, 0.0, frames + 1, 0) for _ in plans]
-        c.mem_write(RAM_BASE, bytes(ram))
         if self.p2_or:
             plans = [_or_input(list(pl), self.p2_or) for pl in plans]
-        return c.score(tuple(regs), frames, kinds, plans, p1_input, ram[0xFD96], ram[0xFD9C],
-                       self.max_insn_per_frame, ram[0xD014] if stop_on_hit else -1, params, share, float(budget))
+        a = (tuple(regs), frames, kinds, p1_input, ram[0xFD96], ram[0xFD9C], self.max_insn_per_frame,
+             ram[0xD014] if stop_on_hit else -1, params, share, float(budget))
+        if self.pool is not None:
+            return self.pool.score(c, bytes(ram), a, plans, share, budget)
+        c.mem_write(RAM_BASE, bytes(ram))
+        return c.score(*a[:3], plans, *a[3:])
 
     # ---- 1 フレームごとに処理を呼ぶ方式（GameSim.predict_field / predict と同じ） ----
     _LONG_COUNTERS = (0x108204, 0x108208, 0x10820C, 0x108220, 0x108224)
