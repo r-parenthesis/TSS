@@ -72,6 +72,36 @@ class RecordWriter:
         self.f.close()
 
 
+class TextLog:
+    """A text file in the --record folder (agent_log_*.txt, start_survey_*.jsonl). Closed while waiting for MAME to connect (rest) and
+    opened again at the next write, to go on where it ended. Some uploaded logs were empty (0 bytes; 2026-12-26). Probably the size of
+    a file that is still being written can stay 0 in a Windows folder listing, and git then adds it as an empty file (not checked on
+    Windows)"""
+
+    def __init__(self, path: str):
+        self.path = path
+        self.f = None
+        self._open()
+
+    def _open(self):
+        self.f = open(self.path, "a", encoding="utf-8", errors="replace")
+
+    def write(self, s: str):
+        if self.f is None:
+            self._open()
+        self.f.write(s)
+
+    def flush(self):
+        if self.f is not None:
+            self.f.flush()
+
+    def rest(self):
+        """Close it. The next write opens it again and goes on where it ended"""
+        f, self.f = self.f, None
+        if f is not None:
+            f.close()
+
+
 @dataclass
 class Record:
     frame: int

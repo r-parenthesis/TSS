@@ -19,9 +19,11 @@ docs/attacks.md の 2 章。回数は $10D8F3 で、連爆が終わると 0 に�
     1P が今の入力を押し続けた場合でも先読みして確かめ（CONFIRM）、それで動く。
   - 手順の実行中: まず、手順を続けた場合を先読みし（BASE_EVERY フレームごと）、手順のままでボスアタックが出るなら、手順を続ける。
     出ないなら探し、見つかったら手順をやめて切り替える（パーフェクトは崩れてよい）。
-  - 動いている間: VERIFY_EVERY フレームごとに、今の局面から残りの動きを先読みし直す（相手の動きで変わるため）。ボスアタックが
-    出ない・当たる見込みになったら、探し直し、KEEP_LOST フレームのうちに見つからなければ、ふだんの動きに戻る。
-    動いている間は、手順を始めず、溜め撃ち・オーブの溜め撃ちも使わない。
+  - 動いている間: VERIFY_EVERY フレームごとに、今の局面から残りの動きを先読みし直す（相手の動きで変わるため）。見込みと違う進み方を
+    したとき（処理落ちで、考えられないまま次の処理に進んだ・先回りで作った局面と違った）は、すぐに先読みし直す。ボスアタックが
+    出ない・当たる見込みになったら、探し直す。見つからないときは、当たる見込みが HURT_NEAR フレーム以内なら、その場で（2026-12-26。
+    以前は、当たると分かっていても KEEP_LOST フレーム続けて、逃げ道がなくなりボムを使うことがあった）、そうでなければ KEEP_LOST
+    フレームの後に、ふだんの動きに戻る。動いている間は、手順を始めず、溜め撃ち・オーブの溜め撃ちも使わない。
 
 使い方: tss_p2_agent.py が既定で使う（--no-boss-lure で止める）。
 記録: "[boss-lure] ..."。対戦の終わりに "[agent] boss lure: {...}"。
@@ -83,6 +85,8 @@ class BossLure:
     BASE_EVERY = 10           # 手順を続けた場合の先読みを、このフレーム数ごとにし直す
     VERIFY_EVERY = 4          # 動いている間に、残りの動きを先読みし直す間隔
     KEEP_LOST = 6             # 見込みがなくなった後、探し直すフレーム数
+    HURT_NEAR = 60            # このフレーム数以内に当たる見込みなら、探し直しを続けずに、その場でふだんの動き（回避）に戻る
+    SAFE = 40                 # 動きを先読みし直すとき、連爆が終わっていても、少なくともこのフレーム数は当たらないかを見る
     AVOID_Z, AVOID_A = 0x600, 0x700       # ザコ・攻撃に近づかない距離（中心どうし。tss_perfect.PlanController.AVOID_R と同じ考え）
     TF_MAX = 95               # 撃ち始める時刻の上限
     CONFIRM = "all"           # 見つけた動きを、1P が今の入力を押し続けた場合でも先読みして確かめる: "all" / "plan"（手順をやめるときだけ）/ None
@@ -96,13 +100,15 @@ class BossLure:
         self.boss_at = None       # ボスアタックが出る見込みの時刻（ゲームの処理の回数）
         self.verified = -99
         self.lost_at = None       # 見込みがなくなった時刻
+        self.hurt = None          # 最後に先読みし直したとき、今の動きのままだと当たるまでのフレーム数（当たらないなら None）
         self.pool = []            # (壊した数, 時刻, Move) 惜しかった動き
         self.base = None          # (時刻, 手順のままでボスアタックが出る見込みか)
         self.last_bits, self.last_now = 0, None
         self.prev_boss = 0
         self.errors = 0
         self.opp = False          # 今、機会があるか（ログ・集計用）
-        self.stats = {"chances": 0, "started": 0, "from_plan": 0, "boss": 0, "boss_other": 0, "lost": 0, "replanned": 0,
+        # lost: 途中でやめた回数。hurt: そのうち、当たる見込みになって、すぐにやめた回数
+        self.stats = {"chances": 0, "started": 0, "from_plan": 0, "boss": 0, "boss_other": 0, "lost": 0, "hurt": 0, "replanned": 0,
                       "plan_gives_boss": 0, "unconfirmed": 0, "sims": 0}
 
     @staticmethod
@@ -193,10 +199,14 @@ class BossLure:
 
     def _set(self, mv, r, now):
         self.move, self.t0, self.boss_at = mv, now, now + r["boss"]
-        self.verified, self.lost_at = now, None
+        self.verified, self.lost_at, self.hurt = now, None, None
 
     def _drop(self):
-        self.move, self.lost_at, self.base = None, None, None
+        self.move, self.lost_at, self.hurt, self.base = None, None, None, None
+
+    def redo(self):
+        """先回り（tss_p2_agent.Ahead）で作った局面と、届いた局面が違っていた: 届いた局面で、動きを確かめ直す"""
+        self.last_now = None
 
     def _go_on(self, st, agent, perfect, orbc, now):
         k = now - self.t0
@@ -204,14 +214,18 @@ class BossLure:
             self._drop()
             return None
         look = now != self.last_now and not self._stuck(st)     # 処理落ち・進まない局面では、先読みせずに今の動きを続ける
-        if look and self.lost_at is None and now - self.verified >= self.VERIFY_EVERY:
+        # 見込みと違う進み方をした: 考えられないまま次の処理に進んだ（前の入力が繰り返された）か、先回りで作った局面と違った
+        off = self.last_now is None or now - self.last_now > 1
+        if look and (off or self.lost_at is not None or now - self.verified >= self.VERIFY_EVERY):
             self.verified = now
-            r = self._run(st, self.move.later(k))
+            r = self._run(st, self.move.later(k), safe=self.SAFE)
             if r["boss"] is not None and r["hurt"] is None:
-                self.boss_at = now + r["boss"]
+                self.boss_at, self.lost_at, self.hurt = now + r["boss"], None, None
             else:
-                self.lost_at = now
-                self.pool.insert(0, (9, now, self.move.later(k)))
+                if self.lost_at is None:
+                    self.lost_at = now
+                    self.pool.insert(0, (9, now, self.move.later(k)))
+                self.hurt = r["hurt"]
         if look and self.lost_at is not None:
             got = self._search(st, now)
             if got is not None:
@@ -219,6 +233,12 @@ class BossLure:
                 self._set(got[0], got[1], now)
                 self.log(f"[boss-lure] f{st.frame}: changed the move: shoot from {got[0].tf} frames later, a boss attack is "
                          f"predicted {got[1]['boss']} frames later")
+            elif self.hurt is not None and self.hurt <= self.HURT_NEAR:
+                self.stats["lost"] += 1
+                self.stats["hurt"] += 1
+                self.log(f"[boss-lure] f{st.frame}: the move would be hit in {self.hurt} frames: back to the usual play")
+                self._drop()
+                return None
             elif now - self.lost_at >= self.KEEP_LOST:
                 self.stats["lost"] += 1
                 self.log(f"[boss-lure] f{st.frame}: the boss attack is not predicted any more: back to the usual play")
@@ -296,9 +316,10 @@ class BossLure:
                 self.pool.sort(key=lambda p: -p[0])
         return None
 
-    def _run(self, st, mv, fn=None, p1=None):
+    def _run(self, st, mv, fn=None, p1=None, safe=0):
         """mv（fn があれば fn(i)）で動いたときの先読み。dict(boss=ボスアタックが出たフレーム, hurt=当たったフレーム,
-        n=壊したリバースの数の最大, chain=Hit 数の最大)。p1: 1P が押し続ける入力（None なら何も押さない）"""
+        n=壊したリバースの数の最大, chain=Hit 数の最大)。p1: 1P が押し続ける入力（None なら何も押さない）。
+        safe: ボスアタックが出ないと分かっても、このフレーム数までは、当たらないかを見る"""
         sim, ram = self.sim, st.ram
         life0 = ram[LIFE]
         res = {"boss": None, "hurt": None, "n": 0, "chain": 0}
@@ -313,7 +334,7 @@ class BossLure:
             if res["boss"] is None:
                 if m(0x100000 + MY_BOSS, 1)[0]:
                     res["boss"] = i
-                elif i > self.HORIZON - self.AFTER or (mv is not None and mv.started and d[0] == 0):
+                elif i > safe and (i > self.HORIZON - self.AFTER or (mv is not None and mv.started and d[0] == 0)):
                     raise _Stop()
             elif i >= res["boss"] + self.AFTER:
                 raise _Stop()

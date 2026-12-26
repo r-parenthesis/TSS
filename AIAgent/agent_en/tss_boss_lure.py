@@ -23,8 +23,11 @@ How it works:
   - During a plan: first simulate continuing the plan (every BASE_EVERY frames); if the plan itself sends a boss attack, go on
     with it. Otherwise search, and when a move is found, give up the plan (losing the perfect is accepted).
   - While moving: every VERIFY_EVERY frames simulate the rest of the move again from the real state (the opponent's play changes
-    it). If no boss attack is predicted any more, or we would be hit, search again; if nothing is found within KEEP_LOST frames,
-    go back to the usual play. No plan is started, and no charge shot is used, while moving.
+    it), and at once when things went differently from the prediction (the game went on to its next step before we could think,
+    because of a slowdown; or the state prepared by the think-ahead was wrong). If no boss attack is predicted any more, or we
+    would be hit, search again. If nothing is found, go back to the usual play: at once if the hit is predicted within HURT_NEAR
+    frames (2026-12-26; before, the move went on for KEEP_LOST frames although it was known to be hit, which could close every way
+    out and cost a bomb), otherwise after KEEP_LOST frames. No plan is started, and no charge shot is used, while moving.
 
 Usage: used by tss_p2_agent.py by default (off with --no-boss-lure).
 Log: "[boss-lure] ...", and "[agent] boss lure: {...}" at the end of a match.
@@ -86,6 +89,8 @@ class BossLure:
     BASE_EVERY = 10           # repeat the simulation of continuing the plan every this many frames
     VERIFY_EVERY = 4          # while moving, interval of simulating the rest of the move again
     KEEP_LOST = 6             # frames to search again after the boss attack is not predicted any more
+    HURT_NEAR = 60            # if we would be hit within this many frames, do not go on searching: back to the usual play (dodging) at once
+    SAFE = 40                 # when simulating the rest of a move again, look for a hit for at least this many frames, even after the chain is over
     AVOID_Z, AVOID_A = 0x600, 0x700       # distance to keep from zako / attacks (between centers; same idea as tss_perfect.PlanController.AVOID_R)
     TF_MAX = 95               # latest time to start shooting
     CONFIRM = "all"           # also simulate a found move with 1P holding its current input: "all" / "plan" (only when giving up a plan) / None
@@ -99,13 +104,15 @@ class BossLure:
         self.boss_at = None       # predicted time of the boss attack (game tick)
         self.verified = -99
         self.lost_at = None       # time the prediction was lost
+        self.hurt = None          # frames until the current move is hit, as last simulated (None = it is not hit)
         self.pool = []            # (number destroyed, time, Move) moves that came close
         self.base = None          # (time, does the plan itself send a boss attack, the plan)
         self.last_bits, self.last_now = 0, None
         self.prev_boss = 0
         self.errors = 0
         self.opp = False          # is there a chance now (for the log / counts)
-        self.stats = {"chances": 0, "started": 0, "from_plan": 0, "boss": 0, "boss_other": 0, "lost": 0, "replanned": 0,
+        # lost: moves given up. hurt: those given up at once because we would be hit
+        self.stats = {"chances": 0, "started": 0, "from_plan": 0, "boss": 0, "boss_other": 0, "lost": 0, "hurt": 0, "replanned": 0,
                       "plan_gives_boss": 0, "unconfirmed": 0, "sims": 0}
 
     @staticmethod
@@ -196,10 +203,15 @@ class BossLure:
 
     def _set(self, mv, r, now):
         self.move, self.t0, self.boss_at = mv, now, now + r["boss"]
-        self.verified, self.lost_at = now, None
+        self.verified, self.lost_at, self.hurt = now, None, None
 
     def _drop(self):
-        self.move, self.lost_at, self.base = None, None, None
+        self.move, self.lost_at, self.hurt, self.base = None, None, None, None
+
+    def redo(self):
+        """The state prepared by the think-ahead (tss_p2_agent.Ahead) was different from the state that arrived: check the move again
+        with the state that arrived"""
+        self.last_now = None
 
     def _go_on(self, st, agent, perfect, orbc, now):
         k = now - self.t0
@@ -207,14 +219,19 @@ class BossLure:
             self._drop()
             return None
         look = now != self.last_now and not self._stuck(st)     # on slowdown / a state that does not advance, keep the move without simulating
-        if look and self.lost_at is None and now - self.verified >= self.VERIFY_EVERY:
+        # Things went differently from the prediction: the game went on to its next step before we could think (the previous input was
+        # repeated), or the state prepared by the think-ahead was wrong
+        off = self.last_now is None or now - self.last_now > 1
+        if look and (off or self.lost_at is not None or now - self.verified >= self.VERIFY_EVERY):
             self.verified = now
-            r = self._run(st, self.move.later(k))
+            r = self._run(st, self.move.later(k), safe=self.SAFE)
             if r["boss"] is not None and r["hurt"] is None:
-                self.boss_at = now + r["boss"]
+                self.boss_at, self.lost_at, self.hurt = now + r["boss"], None, None
             else:
-                self.lost_at = now
-                self.pool.insert(0, (9, now, self.move.later(k)))
+                if self.lost_at is None:
+                    self.lost_at = now
+                    self.pool.insert(0, (9, now, self.move.later(k)))
+                self.hurt = r["hurt"]
         if look and self.lost_at is not None:
             got = self._search(st, now)
             if got is not None:
@@ -222,6 +239,12 @@ class BossLure:
                 self._set(got[0], got[1], now)
                 self.log(f"[boss-lure] f{st.frame}: changed the move: shoot from {got[0].tf} frames later, a boss attack is "
                          f"predicted {got[1]['boss']} frames later")
+            elif self.hurt is not None and self.hurt <= self.HURT_NEAR:
+                self.stats["lost"] += 1
+                self.stats["hurt"] += 1
+                self.log(f"[boss-lure] f{st.frame}: the move would be hit in {self.hurt} frames: back to the usual play")
+                self._drop()
+                return None
             elif now - self.lost_at >= self.KEEP_LOST:
                 self.stats["lost"] += 1
                 self.log(f"[boss-lure] f{st.frame}: the boss attack is not predicted any more: back to the usual play")
@@ -299,9 +322,10 @@ class BossLure:
                 self.pool.sort(key=lambda p: -p[0])
         return None
 
-    def _run(self, st, mv, fn=None, p1=None):
+    def _run(self, st, mv, fn=None, p1=None, safe=0):
         """Simulate the move mv (or fn(i) if given). dict(boss=frame of the boss attack, hurt=frame we are hit,
-        n=most reverse attacks destroyed, chain=highest Hit count). p1: input 1P holds (None = nothing)"""
+        n=most reverse attacks destroyed, chain=highest Hit count). p1: input 1P holds (None = nothing).
+        safe: even when no boss attack can come any more, look for a hit up to this many frames"""
         sim, ram = self.sim, st.ram
         life0 = ram[LIFE]
         res = {"boss": None, "hurt": None, "n": 0, "chain": 0}
@@ -316,7 +340,7 @@ class BossLure:
             if res["boss"] is None:
                 if m(0x100000 + MY_BOSS, 1)[0]:
                     res["boss"] = i
-                elif i > self.HORIZON - self.AFTER or (mv is not None and mv.started and d[0] == 0):
+                elif i > safe and (i > self.HORIZON - self.AFTER or (mv is not None and mv.started and d[0] == 0)):
                     raise _Stop()
             elif i >= res["boss"] + self.AFTER:
                 raise _Stop()

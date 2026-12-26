@@ -2627,6 +2627,13 @@ class _Tee:
         except Exception:
             pass
 
+    def rest(self):
+        """MAME の接続を待つ間、ファイルを閉じておく（tss_record.TextLog）"""
+        try:
+            self.f.rest()
+        except Exception:
+            pass
+
     def __getattr__(self, k):
         return getattr(self.base, k)
 
@@ -2634,10 +2641,11 @@ class _Tee:
 def tee_console(directory):
     """コンソールに出すログ（標準出力・標準エラー出力）を、directory/agent_log_<日付>_<時刻>.txt にも書く（--record のとき。
     --no-log-file で止める）。コンソールを閉じた後でも、記録ファイル・start_survey と一緒にログを見られるように"""
+    from tss_record import TextLog
     try:
         os.makedirs(directory, exist_ok=True)
         path = os.path.join(directory, f"agent_log_{time.strftime('%Y%m%d_%H%M%S')}.txt")
-        f = open(path, "a", encoding="utf-8", errors="replace")
+        f = TextLog(path)
     except OSError as e:
         print(f"[agent] cannot write the log file in {directory}: {e}", file=sys.stderr)
         return None
@@ -2880,6 +2888,10 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
         srv.listen(1)
         print(f"[agent] listening on {host}:{port}", file=sys.stderr)
     while True:
+        # 接続を待つ間は、ログのファイルを閉じておく（開いたままアップロードすると、空のファイルになることがある。tss_record.TextLog）
+        for o in (sys.stdout, sys.stderr, getattr(perfect, "survey", None)):
+            if hasattr(o, "rest"):
+                o.rest()
         if pipe:
             conn = f = psrv.accept()
             print("[agent] FBNeo connected (named pipes)", file=sys.stderr)
@@ -3217,6 +3229,8 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                             agent.logic_t, agent.logic_prev = ahead.clock
                             last_bits = bits
                             decided -= 1
+                            if blure is not None:
+                                blure.redo()
                         hint = think(st)
                     if perfect is not None:
                         for addr, data in perfect.pop_writes():

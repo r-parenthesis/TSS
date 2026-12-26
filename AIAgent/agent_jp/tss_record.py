@@ -72,6 +72,36 @@ class RecordWriter:
         self.f.close()
 
 
+class TextLog:
+    """--record のフォルダに書く、文字のファイル（agent_log_*.txt・start_survey_*.jsonl）。MAME の接続を待つ間は閉じておき
+    （rest）、次に書くときに続きから開き直す。アップロードされたログが空（0 バイト）のことがあったため（2026-12-26）。
+    書いている途中のファイルは、Windows のフォルダの一覧では大きさが 0 のままのことがあり、git が空のファイルとして追加したと
+    考えられる（Windows では確かめていない）"""
+
+    def __init__(self, path: str):
+        self.path = path
+        self.f = None
+        self._open()
+
+    def _open(self):
+        self.f = open(self.path, "a", encoding="utf-8", errors="replace")
+
+    def write(self, s: str):
+        if self.f is None:
+            self._open()
+        self.f.write(s)
+
+    def flush(self):
+        if self.f is not None:
+            self.f.flush()
+
+    def rest(self):
+        """閉じる。次の write で、続きから開き直す"""
+        f, self.f = self.f, None
+        if f is not None:
+            f.close()
+
+
 @dataclass
 class Record:
     frame: int

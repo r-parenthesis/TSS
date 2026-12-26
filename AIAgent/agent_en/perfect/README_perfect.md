@@ -2462,7 +2462,7 @@ Destroying 3 reverse attacks by blasts within one chain turns the third one into
 - **When**: our boss is not out, and "reverse attacks on the field and in the queue + those destroyed in the current chain (`$10D8F3`)" is 3 or more. While the opponent's chain is running, our normal attacks on the opponent's field are counted too (`EARLY`). A reverse attack aims at our position at the moment it leaves the opponent's field, so it is easier to lure if we choose our position before that.
 - **Search**: random moves "go to a position, from some time on go to the next one, and from some time on shoot until a chain starts" are simulated (up to 2 per frame). When a move sends a boss attack and is not hit for 45 frames after it, it is simulated once more with 1P holding its current input (`CONFIRM`); if the result is the same, we switch to that move.
 - **During a plan**: if continuing the plan is predicted to send a boss attack, the plan goes on. It is given up only when it is not.
-- **While moving**: every 4 frames the rest of the move is simulated again from the real state. If the boss attack is not predicted any more, we search again, and go back to the usual play if nothing is found. Bombs are not used for this.
+- **While moving**: every 4 frames the rest of the move is simulated again from the real state. If the boss attack is not predicted any more, we search again, and go back to the usual play if nothing is found (at once if we would be hit; see "Give up at once when a hit is predicted" below). Bombs are not used for this.
 - Not used while a level-2 charge for an extra attack is held, or without the fast simulator (`_tss_fastsim`).
 
 **Test 1** (104 scenes in 7 records where 3 or more reverse attacks came back. 1P uses the recorded input)
@@ -2488,6 +2488,27 @@ Destroying 3 reverse attacks by blasts within one chain turns the third one into
 - 58 lure moves were started; 45 sent a boss attack, and 13 were stopped because it was not predicted any more. A plan was given up 17 times. No reply was late in the part where they were counted (about 52,000 frames of the first run).
 - The one hit on 2P (a K.O. by a reaper) came about 10,000 frames after the last lure move had started, when the opponent's boss and a reaper drove us into a corner (no bombs left).
 - 1P took no damage in any of the matches, so the effect on winning has not been confirmed.
+
+### Give up at once when a hit is predicted (`HURT_NEAR`, 2026-12-26)
+
+In the test play of 2026-12-26 (record `20261226_151922`, frame 22761) one bomb was used in the middle of a lure move. It started with a slowdown: the game went on by one step before the agent could decide, so a move down between two attacks came too late (0.02 to 0.06% of the game's steps go by without a decision). Right after that, the simulation said "hit in 16 frames", but the move went on while searching for another one (`KEEP_LOST`, 6 game steps; 12 frames here because of the slowdown), and by then every way out was closed.
+
+- When a hit is predicted within 60 frames (`HURT_NEAR`), we do not go on searching but go back to the usual play (dodging) at once. If the chance is still there, a new move is searched for from the next frame on.
+- When the game went on by a step without a decision, or the state prepared by the think-ahead was wrong, the rest of the move is simulated again at once instead of after 4 frames.
+- When the rest of the move is simulated again, we look for a hit for at least 40 frames (`SAFE`), even if the chain is over.
+- In the `[agent] boss lure` line shown when MAME disconnects, `lost` counts the moves given up, and `hurt` those given up because a hit was predicted.
+
+| Test (the game run in the lookahead emulator) | | Before | Now |
+|---|---|---|---|
+| This scene (60 runs with different random numbers and check times) | Bombs used | 27 | 0 |
+| | Boss attacks sent | 33 | 56 |
+| 19 other scenes where a lure move was given up (3 test plays; 95 runs with different starting times) | Bombs used | 1 | 0 |
+| | Boss attacks sent | 69 | 67 |
+| Matches (at the real pace; 24 each, 3,000 frames per match) | Hits on 2P / bombs used by 2P | 0 / 2 | 0 / 1 |
+| | Boss attacks sent | 31 | 31 |
+| | Perfects (per minute) | 8.6 | 9.0 |
+
+In the matches no lure move was given up because of a predicted hit, so the differences there are random variation (the matches only check that nothing else got worse). When the 3 records of the test play were replayed from a point after the lure moves that changed, the replies were the same as before in all 35,477 frames.
 
 ## Faster replies after a reaper appears (2026-12-23)
 
@@ -2602,4 +2623,7 @@ with 9 characters, 24 matches each, 3,000 frames per match; Linux, 4 CPU cores, 
 In 70,192 of the 72,000 frames the input was ready when the state arrived (the next state came before the thinking had finished 40 times).
 The replies that still take more than 8 ms are situations in which the thinking does not fit in one frame even ahead of time (in the cases
 examined, the check of dodges and the rescue). The differences in strength are within the random variation.
-Not yet checked on Windows and in real MAME matches.
+
+It also worked in a test play on Windows and MAME (2026-12-26, `--workers 3`, 10 rounds): in 61,598 of 62,859 decisions (98%) the input
+was ready when the state arrived. The prepared state was different 65 times, and the next state came before the thinking had finished 80
+times. In every frame of the rounds, the input the game received was the agent's reply.
