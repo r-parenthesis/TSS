@@ -1,0 +1,13 @@
+[agent] writing the console log to C:\Users\r_par\clone\TSS\AIAgent\rec\agent_log_20261227_143747.txt too
+[agent] lookahead: tss_fastsim.FastSim (skip display: on, pre-decoded: on)
+[agent] predictor ready (evaluation shared by 3 processes)
+[agent] dodge: tables for 2495 plans (C:\Mame\Mame289\agent_jp\perfect\tss_dodge_profiles.json)
+[agent] perfect plans: 938 formations (C:\Mame\Mame289\agent_jp\perfect\tss_perfect_lib.json)
+[agent] charge attacks: level 2 extra attacks for the opponent's formations [12, 32, 33, 34, 35, 36, 37, 38, 39] (C:\Mame\Mame289\agent_jp\perfect\charge_ex.json)
+[agent] orb charge: hold a level-1 charge in orb formations (also after the plan's last shot)
+[agent] boss charge: time level-2 extra attacks to our boss's attack
+[agent] reverse shot: as Tinker & Linker, destroy reverse attacks below the bottom edge with the charge shot (fast extra attacks)
+[agent] boss lure: lure returned reverse attacks into zako blasts to send boss attacks
+[agent] zako clearing: path table tss_zako_paths.json.gz loaded
+[agent] think ahead: on
+[agent] listening on 127.0.0.1:5555
