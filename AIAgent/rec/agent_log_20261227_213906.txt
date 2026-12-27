@@ -5663,3 +5663,1101 @@
 [agent] plans chosen by the player's side: 22 (right after contact: 0)
 [agent] MAME disconnected (decided 80321, skipped 0, mid-logic 27756, errors 0, broken 0, boss-rush frames 6654, bosses destroyed 16 / left 19, reaper-center moves 661, center holds 295, emergencies 114, budget cuts 0 / emergency skips 0)
 [agent] zako clearing: 194 times, 25361 frames, 373 shots, aimed at the orb 9 times; path table: 3408 of 3408 zako matched, 330 lost the match
+[agent] MAME connected from ('127.0.0.1', 50617)
+[agent] mode=agent p1_cpu=False perfect_demo(lua)=True side=2P
+[agent] recording to C:\Users\r_par\clone\TSS\AIAgent\rec\20261227_222202.tssrec
+[seq] round start: formation history cleared
+[hurt] round 13 start
+[clear] f1136: formation over 4294890822 frames after starting to clear
+[seq] 1P #1: 1/0
+[seq]    next 1P: dir=1 warn=0% [6:18% 4:15% 5:12% 9:12% 2:12% 3:10% …(10)] (seed hyps=40)
+[seq] 2P #1: 1/0
+[seq]    next 2P: dir=1 warn=0% [6:18% 4:15% 5:12% 9:12% 2:12% 3:10% …(10)] (seed hyps=40)
+[survey] f=1477 formation 1/0@8: player at (0xb400, 0x6800), center side (+0 dots from the center; + = opposite to the formation), last 60 frames {'toward': 30, 'charge': 43, 'dodge': 46, 'plan': 101}
+[perfect] f=1477 formation 1/0@8: start 24 dots from the waiting position (prepared for -, last mode - for -1 frames)
+[perfect] formation 1/0@8: start plan (act, 人のプレイから（human）: パーフェクト（1P）: 事前の撃ち込み 2 匹目に 1、泡を外した なし、3 匹目を 81 F に倒して起爆、撃った数 4)
+[perfect] formation 1/0@8: t=122 attack (slot 2) launching at t=142 would come 6 dots near the plan (after shifting: 55 dots): shift UL for 20 frames, then back to the plan
+[survey] {"id": 348, "time": "2026-12-27 22:22:27", "frame": 1477, "sc": 1, "dir": 0, "speed": 8, "x": 46080, "y": 26624, "side": "center", "off": 0, "near": {"toward": 30, "charge": 43, "dodge": 46, "plan": 101}, "window": {"toward": 30, "charge": 43, "dodge": 46, "plan": 101}, "last": "noprep:low_p", "key": "1/0@8", "gx": 43008, "gy": 28672, "gside": "same", "goff": -24, "dist": 24, "prepared": "-", "picked": false, "slow": false, "outcome": "perfect", "why": "formation over at t=134: 4 of 5 by explosion, after 1 dodges"}
+[perfect] formation 1/0@8: PERFECT (formation over at t=134: 4 of 5 by explosion, after 1 dodges)  [5/5]
+[seq] 1P #2: 4/1[P]  (predicted: in candidates 15%)
+[seq]    next 1P: dir=0 warn=0% [3:67% 11:17% 8:17%] (seed hyps=6)
+[seq] 2P #2: 4/1[P]  (predicted: in candidates 15%)
+[seq]    next 2P: dir=0 warn=0% [3:67% 11:17% 8:17%] (seed hyps=6)
+[perfect] f=1631 next formation 4/1 (100%): go to waiting position [now 25 dots away, own zako 0] (0xb200, 0x6300)
+[survey] f=1632 formation 4/1@9: player at (0xaac0, 0x6f80), opp side (+18 dots from the center; + = opposite to the formation), last 60 frames {'toward': 8, 'plan': 54, 'noprep:low_p': 20}
+[perfect] f=1632 formation 4/1: start 25 dots from the waiting position (prepared for 4/1, last mode wait for 1 frames)
+[perfect] formation 4/1: start plan (act, 左右反転: 人のプレイから（human）: パーフェクト（1P）: 事前の撃ち込み なし、泡を外した 2 匹目、6 匹目を 328 F に倒して起爆、撃った数 4（起爆を外しても、その位置に留まってザコに当たらない: 最も近づいて 11 ドット）)
+[perfect] formation 4/1: t=128 zako nearby, but the plan is predicted safe: continue
+[survey] {"id": 349, "time": "2026-12-27 22:22:30", "frame": 1632, "sc": 4, "dir": 1, "speed": 9, "x": 43712, "y": 28544, "side": "opp", "off": 18, "near": {"toward": 8, "plan": 54, "noprep:low_p": 20}, "window": {"toward": 8, "plan": 149, "noprep:low_p": 20}, "last": "toward", "key": "4/1", "gx": 45568, "gy": 25344, "gside": "center", "goff": 4, "dist": 25, "prepared": "4/1", "picked": false, "slow": false, "outcome": "perfect", "why": "formation over at t=363: 7 of 8 by explosion"}
+[perfect] formation 4/1: PERFECT (formation over at t=363: 7 of 8 by explosion)  [2/2]
+[perfect] f=1995 next formation 3/0 (67%): go to waiting position [now 53 dots away, own zako 0] (0xae00, 0x6000)
+[seq] 2P #3: 11/0[P]  (predicted: in candidates 17%)
+[seq]    next 2P: dir=1 warn=0% [5:100%] (seed hyps=1)  later: [3, 10, 6, 9, 24]
+[perfect] f=2015 next formation 11/0 (100%): go to waiting position [now 12 dots away, own zako 0] (0xb300, 0x5a60)
+[survey] f=2016 formation 11/0@9: player at (0xb100, 0x5f40), same side (-6 dots from the center; + = opposite to the formation), last 60 frames {'plan': 39, 'toward': 21}
+[perfect] formation 11/0: hit-frame control (PathController)
+[perfect] f=2016 formation 11/0: start 9 dots from the waiting position (prepared for 11/0, last mode wait for 1 frames)
+[perfect] formation 11/0: start plan (act, 左右反転: 人のプレイから（human）: パーフェクト（1P）: 事前の撃ち込み なし、泡を外した 2 匹目・6 匹目・1 匹目、4 匹目を 207 F に倒して起爆、撃った数 3)
+[seq] 1P #3: 11/0[P]  (predicted: in candidates 17%)
+[seq]    next 1P: dir=1 warn=0% [5:100%] (seed hyps=1)  later: [3, 10, 6, 9, 24]
+[perfect] formation 11/0: t=119 zako nearby, but the plan is predicted safe: continue
+[seq] 1P #4: 5/1[P]  (predicted: sure hit)
+[seq]    next 1P: dir=0 warn=0% [3:100%] (seed hyps=1)  later: [10, 6, 9, 24, 18]
+[perfect] formation 11/0: t=234 attack (slot 6) launching at t=254 would come 19 dots near the plan (after shifting: 70 dots): shift UL for 20 frames, then back to the plan
+[survey] {"id": 350, "time": "2026-12-27 22:22:36", "frame": 2016, "sc": 11, "dir": 0, "speed": 9, "x": 45312, "y": 24384, "side": "same", "off": -6, "near": {"plan": 39, "toward": 21}, "window": {"plan": 159, "toward": 21}, "last": "toward", "key": "11/0", "gx": 45824, "gy": 23136, "gside": "center", "goff": -2, "dist": 9, "prepared": "11/0", "picked": false, "slow": false, "outcome": "perfect", "why": "formation over at t=241: 8 of 9 by explosion, after 1 dodges"}
+[perfect] formation 11/0: PERFECT (formation over at t=241: 8 of 9 by explosion, after 1 dodges)  [1/1]
+[perfect] f=2275 next formation 5/1@11 (100%): go to waiting position [now 30 dots away, own zako 0] (0x9b00, 0x7e80)
+[seq] 2P #4: 5/1[P]  (predicted: sure hit)
+[seq]    next 2P: dir=0 warn=0% [3:100%] (seed hyps=1)  later: [10, 6, 9, 24, 18]
+[survey] f=2300 formation 5/1@11: player at (0x9e40, 0x7e80), opp side (+43 dots from the center; + = opposite to the formation), last 60 frames {'plan': 30, 'toward': 13, 'dodge': 8}
+[perfect] f=2300 formation 5/1@11: start 6 dots from the waiting position (prepared for 5/1@11, last mode wait for 25 frames)
+[perfect] formation 5/1@11: start plan (act, 人のプレイから（human）: パーフェクト（1P）: 事前の撃ち込み 5 匹目に 1、泡を外した なし、8 匹目を 192 F に倒して起爆、撃った数 5)
+[perfect] formation 5/1@11: t=15 danger nearby, but the plan is predicted safe: continue
+[perfect] formation 5/1@11: t=201 attack (slot 3) launching at t=221 would come 18 dots near the plan (after shifting: 56 dots): shift UL for 20 frames, then back to the plan
+[seq] 1P #5: 3/0[P]  (predicted: sure hit)
+[seq]    next 1P: dir=1 warn=0% [10:100%] (seed hyps=1)  later: [6, 9, 24, 18, 8]
+[perfect] formation 5/1@11: t=221 back to the plan
+[survey] {"id": 351, "time": "2026-12-27 22:22:41", "frame": 2300, "sc": 5, "dir": 1, "speed": 11, "x": 40512, "y": 32384, "side": "opp", "off": 43, "near": {"plan": 30, "toward": 13, "dodge": 8}, "window": {"plan": 143, "toward": 13, "dodge": 8}, "last": "dodge", "key": "5/1@11", "gx": 39680, "gy": 32384, "gside": "opp", "goff": 50, "dist": 6, "prepared": "5/1@11", "picked": false, "slow": false, "outcome": "perfect", "why": "formation over at t=229: 7 of 8 by explosion, after 1 dodges"}
+[perfect] formation 5/1@11: PERFECT (formation over at t=229: 7 of 8 by explosion, after 1 dodges)  [1/1]
+[perfect] f=2538 next formation 3/0@12 (100%): go to waiting position [now 82 dots away, own zako 0] (0xcb40, 0x6900)
+[seq] 2P #5: 3/0[P]  (predicted: sure hit)
+[seq]    next 2P: dir=1 warn=0% [10:100%] (seed hyps=1)  later: [6, 9, 24, 18, 8]
+[survey] f=2559 formation 3/0@12: player at (0xbc40, 0x6940), opp side (+16 dots from the center; + = opposite to the formation), last 60 frames {'plan': 39, 'toward': 21}
+[perfect] f=2559 formation 3/0@12: start 30 dots from the waiting position (prepared for 3/0@12, last mode wait for 21 frames)
+[perfect] formation 3/0@12: start plan (act, キャラクター 5 の人の記録から: 人のプレイから（human）: パーフェクト（1P）: 事前の撃ち込み なし、泡を外した なし、1 匹目を 52 F に倒して起爆、撃った数 6)
+[perfect] formation 3/0@12: t=61 zako nearby, but the plan is predicted safe: continue
+[perfect] formation 3/0@12: t=62 attack (slot 2) launching at t=82 would come 14 dots near the plan (after shifting: 52 dots): shift UL for 20 frames, then back to the plan
+[perfect] formation 3/0@12: t=82 back to the plan
+[seq] 1P #6: 10/1[P]  (predicted: sure hit)
+[seq]    next 1P: dir=0 warn=0% [6:100%] (seed hyps=1)  later: [9, 24, 18, 8, 12]
+[survey] {"id": 352, "time": "2026-12-27 22:22:45", "frame": 2559, "sc": 3, "dir": 0, "speed": 12, "x": 48192, "y": 26944, "side": "opp", "off": 16, "near": {"plan": 39, "toward": 21}, "window": {"plan": 158, "toward": 21}, "last": "toward", "key": "3/0@12", "gx": 52032, "gy": 26880, "gside": "opp", "goff": 46, "dist": 30, "prepared": "3/0@12", "picked": false, "slow": false, "outcome": "perfect", "why": "formation over at t=98: 4 of 5 by explosion, after 1 dodges"}
+[perfect] formation 3/0@12: PERFECT (formation over at t=98: 4 of 5 by explosion, after 1 dodges)  [1/1]
+[perfect] f=2658 next formation 10/1@13 (100%): go to waiting position [now 45 dots away, own zako 0] (0xb5c0, 0x76c0)
+[seq] 2P #6: 10/1[P]  (predicted: sure hit)
+[seq]    next 2P: dir=0 warn=0% [6:100%] (seed hyps=1)  later: [9, 24, 18, 8, 12]
+[survey] f=2680 formation 10/1@13: player at (0xb880, 0x76c0), same side (-9 dots from the center; + = opposite to the formation), last 60 frames {'plan': 37, 'toward': 18, 'dodge': 2, 'at': 1}
+[perfect] f=2680 formation 10/1@13: start 5 dots from the waiting position (prepared for 10/1@13, last mode wait for 22 frames)
+[perfect] formation 10/1@13: start plan (act, 左右反転: 人のプレイから（human）: パーフェクト（1P）: 事前の撃ち込み 5 匹目に 1・6 匹目に 1・7 匹目に 1・9 匹目に 1、泡を外した 4 匹目・8 匹目・2 匹目・6 匹目、3 匹目を 307 F に倒して起爆、撃った数 10)
+[perfect] formation 10/1@13: t=81 danger nearby, but the plan is predicted safe: continue
+[seq] 1P #7: 6/0[P]  (predicted: sure hit)
+[seq]    next 1P: dir=1 warn=100% [9:100%] (seed hyps=1)  later: [24, 18, 8, 12, 20]
+[perfect] formation 10/1@13: t=327 attack (slot 2) launching at t=353 will come 9 dots near the plan; no shift helps
+[survey] {"id": 353, "time": "2026-12-27 22:22:47", "frame": 2680, "sc": 10, "dir": 1, "speed": 13, "x": 47232, "y": 30400, "side": "same", "off": -9, "near": {"plan": 37, "toward": 18, "dodge": 2, "at": 1}, "window": {"plan": 135, "toward": 39, "dodge": 2, "at": 1}, "last": "dodge", "key": "10/1@13", "gx": 46528, "gy": 30400, "gside": "center", "goff": -4, "dist": 5, "prepared": "10/1@13", "picked": false, "slow": false, "outcome": "perfect", "why": "formation over at t=333: 9 of 10 by explosion"}
+[perfect] formation 10/1@13: PERFECT (formation over at t=333: 9 of 10 by explosion)  [1/1]
+[perfect] f=3029 next formation 6/0@15 (100%): go to waiting position [now 24 dots away, own zako 0] (0xa200, 0x7000)
+[seq] 2P #7: 6/0[P]  (predicted: sure hit)
+[seq]    next 2P: dir=1 warn=100% [9:100%] (seed hyps=1)  later: [24, 18, 8, 12, 20]
+[survey] f=3052 formation 6/0@15: player at (0x9f40, 0x6f40), same side (-42 dots from the center; + = opposite to the formation), last 60 frames {'plan': 31, 'toward': 14, 'dodge': 7}
+[perfect] f=3052 formation 6/0@15: start 5 dots from the waiting position (prepared for 6/0@15, last mode wait for 23 frames)
+[perfect] formation 6/0@15: start plan (act, 人のプレイから（human）: パーフェクト（1P）: 事前の撃ち込み なし、泡を外した 6 匹目・2 匹目、5 匹目を 46 F に倒して起爆、撃った数 3)
+[perfect] formation 6/0@15: t=32 danger nearby, but the plan is predicted safe: continue
+[survey] {"id": 354, "time": "2026-12-27 22:22:54", "frame": 3052, "sc": 6, "dir": 0, "speed": 15, "x": 40768, "y": 28480, "side": "same", "off": -42, "near": {"plan": 31, "toward": 14, "dodge": 7}, "window": {"plan": 151, "toward": 14, "dodge": 7}, "last": "dodge", "key": "6/0@15", "gx": 41472, "gy": 28672, "gside": "same", "goff": -36, "dist": 5, "prepared": "6/0@15", "picked": false, "slow": false, "outcome": "perfect", "why": "formation over at t=92: 7 of 8 by explosion"}
+[perfect] formation 6/0@15: PERFECT (formation over at t=92: 7 of 8 by explosion)  [1/1]
+[perfect] f=3151 next formation 9/1@16 (100%): go to waiting position [now 79 dots away, own zako 0] (0x9800, 0x7440)
+[orb-charge] f3171: formation 9: an orb comes (orb-marked zako #2) — hold a level-1 charge after the plan's last shot / in normal play
+[seq] 1P #8: 9/1[WP]  (predicted: sure hit)
+[seq]    next 1P: dir=0 warn=0% [24:100%] (seed hyps=1)  later: [18, 8, 12, 20, 29]
+[seq] 1P #9: 24/0[FP]  (predicted: sure hit)
+[seq]    next 1P: dir=1 warn=0% [18:100%] (seed hyps=1)  later: [8, 12, 20, 29, 21]
+[perfect] f=3321 next formation 9/1@17 (100%): go to waiting position [now 0 dots away, own zako 0] (0x9800, 0x7440)
+[seq] 2P #8: 9/1[WP]  (predicted: sure hit)
+[seq]    next 2P: dir=0 warn=0% [24:100%] (seed hyps=1)  later: [18, 8, 12, 20, 29]
+[perfect] f=3330 next formation 9/1@16 (100%): go to waiting position [now 0 dots away, own zako 0] (0x9800, 0x7440)
+[survey] f=3331 formation 9/1@16: player at (0x9800, 0x7440), opp side (+56 dots from the center; + = opposite to the formation), last 60 frames {'at': 59}
+[perfect] formation 9/1@16: orb formation (K = 1: the orb is marked zako #2): the normal plan, which also succeeds with the orb
+[perfect] f=3331 formation 9/1@16: start 0 dots from the waiting position (prepared for 9/1@16, last mode wait for 1 frames)
+[perfect] formation 9/1@16: start plan (act, 人のプレイから（human）: パーフェクト（1P）: 事前の撃ち込み 2 匹目に 1・4 匹目に 1、泡を外した なし、1 匹目を 70 F に倒して起爆、撃った数 6)
+[perfect] formation 9/1@16: t=57 danger nearby, but the plan is predicted safe: continue
+[perfect] formation 9/1@16: t=76 skip the shot at zako #2: its health is already 2 (the plan expects 3 before this shot)
+[orb-charge] f3428: the orb was destroyed (the fever starts)
+[orb-charge] f3428: release (gauge 0x0068): not needed any more
+[survey] {"id": 355, "time": "2026-12-27 22:22:59", "frame": 3331, "sc": 9, "dir": 1, "speed": 16, "x": 38912, "y": 29760, "side": "opp", "off": 56, "near": {"at": 59}, "window": {"toward": 32, "at": 144}, "last": "at", "key": "9/1@16", "gx": 38912, "gy": 29760, "gside": "opp", "goff": 56, "dist": 0, "prepared": "9/1@16", "picked": false, "slow": false, "outcome": "perfect", "why": "formation over at t=79: 7 of 8 by explosion"}
+[perfect] formation 9/1@16: PERFECT (formation over at t=79: 7 of 8 by explosion)  [1/2]
+[perfect] f=3428 next formation 24/0@20 (100%): go to waiting position [now 14 dots away, own zako 0] (0xb000, 0x6200)
+[seq] 2P #9: 24/0[FP]  (predicted: sure hit)
+[seq]    next 2P: dir=1 warn=0% [18:100%] (seed hyps=1)  later: [8, 12, 20, 29, 21]
+[survey] f=3516 formation 24/0@20: player at (0xafc0, 0x6540), same side (-9 dots from the center; + = opposite to the formation), last 60 frames {'toward': 29, 'dodge': 6}
+[perfect] f=3516 formation 24/0@20: start 6 dots from the waiting position (prepared for 24/0@20, last mode wait for 88 frames)
+[perfect] formation 24/0@20: start plan (act, 人のプレイから（human）: パーフェクト（1P）: 事前の撃ち込み なし、泡を外した なし、7 匹目を 68 F に倒して起爆、撃った数 3)
+[seq] 1P #10: 18/1[FP]  (predicted: sure hit)
+[seq]    next 1P: dir=0 warn=0% [8:100%] (seed hyps=1)  later: [12, 20, 29, 21, 9]
+[survey] {"id": 356, "time": "2026-12-27 22:23:02", "frame": 3516, "sc": 24, "dir": 0, "speed": 20, "x": 44992, "y": 25920, "side": "same", "off": -9, "near": {"toward": 29, "dodge": 6}, "window": {"plan": 74, "toward": 50, "dodge": 6}, "last": "dodge", "key": "24/0@20", "gx": 45056, "gy": 25088, "gside": "same", "goff": -8, "dist": 6, "prepared": "24/0@20", "picked": false, "slow": false, "outcome": "fail", "why": "boss lure: gave up the perfect to send a boss attack"}
+[perfect] formation 24/0@20: no perfect (boss lure: gave up the perfect to send a boss attack)  [0/1]
+[boss-lure] f3565: 1 reverse attacks (+2 normal attacks in the 1P chain): go to (0xc75e,0x7e40), shoot from 33 frames later: a boss attack is predicted 120 frames later (35 hits), gave up the perfect of 24/0@20
+[seq] 2P #10: 18/1[FP]  (predicted: sure hit)
+[seq]    next 2P: dir=0 warn=0% [8:100%] (seed hyps=1)  later: [12, 20, 29, 21, 9]
+[survey] f=3721 formation 18/1@20: player at (0xc780, 0x7bc0), same side (-39 dots from the center; + = opposite to the formation), last 60 frames {'boss-lure': 30}
+[perfect] formation 18/1: luring reverse attacks into blasts for a boss attack (skip)
+[survey] {"id": 357, "time": "2026-12-27 22:23:05", "frame": 3721, "sc": 18, "dir": 1, "speed": 20, "x": 51072, "y": 31680, "side": "same", "off": -39, "near": {"boss-lure": 30}, "window": {"plan": 17, "boss-lure": 84}, "last": "boss-lure", "outcome": "skip", "why": "charge"}
+[boss-lure] f3797: boss attack sent (3 reverse attacks broken by blasts, 34 hits)
+[perfect] f=3797 next formation 18/1@20 (100%): go to waiting position [now 28 dots away, own zako 1] (0xb920, 0x7890)
+[clear] f3797: formation 18: clear the 1 zako left (8 came, 7 by explosion, 0 lost outside the chain); first target slot 22 at X 0xcf60, hit in 23 frames, formation over in ~31 frames (1 by the chain)
+[clear] f3803: formation over 3 frames after starting to clear
+[seq] 1P #11: 8/0[FP]  (predicted: sure hit)
+[seq]    next 1P: dir=1 warn=0% [12:100%] (seed hyps=1)  later: [20, 29, 21, 9, 19]
+[clear] f3841: formation 18: clear the 4 zako left (12 came, 8 by explosion, 0 lost outside the chain); first target slot 19 at X 0x9c00, hit in 35 frames, formation over in ~70 frames (4 by the chain)
+[seq] 1P #12: 12/1[F]  (predicted: sure hit)
+[seq]    next 1P: dir=0 warn=0% [20:100%] (seed hyps=1)  later: [29, 21, 9, 19, 13]
+[clear] f3990: formation over 76 frames after starting to clear
+[seq] 2P #11: 8/0[F]  (predicted: sure hit)
+[seq]    next 2P: dir=1 warn=0% [12:100%] (seed hyps=1)  later: [20, 29, 21, 9, 19]
+[perfect] f=4030 next formation 8/0@20 (100%): go to waiting position [now 7 dots away, own zako 0] (0xb100, 0x6b80)
+[survey] f=4032 formation 8/0@20: player at (0xad40, 0x6cc0), same side (-14 dots from the center; + = opposite to the formation), last 60 frames {'dodge': 9, 'toward': 21}
+[perfect] formation 8/0@20: the boss (kind 20) would come 5 dots near the player at t=40 along the plan (the formation ends at t=153) — do not start the plan, stay safe instead
+[survey] {"id": 358, "time": "2026-12-27 22:23:11", "frame": 4032, "sc": 8, "dir": 0, "speed": 20, "x": 44352, "y": 27840, "side": "same", "off": -14, "near": {"dodge": 9, "toward": 21}, "window": {"toward": 58, "dodge": 27, "at": 6}, "last": "dodge", "outcome": "skip", "why": "boss: the boss (kind 20) would come 5 dots near the player at t=40 along the plan (the formation ends at t=153)"}
+[perfect] f=4032 next formation 12/1@20 (100%): go to waiting position [now 29 dots away, own zako 3] (0xbbe0, 0x7b20)
+[clear] f4032: formation 8: clear the 3 zako left (3 came, 0 by explosion, 0 lost outside the chain); first target slot 19 at X 0xac00, hit in 17 frames, formation over in ~30 frames (3 by the chain)
+[boss] f4136: the boss (health 21) is coming in at (0xb400,0x9000): go under it first
+[clear] f4152: formation over 60 frames after starting to clear
+[boss-lure] f4166: 3 reverse attacks (+3 normal attacks in the 1P chain): go to (0xae9c,0x70a3), shoot from 49 frames later: a boss attack is predicted 99 frames later (13 hits)
+[seq] 2P #12: 12/1[F]  (predicted: sure hit)
+[seq]    next 2P: dir=0 warn=0% [20:100%] (seed hyps=1)  later: [29, 21, 9, 19, 13]
+[survey] f=4193 formation 12/1@20: player at (0xb740, 0x7300), same side (-7 dots from the center; + = opposite to the formation), last 60 frames {'dodge': 1, 'over:boss': 15, 'boss-lure': 14}
+[perfect] formation 12/1: luring reverse attacks into blasts for a boss attack (skip)
+[survey] {"id": 359, "time": "2026-12-27 22:23:13", "frame": 4193, "sc": 12, "dir": 1, "speed": 20, "x": 46912, "y": 29440, "side": "same", "off": -7, "near": {"dodge": 1, "over:boss": 15, "boss-lure": 14}, "window": {"toward": 8, "dodge": 53, "over:boss": 15, "boss-lure": 14}, "last": "boss-lure", "outcome": "skip", "why": "charge"}
+[boss-lure] f4209: the boss attack is not predicted any more: back to the usual play
+[perfect] f=4209 next formation 12/1@20 (100%): go to waiting position [now 16 dots away, own zako 4] (0xbbe0, 0x7b20)
+[clear] f4209: formation 12: clear the 4 zako left (4 came, 0 by explosion, 0 lost outside the chain); first target slot 18 at X 0xc680, hit in 23 frames, formation over in ~600 frames (1 by the chain)
+[boss] f4217: the boss (health 21) can be hit now: fire every other step (went under it from f4136)
+[seq] 1P #13: 20/0  (predicted: sure hit)
+[seq]    next 1P: dir=1 warn=0% [29:100%] (seed hyps=1)  later: [21, 9, 19, 13, 25]
+[boss] f4349: boss mode over after 213 frames (132 since it could be hit): destroyed
+[seq] 1P #14: 29/1  (predicted: sure hit)
+[seq]    next 1P: dir=0 warn=100% [21:100%] (seed hyps=1)  later: [9, 19, 13, 25, 30]
+[boss-lure] f4677: 7 reverse attacks (+0 normal attacks in the 1P chain): go to (0xcede,0x6059), shoot from 50 frames later: a boss attack is predicted 124 frames later (9 hits)
+[seq] 2P #13: 20/0  (predicted: sure hit)
+[seq]    next 2P: dir=1 warn=0% [29:100%] (seed hyps=1)  later: [21, 9, 19, 13, 25]
+[survey] f=4846 formation 20/0@10: player at (0xd000, 0x5dc0), opp side (+56 dots from the center; + = opposite to the formation), last 60 frames {'boss-lure': 30}
+[perfect] formation 20/0: luring reverse attacks into blasts for a boss attack (skip)
+[survey] {"id": 360, "time": "2026-12-27 22:23:24", "frame": 4846, "sc": 20, "dir": 0, "speed": 10, "x": 53248, "y": 24000, "side": "opp", "off": 56, "near": {"boss-lure": 30}, "window": {"toward": 1, "dodge": 4, "boss-lure": 98}, "last": "boss-lure", "outcome": "skip", "why": "charge"}
+[boss-lure] f4896: boss attack sent (4 reverse attacks broken by blasts, 9 hits)
+[perfect] f=4896 next formation 20/0@10 (100%): go to waiting position [now 40 dots away, own zako 8] (0xbc00, 0x6b00)
+[boss-charge] f5008: our boss will attack (stage 12) in 222 frames
+[clear] f5085: formation over 453 frames after starting to clear
+[seq] 2P #14: 29/1[P]  (predicted: sure hit)
+[seq]    next 2P: dir=0 warn=100% [21:100%] (seed hyps=1)  later: [9, 19, 13, 25, 30]
+[perfect] f=5112 next formation 29/1@11 (100%): go to waiting position [now 27 dots away, own zako 0] (0xb600, 0x5e00)
+[survey] f=5114 formation 29/1@11: player at (0xb980, 0x6cc0), same side (-11 dots from the center; + = opposite to the formation), last 60 frames {'toward': 30, 'at': 1, 'dodge': 7}
+[perfect] f=5114 formation 29/1@11: start 29 dots from the waiting position (prepared for 29/1@11, last mode wait for 2 frames)
+[perfect] formation 29/1@11: start plan (act, 速さ 15 の手順を時間を 15/11 倍にして使う: 左右反転: 人のプレイから（human）: パーフェクト（1P）: 事前の撃ち込み 3 匹目に 2・10 匹目に 1、泡を外した 1 匹目・7 匹目・2 匹目・8 匹目・3 匹目・9 匹目・4 匹目、1 匹目を 193 F に倒して起爆、撃った数 13)
+[boss-charge] f5148: not used for this attack (stage 12): the extra attacks would arrive 119 frames into it, it lasts 98; blocked by another charge
+[seq] 1P #15: 21/0[WP]  (predicted: sure hit)
+[seq]    next 1P: dir=1 warn=0% [9:100%] (seed hyps=1)  later: [19, 13, 25, 30, 17]
+[perfect] formation 29/1@11: t=55 danger nearby, but the plan is predicted safe: continue
+[perfect] formation 29/1@11: t=157 attack (slot 5) launching at t=177 would come 11 dots near the plan (after shifting: 31 dots): shift UR for 20 frames, then back to the plan
+[perfect] formation 29/1@11: t=177 back to the plan
+[perfect] formation 29/1@11: t=241 rescue (danger): none of 56 variants keeps the perfect (24 ms; last: hit at t=284)
+[survey] {"id": 361, "time": "2026-12-27 22:23:29", "frame": 5114, "sc": 29, "dir": 1, "speed": 11, "x": 47488, "y": 27840, "side": "same", "off": -11, "near": {"toward": 30, "at": 1, "dodge": 7}, "window": {"toward": 54, "dodge": 43, "at": 1}, "last": "dodge", "key": "29/1@11", "gx": 46592, "gy": 24064, "gside": "center", "goff": -4, "dist": 29, "prepared": "29/1@11", "picked": false, "slow": false, "outcome": "fail", "why": "danger at t=241: kind 12 69 dots, back to dodging (after 1 dodges)"}
+[perfect] formation 29/1@11: no perfect (danger at t=241: kind 12 69 dots, back to dodging (after 1 dodges))  [0/1]
+[perfect] f=5451 next formation 21/0@11 (100%): go to waiting position [now 33 dots away, own zako 12] (0xa280, 0x6000)
+[clear] f5451: formation 29: clear the 12 zako left (12 came, 0 by explosion, 0 lost outside the chain); first target slot 24 at X 0xc132, hit in 19 frames, formation over in ~144 frames (10 by the chain)
+[seq] 1P #16: 9/1  (predicted: sure hit)
+[seq]    next 1P: dir=0 warn=0% [19:100%] (seed hyps=1)  later: [13, 25, 30, 17, 28]
+[clear] f5747: formation over 239 frames after starting to clear
+[orb-charge] f5768: formation 21: an orb comes (orb-marked zako #4) — hold a level-1 charge after the plan's last shot / in normal play
+[seq] 1P #17: 19/0[P]  (predicted: sure hit)
+[seq]    next 1P: dir=1 warn=0% [13:100%] (seed hyps=1)  later: [25, 30, 17, 28, 15]
+[perfect] f=5796 next formation 21/0@12 (100%): go to waiting position [now 31 dots away, own zako 0] (0xa400, 0x7000)
+[seq] 2P #15: 21/0[W]  (predicted: sure hit)
+[seq]    next 2P: dir=1 warn=0% [9:100%] (seed hyps=1)  later: [19, 13, 25, 30, 17]
+[perfect] f=5890 next formation 21/0@11 (100%): go to waiting position [now 30 dots away, own zako 0] (0xa280, 0x6000)
+[survey] f=5891 formation 21/0@11: player at (0xa340, 0x6e00), same side (-34 dots from the center; + = opposite to the formation), last 60 frames {'dodge': 30, 'toward': 30}
+[perfect] formation 21/0@11: orb formation (K = 3: the orb is marked zako #4): a plan checked with the orb (orb_plans)
+[perfect] f=5891 formation 21/0@11: start 28 dots from the waiting position (prepared for 21/0@11, last mode wait for 1 frames)
+[perfect] formation 21/0@11: start plan (act, オーブ入りの編隊用（K = 3: 印の付いたザコの 4 匹目がオーブ。own#0+0、2026-12-05）: 速さ 12 の手順を時間を 12/11 倍にして使う: ① $A280,$6000 で待ち、左端を昇る列の 2 匹目に真横から 2 発撃ち込む（77・81 フレーム目、体力 3 → 1）、3 匹目（泡）も真横から 2 発で外す（94・98）→ X=$B800 から上の列の泡を外す（134〜）→ ② $C400,$9000 で待って列を右へ誘導 → 先頭を真下 $BD80,$8A00 から撃って起爆（219）)
+[perfect] formation 21/0@11: t=44 zako nearby, but the plan is predicted safe: continue
+[perfect] formation 21/0@11: t=135 attack (slot 5) launching at t=161 will come 11 dots near the plan; no shift helps
+[seq] 1P #18: 13/1[P]  (predicted: sure hit)
+[seq]    next 1P: dir=0 warn=100% [25:100%] (seed hyps=1)  later: [30, 17, 28, 15, 10]
+[perfect] formation 21/0@11: t=144 attack (slot 6) launching at t=170 will come 12 dots near the plan; no shift helps
+[orb-charge] f6154: the orb was destroyed (the fever starts)
+[orb-charge] f6154: release (gauge 0x0208): not needed any more
+[survey] {"id": 362, "time": "2026-12-27 22:23:42", "frame": 5891, "sc": 21, "dir": 0, "speed": 11, "x": 41792, "y": 28160, "side": "same", "off": -34, "near": {"dodge": 30, "toward": 30}, "window": {"toward": 113, "dodge": 64}, "last": "toward", "key": "21/0@11", "gx": 41600, "gy": 24576, "gside": "same", "goff": -35, "dist": 28, "prepared": "21/0@11", "picked": false, "slow": false, "outcome": "perfect", "why": "formation over at t=303: 11 of 12 by explosion"}
+[perfect] formation 21/0@11: PERFECT (formation over at t=303: 11 of 12 by explosion)  [1/1]
+[perfect] f=6230 next formation 9/1@16 (100%): go to waiting position [now 87 dots away, own zako 0] (0x9800, 0x7440)
+[perfect] f=6253 next formation 9/1@17 (100%): go to waiting position [now 85 dots away, own zako 0] (0xb400, 0x6000)
+[seq] 2P #16: 9/1[FP]  (predicted: sure hit)
+[seq]    next 2P: dir=0 warn=0% [19:100%] (seed hyps=1)  later: [13, 25, 30, 17, 28]
+[survey] f=6259 formation 9/1@17: player at (0xad40, 0x8ac0), opp side (+13 dots from the center; + = opposite to the formation), last 60 frames {'plan': 20, 'toward': 13, 'dodge': 8}
+[perfect] f=6259 formation 9/1@17: start 85 dots from the waiting position (prepared for 9/1@17, last mode wait for 6 frames)
+[perfect] formation 9/1@17: start plan (act, 速さ 16 の手順を時間を 16/17 倍にして使う: 人のプレイから（human）: パーフェクト（1P）: 事前の撃ち込み 2 匹目に 1・4 匹目に 1、泡を外した なし、1 匹目を 70 F に倒して起爆、撃った数 6)
+[perfect] formation 9/1@17: t=24 skip the shot at zako #4: already gone
+[perfect] formation 9/1@17: t=40 skip the shot at zako #3: already gone
+[perfect] formation 9/1@17: t=54 skip the shot at zako #1: already gone
+[perfect] formation 9/1@17: t=57 skip the shot at zako #1: already gone
+[survey] {"id": 363, "time": "2026-12-27 22:23:48", "frame": 6259, "sc": 9, "dir": 1, "speed": 17, "x": 44352, "y": 35520, "side": "opp", "off": 13, "near": {"plan": 20, "toward": 13, "dodge": 8}, "window": {"plan": 128, "toward": 13, "dodge": 8}, "last": "dodge", "key": "9/1@17", "gx": 46080, "gy": 24576, "gside": "center", "goff": 0, "dist": 85, "prepared": "9/1@17", "picked": false, "slow": false, "outcome": "fail", "why": "formation over at t=62: 8 of 8 by explosion"}
+[perfect] formation 9/1@17: no perfect (formation over at t=62: 8 of 8 by explosion)  [0/1]
+[perfect] f=6333 next formation 19/0@17 (100%): go to waiting position [now 56 dots away, own zako 0] (0xa400, 0x5800)
+[seq] 2P #17: 19/0[F]  (predicted: sure hit)
+[seq]    next 2P: dir=1 warn=0% [13:100%] (seed hyps=1)  later: [25, 30, 17, 28, 15]
+[survey] f=6355 formation 19/0@17: player at (0xc140, 0x7f80), opp side (+26 dots from the center; + = opposite to the formation), last 60 frames {'plan': 32, 'dodge': 21}
+[perfect] formation 19/0@17: the player is on the opp side (+26 dots from the center): use the plan that succeeds 3/3 from that side (速さ 15 の手順を時間を 15/17 倍にして使う: 一旦広がった黄 4 匹が) instead of the main plan (2/3)
+[perfect] f=6355 formation 19/0@17: start 63 dots from the waiting position (prepared for 19/0@17, last mode wait for 22 frames)
+[perfect] formation 19/0@17: start plan (act, 速さ 15 の手順を時間を 15/17 倍にして使う: 一旦広がった黄 4 匹が中央に戻るところで起爆: $AE00,$6000（ショットが届くよう高め）で待ち、136 フレーム目から 4 フレームおきに 2 発で黄（体力 2）を倒す（撃ち始め 88〜172 のどこでも成功）)
+[survey] {"id": 364, "time": "2026-12-27 22:23:50", "frame": 6355, "sc": 19, "dir": 0, "speed": 17, "x": 49472, "y": 32640, "side": "opp", "off": 26, "near": {"plan": 32, "dodge": 21}, "window": {"plan": 100, "toward": 13, "dodge": 29}, "last": "dodge", "key": "19/0@17", "gx": 44544, "gy": 24576, "gside": "same", "goff": -12, "dist": 63, "prepared": "19/0@17", "picked": true, "slow": false, "outcome": "perfect", "why": "formation over at t=151: 11 of 12 by explosion"}
+[perfect] formation 19/0@17: PERFECT (formation over at t=151: 11 of 12 by explosion)  [1/1]
+[perfect] f=6588 next formation 13/1@17 (100%): go to waiting position [now 37 dots away, own zako 0] (0xba00, 0x7400)
+[seq] 2P #18: 13/1[FP]  (predicted: sure hit)
+[seq]    next 2P: dir=0 warn=0% [25:100%] (seed hyps=1)  later: [30, 17, 28, 15, 10]
+[survey] f=6613 formation 13/1@17: player at (0xb9c0, 0x7440), same side (-12 dots from the center; + = opposite to the formation), last 60 frames {'plan': 17, 'toward': 15, 'at': 6}
+[perfect] formation 13/1@17: fever (timer 246): the bubble zako come as normal zako: plans checked in fever (chars_fever)
+[perfect] f=6613 formation 13/1@17: start 0 dots from the waiting position (prepared for 13/1@17, last mode wait for 25 frames)
+[perfect] formation 13/1@17: start plan (act, 速さ 15 の手順を時間を 15/17 倍にして使う: 左右反転: 人のプレイから（human）: パーフェクト（1P）: 事前の撃ち込み 2 匹目に 1・3 匹目に 1、泡を外した 6 匹目・7 匹目、1 匹目を 86 F に倒して起爆、撃った数 3（起爆が ±数フレームずれても成功する幅 10 フレーム）)
+[seq] 1P #19: 25/0[W]  (predicted: sure hit)
+[seq]    next 1P: dir=1 warn=0% [30:100%] (seed hyps=1)  later: [17, 28, 15, 10, 22]
+[perfect] formation 13/1@17: t=75 danger nearby, but the plan is predicted safe: continue
+[survey] {"id": 365, "time": "2026-12-27 22:23:54", "frame": 6613, "sc": 13, "dir": 1, "speed": 17, "x": 47552, "y": 29760, "side": "same", "off": -12, "near": {"plan": 17, "toward": 15, "at": 6}, "window": {"plan": 78, "toward": 15, "at": 6}, "last": "at", "key": "13/1@17", "gx": 47616, "gy": 29696, "gside": "same", "goff": -12, "dist": 0, "prepared": "13/1@17", "picked": false, "slow": false, "outcome": "perfect", "why": "formation over at t=130: 11 of 12 by explosion"}
+[perfect] formation 13/1@17: PERFECT (formation over at t=130: 11 of 12 by explosion)  [1/1]
+[perfect] f=6789 next formation 25/0@17 (100%): go to waiting position [now 27 dots away, own zako 0] (0xbb00, 0x6c00)
+[seq] 2P #19: 25/0[FP]  (predicted: sure hit)
+[seq]    next 2P: dir=1 warn=0% [30:100%] (seed hyps=1)  later: [17, 28, 15, 10, 22]
+[survey] f=6825 formation 25/0@17: player at (0xbb00, 0x6cc0), opp side (+14 dots from the center; + = opposite to the formation), last 60 frames {'plan': 12, 'toward': 21}
+[perfect] formation 25/0@17: fever (timer 95): the bubble zako come as normal zako: plans checked in fever (chars_fever)
+[perfect] f=6825 formation 25/0@17: start 1 dots from the waiting position (prepared for 25/0@17, last mode wait for 36 frames)
+[perfect] formation 25/0@17: start plan (act, 速さ 15 の手順を時間を 15/17 倍にして使う: 人のプレイから（human）: パーフェクト（1P）: 事前の撃ち込み なし、泡を外した 1 匹目、3 匹目を 57 F に倒して起爆、撃った数 5)
+[perfect] formation 25/0@17: t=22 skip the shot at zako #1: the bubble is already off
+[perfect] formation 25/0@17: t=46 zako nearby, but the plan is predicted safe: continue
+[survey] {"id": 366, "time": "2026-12-27 22:23:58", "frame": 6825, "sc": 25, "dir": 0, "speed": 17, "x": 47872, "y": 27840, "side": "opp", "off": 14, "near": {"plan": 12, "toward": 21}, "window": {"plan": 101, "toward": 21}, "last": "toward", "key": "25/0@17", "gx": 47872, "gy": 27648, "gside": "opp", "goff": 14, "dist": 1, "prepared": "25/0@17", "picked": false, "slow": false, "outcome": "perfect", "why": "formation over at t=87: 11 of 12 by explosion"}
+[perfect] formation 25/0@17: PERFECT (formation over at t=87: 11 of 12 by explosion)  [1/1]
+[perfect] f=6978 next formation 30/1@17 (100%): go to waiting position [now 38 dots away, own zako 0] (0xb400, 0x6000)
+[perfect] f=6990 next formation 30/1@14 (100%): go to waiting position [now 14 dots away, own zako 0] (0xbc50, 0x6f36)
+[seq] 2P #20: 30/1[P]  (predicted: sure hit)
+[seq]    next 2P: dir=0 warn=0% [17:100%] (seed hyps=1)  later: [28, 15, 10, 22, 26]
+[survey] f=7006 formation 30/1@14: player at (0xbd80, 0x6f40), same side (-19 dots from the center; + = opposite to the formation), last 60 frames {'plan': 16, 'toward': 16, 'dodge': 3, 'at': 2}
+[perfect] f=7006 formation 30/1@14: start 2 dots from the waiting position (prepared for 30/1@14, last mode wait for 16 frames)
+[perfect] formation 30/1@14: start plan (act, 速さ 15 の手順をそのまま使う: 左右反転: 人のプレイから（human）: パーフェクト（1P）: 事前の撃ち込み なし、泡を外した 1 匹目・5 匹目、1 匹目を 113 F に倒して起爆、撃った数 6)
+[perfect] formation 30/1@14: t=22 rescue (danger): none of 88 variants keeps the perfect (8 ms; last: hit at t=40)
+[survey] {"id": 367, "time": "2026-12-27 22:24:01", "frame": 7006, "sc": 30, "dir": 1, "speed": 14, "x": 48512, "y": 28480, "side": "same", "off": -19, "near": {"plan": 16, "toward": 16, "dodge": 3, "at": 2}, "window": {"plan": 85, "toward": 16, "dodge": 3, "at": 2}, "last": "at", "key": "30/1@14", "gx": 48208, "gy": 28470, "gside": "same", "goff": -17, "dist": 2, "prepared": "30/1@14", "picked": false, "slow": false, "outcome": "fail", "why": "danger at t=22: kind 10 62 dots, back to dodging"}
+[perfect] formation 30/1@14: no perfect (danger at t=22: kind 10 62 dots, back to dodging)  [0/1]
+[perfect] f=7040 next formation 17/0@14 (100%): go to waiting position [now 51 dots away, own zako 8] (0xaf00, 0x62b6)
+[clear] f7040: formation 30: clear the 8 zako left (8 came, 0 by explosion, 0 lost outside the chain); first target slot 18 at X 0xcc00, hit in 14 frames, formation over in ~600 frames (4 by the chain)
+[seq] 1P #20: 30/1  (predicted: sure hit)
+[seq]    next 1P: dir=0 warn=0% [17:100%] (seed hyps=1)  later: [28, 15, 10, 22, 26]
+[hurt] round 13 over: won, in-game 4304 = 71.73 s, hit 0 times (life lost 0, in plan 0)
+[seq] round start: formation history cleared
+[hurt] round 14 start
+[clear] f7528: formation over 63 frames after starting to clear
+[seq] 1P #1: 6/0
+[seq]    next 1P: dir=1 warn=0% [1:20% 8:20% 9:17% 0:11% 11:9% 2:9% …(8)] (seed hyps=35)
+[seq] 2P #1: 6/0
+[seq]    next 2P: dir=1 warn=0% [1:20% 8:20% 9:17% 0:11% 11:9% 2:9% …(8)] (seed hyps=35)
+[survey] f=7800 formation 6/0@8: player at (0xb400, 0x6800), center side (+0 dots from the center; + = opposite to the formation), last 60 frames {}
+[perfect] f=7800 formation 6/0@8: start 4 dots from the waiting position (prepared for -, last mode - for -1 frames)
+[perfect] formation 6/0@8: start plan (act, 人のプレイから（human）: パーフェクト（1P）: 事前の撃ち込み なし、泡を外した 6 匹目・2 匹目、5 匹目を 103 F に倒して起爆、撃った数 2)
+[perfect] formation 6/0@8: t=101 zako nearby, but the plan is predicted safe: continue
+[survey] {"id": 368, "time": "2026-12-27 22:24:14", "frame": 7800, "sc": 6, "dir": 0, "speed": 8, "x": 46080, "y": 26624, "side": "center", "off": 0, "near": {}, "window": {}, "last": "noprep:low_p", "key": "6/0@8", "gx": 46704, "gy": 27248, "gside": "center", "goff": 4, "dist": 4, "prepared": "-", "picked": false, "slow": false, "outcome": "perfect", "why": "formation over at t=150: 7 of 8 by explosion"}
+[perfect] formation 6/0@8: PERFECT (formation over at t=150: 7 of 8 by explosion)  [1/1]
+[seq] 1P #2: 9/1[P]  (predicted: in candidates 17%)
+[seq]    next 1P: dir=0 warn=0% [7:33% 5:17% 0:17% 3:17% 1:17%] (seed hyps=6)
+[seq] 2P #2: 9/1[P]  (predicted: in candidates 17%)
+[seq]    next 2P: dir=0 warn=0% [7:33% 5:17% 0:17% 3:17% 1:17%] (seed hyps=6)
+[perfect] f=7981 next formation 9/1 (100%): go to waiting position [now 74 dots away, own zako 0] (0xa400, 0x5000)
+[survey] f=7982 formation 9/1@9: player at (0xca80, 0x6800), same side (-45 dots from the center; + = opposite to the formation), last 60 frames {'plan': 33, 'noprep:low_p': 20, 'dodge': 1}
+[perfect] f=7982 formation 9/1: start 77 dots from the waiting position (prepared for 9/1, last mode wait for 1 frames)
+[perfect] formation 9/1: start plan (timed, 待つ位置 [(0, '0xa400', '0x5000')]、3 発（当たるフレーム基準）)
+[perfect] formation 9/1: t=161 danger nearby, but the plan is predicted safe: continue
+[perfect] formation 9/1: t=169 attack (slot 5) launching at t=189 would come 9 dots near the plan (after shifting: 55 dots): shift UL for 20 frames, then back to the plan
+[seq] 1P #3: 0/0[P]  (predicted: in candidates 17%)
+[seq]    next 1P: dir=1 warn=100% [33:100%] (seed hyps=1)  later: [1, 10, 8, 5, 18]
+[perfect] formation 9/1: t=189 back to the plan
+[survey] {"id": 369, "time": "2026-12-27 22:24:17", "frame": 7982, "sc": 9, "dir": 1, "speed": 9, "x": 51840, "y": 26624, "side": "same", "off": -45, "near": {"plan": 33, "noprep:low_p": 20, "dodge": 1}, "window": {"plan": 148, "noprep:low_p": 20, "dodge": 1}, "last": "dodge", "key": "9/1", "gx": 41984, "gy": 20480, "gside": "opp", "goff": 32, "dist": 77, "prepared": "9/1", "picked": false, "slow": false, "outcome": "fail", "why": "plan check after a dodge at t=189: it would not detonate any more (nothing destroyed by t=199), back to normal play, after 1 dodges"}
+[perfect] formation 9/1: no perfect (plan check after a dodge at t=189: it would not detonate any more (nothing destroyed by t=199), back to normal play, after 1 dodges)  [0/1]
+[perfect] f=8179 next formation 0/0@10 (100%): go to waiting position [now 56 dots away, own zako 8] (0xb400, 0x5000)
+[clear] f8179: formation 9: clear the 8 zako left (8 came, 0 by explosion, 0 lost outside the chain); first target slot 18 at X 0xb185, hit in 24 frames, formation over in ~90 frames (4 by the chain)
+[clear] f8301: formation over 116 frames after starting to clear
+[seq] 2P #3: 0/0  (predicted: in candidates 17%)
+[seq]    next 2P: dir=1 warn=0% [7:100%] (seed hyps=1)  later: [1, 10, 8, 5, 18]
+[survey] f=8322 formation 0/0@10: player at (0xb4c0, 0x5040), center side (+1 dots from the center; + = opposite to the formation), last 60 frames {'toward': 41, 'dodge': 19}
+[perfect] f=8322 formation 0/0@10: start 1 dots from the waiting position (prepared for 0/0@10, last mode wait for 143 frames)
+[perfect] formation 0/0@10: start plan (timed, 速さ 9 の手順を時間を 9/10 倍にして使う: 待つ位置 [(0, '0xb400', '0x5000')]、3 発（当たるフレーム基準）)
+[perfect] formation 0/0@10: t=40 danger nearby, but the plan is predicted safe: continue
+[seq] 1P #4: 33/1[WP]  (predicted: sure hit)
+[seq]    next 1P: dir=0 warn=0% [7:100%] (seed hyps=1)  later: [1, 10, 8, 5, 18]
+[survey] {"id": 370, "time": "2026-12-27 22:24:23", "frame": 8322, "sc": 0, "dir": 0, "speed": 10, "x": 46272, "y": 20544, "side": "center", "off": 1, "near": {"toward": 41, "dodge": 19}, "window": {"plan": 33, "dodge": 46, "toward": 91}, "last": "toward", "key": "0/0@10", "gx": 46080, "gy": 20480, "gside": "center", "goff": 0, "dist": 1, "prepared": "0/0@10", "picked": false, "slow": false, "outcome": "perfect", "why": "formation over at t=164: 4 of 5 by explosion"}
+[perfect] formation 0/0@10: PERFECT (formation over at t=164: 4 of 5 by explosion)  [1/1]
+[perfect] f=8486 next formation 7/1@11 (100%): go to waiting position [now 102 dots away, own zako 0] (0xcc40, 0x8380)
+[seq] 2P #4: 7/1[P]  (predicted: sure hit)
+[seq]    next 2P: dir=0 warn=100% [33:100%] (seed hyps=1)  later: [10, 8, 5, 18, 20]
+[survey] f=8508 formation 7/1@11: player at (0xcc80, 0x6a80), same side (-49 dots from the center; + = opposite to the formation), last 60 frames {'plan': 37, 'toward': 21}
+[perfect] f=8508 formation 7/1@11: start 50 dots from the waiting position (prepared for 7/1@11, last mode wait for 22 frames)
+[perfect] formation 7/1@11: start plan (act, 左右反転: 人のプレイから（human）: パーフェクト（1P）: 事前の撃ち込み 3 匹目に 2・4 匹目に 2、泡を外した なし、1 匹目を 75 F に倒して起爆、撃った数 5)
+[perfect] formation 7/1@11: t=79 attack (slot 3) launching at t=99 would come 14 dots near the plan (after shifting: 55 dots): shift UL for 20 frames, then back to the plan
+[survey] {"id": 371, "time": "2026-12-27 22:24:26", "frame": 8508, "sc": 7, "dir": 1, "speed": 11, "x": 52352, "y": 27264, "side": "same", "off": -49, "near": {"plan": 37, "toward": 21}, "window": {"plan": 157, "toward": 21}, "last": "toward", "key": "7/1@11", "gx": 52288, "gy": 33664, "gside": "same", "goff": -49, "dist": 50, "prepared": "7/1@11", "picked": false, "slow": false, "outcome": "perfect", "why": "formation over at t=95: 7 of 8 by explosion, after 1 dodges"}
+[perfect] formation 7/1@11: PERFECT (formation over at t=95: 7 of 8 by explosion, after 1 dodges)  [2/2]
+[perfect] f=8630 next formation 33/0@11 (100%): go to waiting position [now 40 dots away, own zako 0] (0xa300, 0x7000)
+[seq] 1P #5: 7/0[P]  (predicted: sure hit)
+[seq]    next 1P: dir=1 warn=0% [1:100%] (seed hyps=1)  later: [10, 8, 5, 18, 20]
+[perfect] f=8638 next formation 33/0@12 (100%): go to waiting position [now 23 dots away, own zako 0] (0xa300, 0x7000)
+[seq] 2P #5: 33/0[WP]  (predicted: sure hit)
+[seq]    next 2P: dir=1 warn=0% [1:100%] (seed hyps=1)  later: [10, 8, 5, 18, 20]
+[survey] f=8791 formation 33/0@12: player at (0xa480, 0x6e40), same side (-31 dots from the center; + = opposite to the formation), last 60 frames {'dodge': 38, 'toward': 16}
+[perfect] f=8791 formation 33/0@12: start 3 dots from the waiting position (prepared for 33/0@12, last mode wait for 153 frames)
+[perfect] formation 33/0@12: start plan (act, 人のプレイから（human）: パーフェクト（1P）: 事前の撃ち込み なし、泡を外した 1 匹目・2 匹目・3 匹目・4 匹目・5 匹目・6 匹目・7 匹目・8 匹目・9 匹目・10 匹目・11 匹目・12 匹目、4 匹目を 83 F に倒して起爆、撃った数 1)
+[seq] 1P #6: 1/1[P]  (predicted: sure hit)
+[seq]    next 1P: dir=0 warn=0% [10:100%] (seed hyps=1)  later: [8, 5, 18, 20, 24]
+[perfect] formation 33/0@12: t=27 attack (slot 7) launching at t=47 would come 3 dots near the plan (after shifting: 22 dots): shift UR for 20 frames, then back to the plan
+[perfect] formation 33/0@12: t=28 the star coin was not taken — go and take it (at 0xc900,0x6f80 in 0 frames)
+[perfect] formation 33/0@12: t=53 took the star coin — back to the plan
+[perfect] formation 33/0@12: t=53 back to the plan
+[perfect] formation 33/0@12: t=55 danger nearby, but the plan is predicted safe: continue
+[survey] {"id": 372, "time": "2026-12-27 22:24:31", "frame": 8791, "sc": 33, "dir": 0, "speed": 12, "x": 42112, "y": 28224, "side": "same", "off": -31, "near": {"dodge": 38, "toward": 16}, "window": {"plan": 13, "toward": 70, "dodge": 71}, "last": "dodge", "key": "33/0@12", "gx": 41728, "gy": 28672, "gside": "same", "goff": -34, "dist": 3, "prepared": "33/0@12", "picked": false, "slow": false, "outcome": "perfect", "why": "formation over at t=118: 11 of 12 by explosion, after 1 dodges"}
+[perfect] formation 33/0@12: PERFECT (formation over at t=118: 11 of 12 by explosion, after 1 dodges)  [1/1]
+[perfect] f=8950 next formation 1/1@13 (100%): go to waiting position [now 7 dots away, own zako 0] (0xb700, 0x6800)
+[seq] 1P #7: 10/0[P]  (predicted: sure hit)
+[seq]    next 1P: dir=1 warn=0% [8:100%] (seed hyps=1)  later: [5, 18, 20, 24, 31]
+[perfect] f=8958 next formation 1/1@14 (100%): go to waiting position [now 48 dots away, own zako 0] (0xae00, 0x8000)
+[seq] 2P #6: 1/1[P]  (predicted: sure hit)
+[seq]    next 2P: dir=0 warn=0% [10:100%] (seed hyps=1)  later: [8, 5, 18, 20, 24]
+[survey] f=8989 formation 1/1@14: player at (0xb880, 0x6800), same side (-9 dots from the center; + = opposite to the formation), last 60 frames {'plan': 10, 'toward': 3, 'dodge': 18}
+[perfect] f=8989 formation 1/1@14: start 48 dots from the waiting position (prepared for 1/1@14, last mode wait for 31 frames)
+[perfect] formation 1/1@14: start plan (act, 速さ 12 の手順を時間を 12/14 倍にして使う: 人のプレイから（human）: パーフェクト（1P）: 事前の撃ち込み なし、泡を外した なし、3 匹目を 52 F に倒して起爆、撃った数 4)
+[perfect] formation 1/1@14: t=16 danger nearby, but the plan is predicted safe: continue
+[survey] {"id": 373, "time": "2026-12-27 22:24:34", "frame": 8989, "sc": 1, "dir": 1, "speed": 14, "x": 47232, "y": 26624, "side": "same", "off": -9, "near": {"plan": 10, "toward": 3, "dodge": 18}, "window": {"plan": 101, "toward": 3, "dodge": 18}, "last": "dodge", "key": "1/1@14", "gx": 44544, "gy": 32768, "gside": "opp", "goff": 12, "dist": 48, "prepared": "1/1@14", "picked": false, "slow": false, "outcome": "perfect", "why": "formation over at t=66: 3 of 4 by explosion"}
+[perfect] formation 1/1@14: PERFECT (formation over at t=66: 3 of 4 by explosion)  [1/1]
+[perfect] f=9058 next formation 10/0@14 (100%): go to waiting position [now 25 dots away, own zako 0] (0xb400, 0x6e00)
+[seq] 2P #7: 10/0[P]  (predicted: sure hit)
+[seq]    next 2P: dir=1 warn=0% [8:100%] (seed hyps=1)  later: [5, 18, 20, 24, 31]
+[survey] f=9080 formation 10/0@14: player at (0xb380, 0x6e40), center side (-1 dots from the center; + = opposite to the formation), last 60 frames {'plan': 37, 'toward': 16, 'dodge': 5}
+[perfect] f=9080 formation 10/0@14: start 1 dots from the waiting position (prepared for 10/0@14, last mode wait for 22 frames)
+[perfect] formation 10/0@14: start plan (act, 速さ 12 の手順を時間を 12/14 倍にして使う: 人のプレイから（human）: パーフェクト（1P）: 事前の撃ち込み 5 匹目に 1、泡を外した 2 匹目・4 匹目・8 匹目・6 匹目、7 匹目を 127 F に倒して起爆、撃った数 6)
+[seq] 1P #8: 8/1  (predicted: sure hit)
+[seq]    next 1P: dir=0 warn=0% [5:100%] (seed hyps=1)  later: [18, 20, 24, 31, 12]
+[perfect] formation 10/0@14: t=126 zako nearby, but the plan is predicted safe: continue
+[survey] {"id": 374, "time": "2026-12-27 22:24:36", "frame": 9080, "sc": 10, "dir": 0, "speed": 14, "x": 45952, "y": 28224, "side": "center", "off": -1, "near": {"plan": 37, "toward": 16, "dodge": 5}, "window": {"plan": 90, "toward": 19, "dodge": 23}, "last": "toward", "key": "10/0@14", "gx": 46080, "gy": 28160, "gside": "center", "goff": 0, "dist": 1, "prepared": "10/0@14", "picked": false, "slow": false, "outcome": "perfect", "why": "formation over at t=152: 9 of 10 by explosion"}
+[perfect] formation 10/0@14: PERFECT (formation over at t=152: 9 of 10 by explosion)  [1/1]
+[perfect] f=9238 next formation 8/1@15 (100%): go to waiting position [now 70 dots away, own zako 0] (0xc400, 0x5000)
+[seq] 2P #8: 8/1[P]  (predicted: sure hit)
+[seq]    next 2P: dir=0 warn=0% [5:100%] (seed hyps=1)  later: [18, 20, 24, 31, 12]
+[survey] f=9262 formation 8/1@15: player at (0xc280, 0x5900), same side (-29 dots from the center; + = opposite to the formation), last 60 frames {'plan': 32, 'toward': 20, 'dodge': 1}
+[perfect] formation 8/1@15: the player is on the same side (-29 dots from the center): use the plan that succeeds 3/3 from that side (側の手順（2026-12-19・キャラクター 5・opp/same・4cb572) instead of the main plan (0/3)
+[perfect] f=9262 formation 8/1@15: start 53 dots from the waiting position (prepared for 8/1@15, last mode wait for 24 frames)
+[perfect] formation 8/1@15: start plan (act, 側の手順（2026-12-19・キャラクター 5・opp/same・4cb57216）: 速い手順（2026-12-10・キャラクター 1・4cb57216）: キャラクター 2 用（14x1）: 速さ 13 の手順をそのまま使う: 左右反転: 人のプレイから（human）: パーフェクト（1P）: 事前の撃ち込み なし、泡を外した なし、2 匹目を 59 F に倒して起爆、撃った数 3)
+[perfect] formation 8/1@15: t=2 a chain or blast left on the field is taking this formation before the detonation; the plan would end with not over, hit: shoot just one zako instead (chase a zako; perfect predicted, 6 of 7 by explosion)
+[survey] {"id": 375, "time": "2026-12-27 22:24:39", "frame": 9262, "sc": 8, "dir": 1, "speed": 15, "x": 49792, "y": 22784, "side": "same", "off": -29, "near": {"plan": 32, "toward": 20, "dodge": 1}, "window": {"plan": 150, "toward": 20, "dodge": 1}, "last": "toward", "key": "8/1@15", "gx": 45072, "gy": 29648, "gside": "opp", "goff": 7, "dist": 53, "prepared": "8/1@15", "picked": true, "slow": false, "outcome": "fail", "why": "perfect impossible at t=76: the chain stopped 56 frames ago with 3 zako left, back to normal play"}
+[perfect] formation 8/1@15: no perfect (perfect impossible at t=76: the chain stopped 56 frames ago with 3 zako left, back to normal play)  [1/2]
+[perfect] f=9347 next formation 5/0@15 (100%): go to waiting position [now 27 dots away, own zako 3] (0xaae0, 0x6010)
+[seq] 2P #9: 5/0[P]  (predicted: sure hit)
+[seq]    next 2P: dir=1 warn=0% [18:100%] (seed hyps=1)  later: [20, 24, 31, 12, 11]
+[survey] f=9379 formation 5/0@15: player at (0xaac0, 0x6080), same side (-19 dots from the center; + = opposite to the formation), last 60 frames {'plan': 26, 'toward': 30, 'dodge': 1}
+[perfect] f=9379 formation 5/0@15: start 0 dots from the waiting position (prepared for 5/0@15, last mode wait for 32 frames)
+[perfect] formation 5/0@15: start plan (act, 速さ 12 の手順を時間を 12/15 倍にして使う: 左右反転: 人のプレイから（human）: パーフェクト（1P）: 事前の撃ち込み なし、泡を外した なし、8 匹目を 176 F に倒して起爆、撃った数 4)
+[perfect] formation 5/0@15: t=48 zako nearby, but the plan is predicted safe: continue
+[seq] 1P #9: 5/0  (predicted: sure hit)
+[seq]    next 1P: dir=1 warn=0% [18:100%] (seed hyps=1)  later: [20, 24, 31, 12, 11]
+[survey] {"id": 376, "time": "2026-12-27 22:24:41", "frame": 9379, "sc": 5, "dir": 0, "speed": 15, "x": 43712, "y": 24704, "side": "same", "off": -19, "near": {"plan": 26, "toward": 30, "dodge": 1}, "window": {"plan": 110, "toward": 50, "dodge": 2}, "last": "toward", "key": "5/0@15", "gx": 43744, "gy": 24592, "gside": "same", "goff": -19, "dist": 0, "prepared": "5/0@15", "picked": false, "slow": false, "outcome": "perfect", "why": "formation over at t=169: 7 of 8 by explosion"}
+[perfect] formation 5/0@15: PERFECT (formation over at t=169: 7 of 8 by explosion)  [1/1]
+[perfect] f=9550 next formation 18/1@15 (100%): go to waiting position [now 41 dots away, own zako 0] (0xb200, 0x7900)
+[seq] 2P #10: 18/1[P]  (predicted: sure hit)
+[seq]    next 2P: dir=0 warn=0% [20:100%] (seed hyps=1)  later: [24, 31, 12, 11, 26]
+[survey] f=9571 formation 18/1@15: player at (0xb200, 0x7980), center side (+4 dots from the center; + = opposite to the formation), last 60 frames {'plan': 37, 'toward': 21}
+[perfect] f=9571 formation 18/1@15: start 1 dots from the waiting position (prepared for 18/1@15, last mode wait for 21 frames)
+[perfect] formation 18/1@15: start plan (act, 左右反転: 人のプレイから（human）: パーフェクト（1P）: 事前の撃ち込み なし、泡を外した 3 匹目・8 匹目、8 匹目を 109 F に倒して起爆、撃った数 9)
+[perfect] formation 18/1@15: t=63 zako nearby, but the plan is predicted safe: continue
+[seq] 1P #10: 18/1[P]  (predicted: sure hit)
+[seq]    next 1P: dir=0 warn=0% [20:100%] (seed hyps=1)  later: [24, 31, 12, 11, 26]
+[survey] {"id": 377, "time": "2026-12-27 22:24:44", "frame": 9571, "sc": 18, "dir": 1, "speed": 15, "x": 45568, "y": 31104, "side": "center", "off": 4, "near": {"plan": 37, "toward": 21}, "window": {"plan": 157, "toward": 21}, "last": "toward", "key": "18/1@15", "gx": 45568, "gy": 30976, "gside": "center", "goff": 4, "dist": 1, "prepared": "18/1@15", "picked": false, "slow": false, "outcome": "perfect", "why": "formation over at t=168: 11 of 12 by explosion"}
+[perfect] formation 18/1@15: PERFECT (formation over at t=168: 11 of 12 by explosion)  [1/1]
+[perfect] f=9781 next formation 20/0@16 (100%): go to waiting position [now 30 dots away, own zako 0] (0xa800, 0x8000)
+[seq] 2P #11: 20/0[P]  (predicted: sure hit)
+[seq]    next 2P: dir=1 warn=100% [24:100%] (seed hyps=1)  later: [31, 12, 11, 26, 9]
+[survey] f=9806 formation 20/0@16: player at (0xa800, 0x7fc0), same side (-24 dots from the center; + = opposite to the formation), last 60 frames {'plan': 25, 'toward': 12, 'at': 9}
+[perfect] f=9806 formation 20/0@16: start 0 dots from the waiting position (prepared for 20/0@16, last mode wait for 25 frames)
+[perfect] formation 20/0@16: start plan (act, 左右反転: 人のプレイから（human）: パーフェクト（1P）: 事前の撃ち込み なし、泡を外した 4 匹目、7 匹目を 38 F に倒して起爆、撃った数 6)
+[perfect] formation 20/0@16: t=28 zako nearby, but the plan is predicted safe: continue
+[seq] 1P #11: 20/0[P]  (predicted: sure hit)
+[seq]    next 1P: dir=1 warn=100% [24:100%] (seed hyps=1)  later: [31, 12, 11, 26, 9]
+[survey] {"id": 378, "time": "2026-12-27 22:24:48", "frame": 9806, "sc": 20, "dir": 0, "speed": 16, "x": 43008, "y": 32704, "side": "same", "off": -24, "near": {"plan": 25, "toward": 12, "at": 9}, "window": {"plan": 115, "toward": 12, "at": 9}, "last": "at", "key": "20/0@16", "gx": 43008, "gy": 32768, "gside": "same", "goff": -24, "dist": 0, "prepared": "20/0@16", "picked": false, "slow": false, "outcome": "perfect", "why": "formation over at t=100: 11 of 12 by explosion"}
+[perfect] formation 20/0@16: PERFECT (formation over at t=100: 11 of 12 by explosion)  [1/1]
+[perfect] f=10004 next formation 24/1@17 (100%): go to waiting position [now 29 dots away, own zako 0] (0xb700, 0x6100)
+[orb-charge] f10044: formation 24: an orb comes (orb-marked zako #3) — hold a level-1 charge after the plan's last shot / in normal play
+[boss] f10172: the boss (health 21) is coming in at (0xb400,0x9000): go under it first
+[seq] 2P #12: 24/1[WP]  (predicted: sure hit)
+[seq]    next 2P: dir=0 warn=0% [31:100%] (seed hyps=1)  later: [12, 11, 26, 9, 23]
+[survey] f=10208 formation 24/1@17: player at (0xb0c0, 0x7840), opp side (+6 dots from the center; + = opposite to the formation), last 60 frames {'toward': 12, 'dodge': 12, 'over:boss': 36}
+[perfect] formation 24/1@17: the boss is on the field, but it does not come near the plan (checked 138 frames)
+[perfect] formation 24/1@17: orb formation (K = 2: the orb is marked zako #3): the normal plan, which also succeeds with the orb
+[perfect] f=10208 formation 24/1@17: start 46 dots from the waiting position (prepared for 24/1@17, last mode wait for 204 frames)
+[perfect] formation 24/1@17: start plan (act, 速さ 15 の手順を時間を 15/17 倍にして使う: 左右反転: 人のプレイから（human）: パーフェクト（1P）: 事前の撃ち込み 2 匹目に 1、泡を外した なし、1 匹目を 82 F に倒して起爆、撃った数 3)
+[perfect] formation 24/1@17: t=2 attack (slot 5) launching at t=19 will come 9 dots near the plan; every shift that helps would touch a zako (2 tried)
+[perfect] formation 24/1@17: t=14 no safe dodge among 3 allowed
+[perfect] formation 24/1@17: t=15 no safe dodge among 3 allowed
+[survey] {"id": 379, "time": "2026-12-27 22:24:55", "frame": 10208, "sc": 24, "dir": 1, "speed": 17, "x": 45248, "y": 30784, "side": "opp", "off": 6, "near": {"toward": 12, "dodge": 12, "over:boss": 36}, "window": {"toward": 46, "dodge": 47, "over:boss": 36}, "last": "over:boss", "key": "24/1@17", "gx": 46848, "gy": 24832, "gside": "same", "goff": -6, "dist": 46, "prepared": "24/1@17", "picked": false, "slow": false, "outcome": "fail", "why": "danger at t=15: kind 12 78 dots, back to dodging"}
+[perfect] formation 24/1@17: no perfect (danger at t=15: kind 12 78 dots, back to dodging)  [0/1]
+[perfect] f=10223 next formation 31/0@17 (100%): go to waiting position [now 33 dots away, own zako 6] (0xa900, 0x7000)
+[clear] f10223: formation 24: clear the 6 zako left (6 came, 0 by explosion, 0 lost outside the chain); first target slot 19 at X 0xc358, hit in 36 frames, formation over in ~53 frames (6 by the chain)
+[boss] f10223: the boss (health 21) can be hit now: fire every other step (went under it from f10172)
+[clear] f10240: aim at slot 19 at X 0xcd23: its chain also takes the orb (the fever starts)
+[orb-charge] f10241: release (gauge 0x0340): zako clearing aims at a zako whose chain takes the orb
+[seq] 1P #12: 24/1[W]  (predicted: sure hit)
+[seq]    next 1P: dir=0 warn=0% [31:100%] (seed hyps=1)  later: [12, 11, 26, 9, 23]
+[orb-charge] f10371: the orb was destroyed (the fever starts)
+[perfect] f=10371 next formation 31/0@20 (100%): go to waiting position [now 26 dots away, own zako 8] (0xa900, 0x7000)
+[clear] f10474: formation over 157 frames after starting to clear
+[seq] 2P #13: 31/0[F]  (predicted: sure hit)
+[seq]    next 2P: dir=1 warn=0% [12:100%] (seed hyps=1)  later: [11, 26, 9, 23, 29]
+[survey] f=10563 formation 31/0@20: player at (0xc4c0, 0x7340), opp side (+33 dots from the center; + = opposite to the formation), last 60 frames {'over:boss': 9, 'dodge': 27, 'toward': 5}
+[perfect] formation 31/0@20: the boss (kind 21) would come 6 dots near the player at t=49 along the plan (the formation ends at t=162) — do not start the plan, stay safe instead
+[survey] {"id": 380, "time": "2026-12-27 22:25:01", "frame": 10563, "sc": 31, "dir": 0, "speed": 20, "x": 50368, "y": 29504, "side": "opp", "off": 33, "near": {"over:boss": 9, "dodge": 27, "toward": 5}, "window": {"dodge": 54, "over:boss": 54, "toward": 5}, "last": "toward", "outcome": "skip", "why": "boss: the boss (kind 21) would come 6 dots near the player at t=49 along the plan (the formation ends at t=162)"}
+[perfect] f=10563 next formation 12/1@20 (100%): go to waiting position [now 17 dots away, own zako 0] (0xbbe0, 0x7b20)
+[clear] f10571: formation 31: clear the 8 zako left (8 came, 0 by explosion, 0 lost outside the chain); first target slot 18 at X 0xad8c, hit in 31 frames, formation over in ~71 frames (8 by the chain)
+[boss] f10601: boss mode over after 429 frames (378 since it could be hit): destroyed
+[seq] 1P #13: 31/0[F]  (predicted: sure hit)
+[seq]    next 1P: dir=1 warn=0% [12:100%] (seed hyps=1)  later: [11, 26, 9, 23, 29]
+[boss-lure] f10678: 4 reverse attacks (+4 normal attacks in the 1P chain): go to (0xbb2c,0x61ac), shoot from 46 frames later: a boss attack is predicted 121 frames later (18 hits)
+[boss-lure] f10747: the boss attack is not predicted any more: back to the usual play
+[boss-lure] f10769: 4 reverse attacks (+6 normal attacks in the 1P chain): go to (0x9800,0x67f2), shoot from 1 frames later: a boss attack is predicted 68 frames later (11 hits)
+[boss-lure] f10852: the boss attack is not predicted any more: back to the usual play
+[seq] 1P #14: 12/1[F]  (predicted: sure hit)
+[seq]    next 1P: dir=0 warn=0% [11:100%] (seed hyps=1)  later: [26, 9, 23, 29, 17]
+[perfect] f=10974 next formation 12/1@13 (100%): go to waiting position [now 12 dots away, own zako 1] (0xc1a0, 0x7380)
+[clear] f10976: formation over 205 frames after starting to clear
+[seq] 2P #14: 12/1[F]  (predicted: sure hit)
+[seq]    next 2P: dir=0 warn=0% [11:100%] (seed hyps=1)  later: [26, 9, 23, 29, 17]
+[survey] f=11002 formation 12/1@13: player at (0xc500, 0x7200), same side (-34 dots from the center; + = opposite to the formation), last 60 frames {'toward': 18, 'dodge': 23}
+[perfect] formation 12/1@13: fever (timer 200): the bubble zako come as normal zako: plans checked in fever (chars_fever)
+[perfect] f=11002 formation 12/1@13: start 6 dots from the waiting position (prepared for 12/1@13, last mode wait for 28 frames)
+[perfect] formation 12/1@13: start plan (act, キャラクター 3 の人の記録から: 端に寄らない取り方（速さ 12 の人の手順を時間 12/13 倍）: キャラクター 3 の人の記録から: 人のプレイから（human）: パーフェクト（1P）: 事前の撃ち込み なし、泡を外した 1 匹目・2 匹目・3 匹目・4 匹目、7 匹目を 218 F に倒して起爆、撃った数 8)
+[perfect] formation 12/1@13: t=2 danger nearby, but the plan is predicted safe: continue
+[perfect] formation 12/1@13: t=6 danger nearby: dodge U for 20 frames then back to the plan — the full lookahead keeps the perfect (perfect at t=256; 1 checked, 5 ms)
+[perfect] formation 12/1@13: t=26 back to the plan
+[perfect] formation 12/1@13: t=26 danger nearby, but the plan is predicted safe: continue
+[perfect] formation 12/1@13: t=42 skip the shot at zako #1: the bubble is already off
+[perfect] formation 12/1@13: t=54 skip the shot at zako #2: the bubble is already off
+[perfect] formation 12/1@13: t=60 skip the shot at zako #3: the bubble is already off
+[perfect] formation 12/1@13: t=66 skip the shot at zako #4: the bubble is already off
+[perfect] formation 12/1@13: t=115 attack (slot 4) launching at t=135 would come 6 dots near the plan (after shifting: 30 dots): shift UL for 20 frames, then back to the plan
+[perfect] formation 12/1@13: t=135 back to the plan
+[seq] 1P #15: 11/0[F]  (predicted: sure hit)
+[seq]    next 1P: dir=1 warn=0% [26:100%] (seed hyps=1)  later: [9, 23, 29, 17, 13]
+[perfect] formation 12/1@13: t=163 attack (slot 10) launching at t=189 will come 9 dots near the plan; no shift helps (best 17 dots)
+[perfect] formation 12/1@13: t=172 attack (slot 11) launching at t=198 will come 18 dots near the plan; no shift helps
+[perfect] formation 12/1@13: t=173 no safe dodge among 2 allowed
+[perfect] formation 12/1@13: t=174 no safe dodge among 2 allowed
+[perfect] formation 12/1@13: t=175 no safe dodge among 2 allowed
+[perfect] formation 12/1@13: t=176 no safe dodge among 2 allowed
+[perfect] formation 12/1@13: t=177 no safe dodge among 2 allowed
+[perfect] formation 12/1@13: t=178 no safe dodge among 2 allowed
+[perfect] formation 12/1@13: t=178 rescue (danger): none of 90 variants keeps the perfect (5 ms; last: hit at t=206)
+[survey] {"id": 381, "time": "2026-12-27 22:25:08", "frame": 11002, "sc": 12, "dir": 1, "speed": 13, "x": 50432, "y": 29184, "side": "same", "off": -34, "near": {"toward": 18, "dodge": 23}, "window": {"boss-lure": 15, "toward": 45, "dodge": 41}, "last": "dodge", "key": "12/1@13", "gx": 49568, "gy": 29568, "gside": "same", "goff": -28, "dist": 6, "prepared": "12/1@13", "picked": false, "slow": false, "outcome": "fail", "why": "danger at t=178: kind 10 35 dots, back to dodging (after 2 dodges)"}
+[perfect] formation 12/1@13: no perfect (danger at t=178: kind 10 35 dots, back to dodging (after 2 dodges))  [0/1]
+[perfect] f=11207 next formation 11/0@13 (100%): go to waiting position [now 67 dots away, own zako 8] (0xc500, 0x8160)
+[clear] f11207: formation 12: clear the 8 zako left (8 came, 0 by explosion, 0 lost outside the chain); first target slot 23 at X 0xbc00, hit in 25 frames, formation over in ~600 frames (6 by the chain)
+[perfect] f=11240 next formation 11/0@10 (100%): go to waiting position [now 26 dots away, own zako 12] (0xb040, 0x6f80)
+[seq] 1P #16: 26/1[FP]  (predicted: sure hit)
+[seq]    next 1P: dir=0 warn=0% [9:100%] (seed hyps=1)  later: [23, 29, 17, 13, 28]
+[perfect] f=11367 next formation 11/0@11 (100%): go to waiting position [now 35 dots away, own zako 4] (0xb040, 0x6f80)
+[seq] 1P #17: 9/0[F]  (predicted: sure hit)
+[seq]    next 1P: dir=1 warn=0% [23:100%] (seed hyps=1)  later: [29, 17, 13, 28, 22]
+[clear] f11757: formation over 356 frames after starting to clear
+[seq] 1P #18: 23/1[P]  (predicted: sure hit)
+[seq]    next 1P: dir=0 warn=0% [29:100%] (seed hyps=1)  later: [17, 13, 28, 22, 15]
+[perfect] f=11775 next formation 11/0@12 (100%): go to waiting position [now 35 dots away, own zako 0] (0xa200, 0x5000)
+[seq] 2P #15: 11/0  (predicted: sure hit)
+[seq]    next 2P: dir=1 warn=0% [26:100%] (seed hyps=1)  later: [9, 23, 29, 17, 13]
+[survey] f=11779 formation 11/0@12: player at (0xafc0, 0x5e00), same side (-9 dots from the center; + = opposite to the formation), last 60 frames {'dodge': 45, 'toward': 9}
+[perfect] formation 11/0@12: the boss (kind 20) would come 0 dots near the player at t=31 along the plan (the formation ends at t=141) — do not start the plan, stay safe instead
+[survey] {"id": 382, "time": "2026-12-27 22:25:21", "frame": 11779, "sc": 11, "dir": 0, "speed": 12, "x": 44992, "y": 24064, "side": "same", "off": -9, "near": {"dodge": 45, "toward": 9}, "window": {"dodge": 118, "toward": 34}, "last": "toward", "outcome": "skip", "why": "boss: the boss (kind 20) would come 0 dots near the player at t=31 along the plan (the formation ends at t=141)"}
+[perfect] f=11779 next formation 26/1@12 (100%): go to waiting position [now 23 dots away, own zako 0] (0xa400, 0x5800)
+[clear] f11788: formation 11: clear the 9 zako left (9 came, 0 by explosion, 0 lost outside the chain); first target slot 21 at X 0xca2c, hit in 43 frames, formation over in ~541 frames (1 by the chain)
+[boss] f11821: the boss (health 21) is coming in at (0xb400,0x9000): go under it first
+[boss] f11897: the boss (health 21) can be hit now: fire every other step (went under it from f11821)
+[boss] f11981: boss mode over after 160 frames (84 since it could be hit): destroyed
+[seq] 1P #19: 29/0[P]  (predicted: sure hit)
+[seq]    next 1P: dir=1 warn=0% [17:100%] (seed hyps=1)  later: [13, 28, 22, 15, 19]
+[perfect] f=12028 next formation 26/1@13 (100%): go to waiting position [now 84 dots away, own zako 2] (0xa6c0, 0x85c0)
+[clear] f12088: formation over 189 frames after starting to clear
+[seq] 2P #16: 26/1  (predicted: sure hit)
+[seq]    next 2P: dir=0 warn=0% [9:100%] (seed hyps=1)  later: [23, 29, 17, 13, 28]
+[survey] f=12109 formation 26/1@13: player at (0xa5c0, 0x8600), opp side (+28 dots from the center; + = opposite to the formation), last 60 frames {'dodge': 14, 'toward': 39, 'at': 1}
+[perfect] f=12109 formation 26/1@13: start 2 dots from the waiting position (prepared for 26/1@13, last mode wait for 81 frames)
+[perfect] formation 26/1@13: start plan (act, 速さ 15 の手順をそのまま使う: 人のプレイから（human）: パーフェクト（1P）: 事前の撃ち込み なし、泡を外した なし、4 匹目を 47 F に倒して起爆、撃った数 2)
+[perfect] formation 26/1@13: t=22 attack (slot 4) launching at t=30 will come 5 dots near the plan; no shift helps
+[perfect] formation 26/1@13: t=46 zako nearby, but the plan is predicted safe: continue
+[survey] {"id": 383, "time": "2026-12-27 22:25:27", "frame": 12109, "sc": 26, "dir": 1, "speed": 13, "x": 42432, "y": 34304, "side": "opp", "off": 28, "near": {"dodge": 14, "toward": 39, "at": 1}, "window": {"over:boss": 26, "over:lure": 1, "dodge": 30, "toward": 68, "at": 1}, "last": "toward", "key": "26/1@13", "gx": 42688, "gy": 34240, "gside": "opp", "goff": 26, "dist": 2, "prepared": "26/1@13", "picked": false, "slow": false, "outcome": "perfect", "why": "formation over at t=102: 11 of 12 by explosion"}
+[perfect] formation 26/1@13: PERFECT (formation over at t=102: 11 of 12 by explosion)  [1/1]
+[perfect] f=12246 next formation 9/0@13 (100%): go to waiting position [now 98 dots away, own zako 0] (0xa200, 0x5000)
+[seq] 2P #17: 9/0[P]  (predicted: sure hit)
+[seq]    next 2P: dir=1 warn=0% [23:100%] (seed hyps=1)  later: [29, 17, 13, 28, 22]
+[survey] f=12273 formation 9/0@13: player at (0x9800, 0x9000), same side (-56 dots from the center; + = opposite to the formation), last 60 frames {'plan': 25, 'dodge': 21}
+[perfect] formation 9/0@13: the player is on the same side (-56 dots from the center): use the plan that succeeds 3/3 from that side (側の手順（2026-12-19・キャラクター 5・same・22cffa38）:) instead of the main plan (1/3)
+[perfect] f=12273 formation 9/0@13: start 112 dots from the waiting position (prepared for 9/0@13, last mode wait for 27 frames)
+[perfect] formation 9/0@13: start plan (act, 側の手順（2026-12-19・キャラクター 5・same・22cffa38）: シミュレーターの探索（sim）: 1 匹目を 72 F ごろに倒して起爆、下準備 0、撃つ 3 発)
+[perfect] formation 9/0@13: t=2 danger nearby, but the plan is predicted safe: continue
+[perfect] formation 9/0@13: t=24 skip the shot at zako #1: already gone
+[perfect] formation 9/0@13: t=26 skip the shot at zako #1: already gone
+[perfect] formation 9/0@13: t=50 skip the shot at zako #1: already gone
+[perfect] formation 9/0@13: t=173 attack (slot 3) launching at t=199 will come 5 dots near the plan; no shift helps
+[survey] {"id": 384, "time": "2026-12-27 22:25:30", "frame": 12273, "sc": 9, "dir": 0, "speed": 13, "x": 38912, "y": 36864, "side": "same", "off": -56, "near": {"plan": 25, "dodge": 21}, "window": {"toward": 13, "dodge": 24, "plan": 102}, "last": "dodge", "key": "9/0@13", "gx": 41984, "gy": 22528, "gside": "same", "goff": -32, "dist": 112, "prepared": "9/0@13", "picked": true, "slow": false, "outcome": "fail", "why": "perfect impossible at t=181: the chain stopped 165 frames ago with 3 zako left, back to normal play"}
+[perfect] formation 9/0@13: no perfect (perfect impossible at t=181: the chain stopped 165 frames ago with 3 zako left, back to normal play)  [0/1]
+[perfect] f=12469 next formation 23/1@13 (100%): go to waiting position [now 25 dots away, own zako 3] (0xb100, 0x6500)
+[seq] 1P #20: 17/1[P]  (predicted: sure hit)
+[seq]    next 1P: dir=0 warn=0% [13:100%] (seed hyps=1)  later: [28, 22, 15, 19, 25]
+[perfect] f=12500 next formation 23/1@14 (100%): go to waiting position [now 51 dots away, own zako 0] (0xcd00, 0x6900)
+[seq] 2P #18: 23/1  (predicted: sure hit)
+[seq]    next 2P: dir=0 warn=0% [29:100%] (seed hyps=1)  later: [17, 13, 28, 22, 15]
+[survey] f=12504 formation 23/1@14: player at (0xb740, 0x6bc0), same side (-7 dots from the center; + = opposite to the formation), last 60 frames {'plan': 22, 'toward': 24, 'dodge': 9}
+[perfect] f=12504 formation 23/1@14: start 43 dots from the waiting position (prepared for 23/1@14, last mode wait for 4 frames)
+[perfect] formation 23/1@14: start plan (act, 速さ 15 の手順をそのまま使う: 人のプレイから（human）: パーフェクト（1P）: 事前の撃ち込み なし、泡を外した なし、3 匹目を 46 F に倒して起爆、撃った数 3)
+[perfect] formation 23/1@14: t=52 zako nearby, but the plan is predicted safe: continue
+[survey] {"id": 385, "time": "2026-12-27 22:25:34", "frame": 12504, "sc": 23, "dir": 1, "speed": 14, "x": 46912, "y": 27584, "side": "same", "off": -7, "near": {"plan": 22, "toward": 24, "dodge": 9}, "window": {"plan": 136, "toward": 24, "dodge": 9}, "last": "dodge", "key": "23/1@14", "gx": 52480, "gy": 26880, "gside": "same", "goff": -50, "dist": 43, "prepared": "23/1@14", "picked": false, "slow": false, "outcome": "perfect", "why": "formation over at t=102: 11 of 12 by explosion"}
+[perfect] formation 23/1@14: PERFECT (formation over at t=102: 11 of 12 by explosion)  [2/2]
+[perfect] f=12639 next formation 29/0@15 (100%): go to waiting position [now 60 dots away, own zako 0] (0xb200, 0x5e00)
+[seq] 2P #19: 29/0[P]  (predicted: sure hit)
+[seq]    next 2P: dir=1 warn=0% [17:100%] (seed hyps=1)  later: [13, 28, 22, 15, 19]
+[survey] f=12663 formation 29/0@15: player at (0xb240, 0x61c0), center side (-4 dots from the center; + = opposite to the formation), last 60 frames {'plan': 26, 'toward': 21}
+[perfect] f=12663 formation 29/0@15: start 7 dots from the waiting position (prepared for 29/0@15, last mode wait for 24 frames)
+[perfect] formation 29/0@15: start plan (act, 人のプレイから（human）: パーフェクト（1P）: 事前の撃ち込み 3 匹目に 2・10 匹目に 1、泡を外した 1 匹目・7 匹目・2 匹目・8 匹目・3 匹目・9 匹目・4 匹目、1 匹目を 193 F に倒して起爆、撃った数 13)
+[perfect] formation 29/0@15: t=30 attack (slot 3) launching at t=56 will come 9 dots near the plan; no shift helps
+[perfect] formation 29/0@15: t=39 attack (slot 4) launching at t=65 will come 17 dots near the plan; no shift helps
+[seq] 1P #21: 13/0[P]  (predicted: sure hit)
+[seq]    next 1P: dir=1 warn=0% [28:100%] (seed hyps=1)  later: [22, 15, 19, 25, 11]
+[perfect] formation 29/0@15: t=66 attack (slot 7) launching at t=92 will come 18 dots near the plan; no shift helps (best 7 dots)
+[perfect] formation 29/0@15: t=75 attack (slot 8) launching at t=101 will come 1 dots near the plan; no shift helps
+[perfect] formation 29/0@15: t=76 zako nearby, but the plan is predicted safe: continue
+[perfect] formation 29/0@15: t=128 going back right after the dodge is not safe: wait 6 frames after it
+[perfect] formation 29/0@15: t=128 dodge D for 10 frames, then back to the plan
+[perfect] formation 29/0@15: t=144 back to the plan (after waiting 6 frames)
+[perfect] formation 29/0@15: t=144 zako nearby, but the plan is predicted safe: continue
+[perfect] formation 29/0@15: t=156 no safe dodge among 8 allowed
+[perfect] formation 29/0@15: t=157 no safe dodge among 8 allowed
+[perfect] formation 29/0@15: t=158 no safe dodge among 8 allowed
+[perfect] formation 29/0@15: t=159 no safe dodge among 8 allowed
+[perfect] formation 29/0@15: t=160 no safe dodge among 8 allowed
+[perfect] formation 29/0@15: t=177 no safe dodge among 5 allowed
+[survey] {"id": 386, "time": "2026-12-27 22:25:36", "frame": 12663, "sc": 29, "dir": 0, "speed": 15, "x": 45632, "y": 25024, "side": "center", "off": -4, "near": {"plan": 26, "toward": 21}, "window": {"toward": 34, "dodge": 7, "plan": 101}, "last": "toward", "key": "29/0@15", "gx": 45568, "gy": 24064, "gside": "center", "goff": -4, "dist": 7, "prepared": "29/0@15", "picked": false, "slow": false, "outcome": "fail", "why": "danger at t=177: kind 21 37 dots, back to dodging (after 1 dodges)"}
+[perfect] formation 29/0@15: no perfect (danger at t=177: kind 21 37 dots, back to dodging (after 1 dodges))  [0/1]
+[perfect] f=12944 next formation 17/1@16 (100%): go to waiting position [now 28 dots away, own zako 12] (0xb900, 0x62b6)
+[clear] f12944: formation 29: clear the 12 zako left (12 came, 0 by explosion, 0 lost outside the chain); first target slot 18 at X 0xc4ae, hit in 30 frames, formation over in ~101 frames (12 by the chain)
+[boss] f12944: the boss (health 21) can be hit now: fire every other step
+[clear] f13100: formation over 82 frames after starting to clear
+[seq] 2P #20: 17/1[P]  (predicted: sure hit)
+[seq]    next 2P: dir=0 warn=100% [34:100%] (seed hyps=1)  later: [28, 22, 15, 19, 25]
+[survey] f=13142 formation 17/1@16: player at (0xad00, 0x6d00), opp side (+14 dots from the center; + = opposite to the formation), last 60 frames {'over:boss': 30}
+[perfect] formation 17/1@16: the boss is on the field, but it does not come near the plan (checked 126 frames)
+[perfect] f=13142 formation 17/1@16: start 24 dots from the waiting position (prepared for 17/1@16, last mode wait for 198 frames)
+[perfect] formation 17/1@16: start plan (act, 速さ 15 の手順をそのまま使う: 左右反転: 人のプレイから（human）: パーフェクト（1P）: 事前の撃ち込み なし、泡を外した なし、一番下の青（1 匹目）を 60 F に倒して起爆、撃った数 6)
+[seq] 1P #22: 28/1[P]  (predicted: sure hit)
+[seq]    next 1P: dir=0 warn=100% [34:100%] (seed hyps=1)  later: [15, 19, 25, 11, 30]
+[perfect] formation 17/1@16: t=4 danger nearby, but the plan is predicted safe: continue
+[survey] {"id": 387, "time": "2026-12-27 22:25:45", "frame": 13142, "sc": 17, "dir": 1, "speed": 16, "x": 44288, "y": 27904, "side": "opp", "off": 14, "near": {"over:boss": 30}, "window": {"over:boss": 92}, "last": "over:boss", "key": "17/1@16", "gx": 47360, "gy": 25270, "gside": "same", "goff": -10, "dist": 24, "prepared": "17/1@16", "picked": false, "slow": false, "outcome": "perfect", "why": "formation over at t=106: 11 of 12 by explosion"}
+[perfect] formation 17/1@16: PERFECT (formation over at t=106: 11 of 12 by explosion)  [2/2]
+[perfect] f=13324 next formation 34/0@17 (100%): go to waiting position [now 47 dots away, own zako 0] (0xa200, 0x6300)
+[seq] 2P #21: 34/0[WP]  (predicted: sure hit)
+[seq]    next 2P: dir=1 warn=0% [13:100%] (seed hyps=1)  later: [28, 22, 15, 19, 25]
+[survey] f=13502 formation 34/0@17: player at (0xb980, 0x5000), opp side (+11 dots from the center; + = opposite to the formation), last 60 frames {'over:boss': 60}
+[perfect] formation 34/0@17: the boss is on the field, but it does not come near the plan (checked 167 frames)
+[perfect] f=13502 formation 34/0@17: start 47 dots from the waiting position (prepared for 34/0@17, last mode wait for 178 frames)
+[perfect] formation 34/0@17: start plan (act, 速さ 20 の手順を時間を 20/17 倍にして使う: 人のプレイから（human）: パーフェクト（1P）: 事前の撃ち込み 9 匹目に 1、泡を外した 1 匹目・2 匹目・3 匹目・4 匹目・5 匹目・6 匹目・7 匹目・8 匹目・9 匹目・10 匹目・11 匹目・12 匹目、1 匹目を 107 F に倒して起爆、撃った数 3)
+[perfect] formation 34/0@17: t=4 danger nearby, but the plan is predicted safe: continue
+[charge] f13508: the opponent's warning started: its next formation is 34/0 (speed 15): too late to charge (the attack would reach at +124 if it starts at +121, the window ends at +75): skip
+[seq] 1P #23: 34/0[W]  (predicted: sure hit)
+[seq]    next 1P: dir=1 warn=0% [22:100%] (seed hyps=1)  later: [15, 19, 25, 11, 30]
+[survey] {"id": 388, "time": "2026-12-27 22:25:51", "frame": 13502, "sc": 34, "dir": 0, "speed": 17, "x": 47488, "y": 20480, "side": "opp", "off": 11, "near": {"over:boss": 60}, "window": {"plan": 1, "over:boss": 141}, "last": "over:boss", "key": "34/0@17", "gx": 41472, "gy": 25344, "gside": "same", "goff": -36, "dist": 47, "prepared": "34/0@17", "picked": false, "slow": false, "outcome": "perfect", "why": "formation over at t=170: 11 of 12 by explosion"}
+[perfect] formation 34/0@17: PERFECT (formation over at t=170: 11 of 12 by explosion)  [1/1]
+[perfect] f=13679 next formation 13/1@17 (100%): go to waiting position [now 57 dots away, own zako 0] (0xba00, 0x7400)
+[boss] f13679: boss mode over after 735 frames (735 since it could be hit): NOT destroyed: it left with health 8 (time up)
+[seq] 2P #22: 13/1[P]  (predicted: sure hit)
+[seq]    next 2P: dir=0 warn=0% [28:100%] (seed hyps=1)  later: [22, 15, 19, 25, 11]
+[survey] f=13701 formation 13/1@17: player at (0xb980, 0x7080), same side (-11 dots from the center; + = opposite to the formation), last 60 frames {'plan': 32, 'over:none': 1, 'toward': 20}
+[perfect] f=13701 formation 13/1@17: start 7 dots from the waiting position (prepared for 13/1@17, last mode wait for 22 frames)
+[perfect] formation 13/1@17: start plan (act, 速さ 15 の手順を時間を 15/17 倍にして使う: 左右反転: 人のプレイから（human）: パーフェクト（1P）: 事前の撃ち込み 2 匹目に 1・3 匹目に 1、泡を外した 6 匹目・7 匹目、1 匹目を 86 F に倒して起爆、撃った数 3（起爆が ±数フレームずれても成功する幅 10 フレーム）)
+[seq] 1P #24: 22/1[P]  (predicted: sure hit)
+[seq]    next 1P: dir=0 warn=0% [15:100%] (seed hyps=1)  later: [19, 25, 11, 30, 27]
+[survey] {"id": 389, "time": "2026-12-27 22:25:54", "frame": 13701, "sc": 13, "dir": 1, "speed": 17, "x": 47488, "y": 28800, "side": "same", "off": -11, "near": {"plan": 32, "over:none": 1, "toward": 20}, "window": {"plan": 150, "over:none": 1, "toward": 20}, "last": "toward", "key": "13/1@17", "gx": 47616, "gy": 29696, "gside": "same", "goff": -12, "dist": 7, "prepared": "13/1@17", "picked": false, "slow": false, "outcome": "perfect", "why": "formation over at t=136: 11 of 12 by explosion"}
+[perfect] formation 13/1@17: PERFECT (formation over at t=136: 11 of 12 by explosion)  [2/2]
+[perfect] f=13906 next formation 28/0@18 (100%): go to waiting position [now 52 dots away, own zako 0] (0xb500, 0x9200)
+[seq] 2P #23: 28/0[P]  (predicted: sure hit)
+[seq]    next 2P: dir=1 warn=0% [22:100%] (seed hyps=1)  later: [15, 19, 25, 11, 30]
+[survey] f=13936 formation 28/0@18: player at (0xc4c0, 0x7bc0), opp side (+33 dots from the center; + = opposite to the formation), last 60 frames {'plan': 18, 'toward': 3, 'dodge': 18}
+[perfect] f=13936 formation 28/0@18: start 44 dots from the waiting position (prepared for 28/0@18, last mode wait for 30 frames)
+[perfect] formation 28/0@18: start plan (act, 速さ 20 の手順をそのまま使う: 人のプレイから（human）: パーフェクト（1P）: 事前の撃ち込み なし、泡を外した 2 匹目、1 匹目を 64 F に倒して起爆、撃った数 4)
+[perfect] formation 28/0@18: t=28 danger nearby, but the plan is predicted safe: continue
+[perfect] formation 28/0@18: t=80 attack (slot 4) launching at t=100 would come 18 dots near the plan (after shifting: 31 dots): shift UR for 20 frames, then back to the plan
+[perfect] formation 28/0@18: t=100 back to the plan
+[perfect] formation 28/0@18: t=100 attack (slot 6) launching at t=116 will come 3 dots near the plan; no shift helps (best 15 dots)
+[perfect] formation 28/0@18: t=105 attack (slot 7) launching at t=125 would come 4 dots near the plan (after shifting: 38 dots): shift L for 20 frames, then back to the plan
+[survey] {"id": 390, "time": "2026-12-27 22:25:58", "frame": 13936, "sc": 28, "dir": 0, "speed": 18, "x": 50368, "y": 31680, "side": "opp", "off": 33, "near": {"plan": 18, "toward": 3, "dodge": 18}, "window": {"plan": 84, "toward": 3, "dodge": 18}, "last": "dodge", "key": "28/0@18", "gx": 46336, "gy": 37376, "gside": "center", "goff": 2, "dist": 44, "prepared": "28/0@18", "picked": false, "slow": false, "outcome": "perfect", "why": "formation over at t=120: 11 of 12 by explosion, after 2 dodges"}
+[perfect] formation 28/0@18: PERFECT (formation over at t=120: 11 of 12 by explosion, after 2 dodges)  [1/1]
+[perfect] f=14144 next formation 22/1@18 (100%): go to waiting position [now 122 dots away, own zako 0] (0xcc00, 0x5f00)
+[seq] 1P #25: 15/0[P]  (predicted: sure hit)
+[seq]    next 1P: dir=1 warn=0% [19:100%] (seed hyps=1)  later: [25, 11, 30, 27, 10]
+[perfect] f=14176 next formation 22/1@19 (100%): go to waiting position [now 80 dots away, own zako 0] (0xcc00, 0x5f00)
+[boss-lure] f14180: 5 reverse attacks (+5 normal attacks in the 1P chain): go to (0xb8ca,0x6ce8), shoot from 14 frames later: a boss attack is predicted 54 frames later (12 hits)
+[seq] 2P #24: 22/1[P]  (predicted: sure hit)
+[seq]    next 2P: dir=0 warn=0% [15:100%] (seed hyps=1)  later: [19, 25, 11, 30, 27]
+[survey] f=14184 formation 22/1@19: player at (0xc9c0, 0x8200), same side (-44 dots from the center; + = opposite to the formation), last 60 frames {'plan': 10, 'toward': 19, 'boss-lure': 2}
+[perfect] formation 22/1: luring reverse attacks into blasts for a boss attack (skip)
+[survey] {"id": 391, "time": "2026-12-27 22:26:02", "frame": 14184, "sc": 22, "dir": 1, "speed": 19, "x": 51648, "y": 33280, "side": "same", "off": -44, "near": {"plan": 10, "toward": 19, "boss-lure": 2}, "window": {"plan": 70, "toward": 19, "boss-lure": 2}, "last": "boss-lure", "outcome": "skip", "why": "charge"}
+[boss-lure] f14263: boss attack sent (3 reverse attacks broken by blasts, 7 hits)
+[perfect] f=14263 next formation 22/1@19 (100%): go to waiting position [now 32 dots away, own zako 4] (0xcc00, 0x5f00)
+[clear] f14263: formation 22: clear the 4 zako left (8 came, 3 by explosion, 1 lost outside the chain); first target slot 23 at X 0xb52c, hit in 23 frames, formation over in ~44 frames (4 by the chain)
+[boss] f14263: the boss (health 21) can be hit now: fire every other step
+[boss] f14321: boss mode over after 58 frames (58 since it could be hit): NOT destroyed: gone with health 21 (phase 4)
+[clear] f14369: formation over 53 frames after starting to clear
+[boss-charge] f14375: our boss will attack (stage 12) in 222 frames
+[clear] f14389: formation 22: clear the 4 zako left (12 came, 6 by explosion, 2 lost outside the chain); first target slot 19 at X 0xbc00, hit in 17 frames, formation over in ~43 frames (4 by the chain)
+[clear] f14419: formation over 15 frames after starting to clear
+[seq] 2P #25: 15/0  (predicted: sure hit)
+[seq]    next 2P: dir=1 warn=100% [19:100%] (seed hyps=1)  later: [25, 11, 30, 27, 10]
+[perfect] f=14443 next formation 15/0@12 (100%): go to waiting position [now 74 dots away, own zako 0] (0xa700, 0x6500)
+[survey] f=14444 formation 15/0@12: player at (0xcd80, 0x6400), opp side (+51 dots from the center; + = opposite to the formation), last 60 frames {'dodge': 21, 'toward': 17}
+[perfect] formation 15/0@12: hit-frame control (PathController)
+[perfect] f=14444 formation 15/0@12: start 77 dots from the waiting position (prepared for 15/0@12, last mode wait for 1 frames)
+[perfect] formation 15/0@12: start plan (act, 左右反転: 人のプレイから（human）: パーフェクト（1P）: 事前の撃ち込み 1 匹目に 1・2 匹目に 1・4 匹目に 1、泡を外した 5 匹目、5 匹目を 146 F に倒して起爆、撃った数 5)
+[boss-charge] f14492: not used for this attack (stage 12): the extra attacks would arrive 119 frames into it, it lasts 98; blocked by another charge
+[seq] 1P #26: 19/1  (predicted: sure hit)
+[seq]    next 1P: dir=0 warn=0% [25:100%] (seed hyps=1)  later: [11, 30, 27, 10, 14]
+[perfect] formation 15/0@12: t=99 zako nearby, but the plan is predicted safe: continue
+[survey] {"id": 392, "time": "2026-12-27 22:26:07", "frame": 14444, "sc": 15, "dir": 0, "speed": 12, "x": 52608, "y": 25600, "side": "opp", "off": 51, "near": {"dodge": 21, "toward": 17}, "window": {"over:boss": 28, "over:away": 1, "toward": 19, "dodge": 50}, "last": "dodge", "key": "15/0@12", "gx": 42752, "gy": 25856, "gside": "same", "goff": -26, "dist": 77, "prepared": "15/0@12", "picked": false, "slow": false, "outcome": "perfect", "why": "formation over at t=201: 7 of 8 by explosion"}
+[perfect] formation 15/0@12: PERFECT (formation over at t=201: 7 of 8 by explosion)  [1/1]
+[perfect] f=14732 next formation 19/1@12 (100%): go to waiting position [now 23 dots away, own zako 0] (0xba00, 0x6800)
+[boss] f14746: the boss (health 21) is coming in at (0xb400,0x9000): go under it first
+[orb-charge] f14756: formation 19: an orb comes (orb-marked zako #3) — hold a level-1 charge after the plan's last shot / in normal play
+[boss] f14791: the boss (health 21) can be hit now: fire every other step (went under it from f14746)
+[boss] f14832: boss mode over after 86 frames (41 since it could be hit): destroyed
+[seq] 1P #27: 25/0  (predicted: sure hit)
+[seq]    next 1P: dir=1 warn=0% [11:100%] (seed hyps=1)  later: [30, 27, 10, 14, 21]
+[seq] 2P #26: 19/1[WP]  (predicted: sure hit)
+[seq]    next 2P: dir=0 warn=0% [25:100%] (seed hyps=1)  later: [11, 30, 27, 10, 14]
+[survey] f=14884 formation 19/1@12: player at (0xa1c0, 0x53c0), opp side (+36 dots from the center; + = opposite to the formation), last 60 frames {'over:boss': 8, 'over:lure': 1, 'toward': 14, 'dodge': 32}
+[perfect] formation 19/1@12: the boss (kind 20) would come 4 dots near the player at t=2 along the plan (the formation ends at t=203) — do not start the plan, stay safe instead
+[survey] {"id": 393, "time": "2026-12-27 22:26:14", "frame": 14884, "sc": 19, "dir": 1, "speed": 12, "x": 41408, "y": 21440, "side": "opp", "off": 36, "near": {"over:boss": 8, "over:lure": 1, "toward": 14, "dodge": 32}, "window": {"plan": 25, "toward": 23, "dodge": 36, "over:boss": 81, "over:lure": 1}, "last": "toward", "outcome": "skip", "why": "boss: the boss (kind 20) would come 4 dots near the player at t=2 along the plan (the formation ends at t=203)"}
+[perfect] f=14884 next formation 25/0@12 (100%): go to waiting position [now 54 dots away, own zako 4] (0xbd00, 0x6e00)
+[clear] f14884: formation 19: clear the 4 zako left (4 came, 0 by explosion, 0 lost outside the chain); first target slot 19 at X 0xc645, hit in 40 frames, formation over in ~53 frames (4 by the chain)
+[seq] 1P #28: 11/1[P]  (predicted: sure hit)
+[seq]    next 1P: dir=0 warn=100% [30:100%] (seed hyps=1)  later: [27, 10, 14, 21, 16]
+[perfect] f=15001 next formation 25/0@13 (100%): go to waiting position [now 34 dots away, own zako 4] (0xbd00, 0x6e00)
+[clear] f15034: aim at slot 19 at X 0xab11: its chain also takes the orb (the fever starts)
+[orb-charge] f15036: release (gauge 0x1dcc): zako clearing aims at a zako whose chain takes the orb
+[orb-charge] f15105: the orb was destroyed (the fever starts)
+[perfect] f=15105 next formation 25/0@16 (100%): go to waiting position [now 24 dots away, own zako 7] (0xbb00, 0x6c00)
+[clear] f15224: formation over 244 frames after starting to clear
+[seq] 2P #27: 25/0[F]  (predicted: sure hit)
+[seq]    next 2P: dir=1 warn=0% [11:100%] (seed hyps=1)  later: [30, 27, 10, 14, 21]
+[survey] f=15251 formation 25/0@16: player at (0xb840, 0x6900), opp side (+8 dots from the center; + = opposite to the formation), last 60 frames {'dodge': 28, 'toward': 7, 'at': 2}
+[perfect] formation 25/0@16: fever (timer 542): the bubble zako come as normal zako: plans checked in fever (chars_fever)
+[perfect] f=15251 formation 25/0@16: start 6 dots from the waiting position (prepared for 25/0@16, last mode wait for 146 frames)
+[perfect] formation 25/0@16: start plan (act, 速さ 15 の手順を時間を 15/16 倍にして使う: 人のプレイから（human）: パーフェクト（1P）: 事前の撃ち込み なし、泡を外した 1 匹目、3 匹目を 57 F に倒して起爆、撃った数 5)
+[perfect] formation 25/0@16: t=23 skip the shot at zako #1: the bubble is already off
+[perfect] formation 25/0@16: t=52 zako nearby, but the plan is predicted safe: continue
+[perfect] formation 25/0@16: t=77 attack (slot 2) launching at t=97 would come 13 dots near the plan (after shifting: 51 dots): shift UL for 20 frames, then back to the plan
+[survey] {"id": 394, "time": "2026-12-27 22:26:20", "frame": 15251, "sc": 25, "dir": 0, "speed": 16, "x": 47168, "y": 26880, "side": "opp", "off": 8, "near": {"dodge": 28, "toward": 7, "at": 2}, "window": {"toward": 58, "dodge": 48, "at": 3}, "last": "dodge", "key": "25/0@16", "gx": 47872, "gy": 27648, "gside": "opp", "goff": 14, "dist": 6, "prepared": "25/0@16", "picked": false, "slow": false, "outcome": "perfect", "why": "formation over at t=90: 11 of 12 by explosion, after 1 dodges"}
+[perfect] formation 25/0@16: PERFECT (formation over at t=90: 11 of 12 by explosion, after 1 dodges)  [1/1]
+[perfect] f=15369 next formation 11/1@16 (100%): go to waiting position [now 10 dots away, own zako 0] (0xa200, 0x8960)
+[seq] 2P #28: 11/1[FP]  (predicted: sure hit)
+[seq]    next 2P: dir=0 warn=0% [30:100%] (seed hyps=1)  later: [27, 10, 14, 21, 16]
+[survey] f=15392 formation 11/1@16: player at (0xa300, 0x8ac0), opp side (+34 dots from the center; + = opposite to the formation), last 60 frames {'plan': 23, 'toward': 12, 'at': 6, 'dodge': 3}
+[perfect] formation 11/1@16: fever (timer 432): the bubble zako come as normal zako: plans checked in fever (chars_fever)
+[perfect] f=15392 formation 11/1@16: start 2 dots from the waiting position (prepared for 11/1@16, last mode wait for 23 frames)
+[perfect] formation 11/1@16: start plan (act, 速さ 12 の手順を時間を 12/16 倍にして使う: 人のプレイから（human）: パーフェクト（1P）: 事前の撃ち込み なし、泡を外した 2 匹目・1 匹目・6 匹目、7 匹目を 97 F に倒して起爆、撃った数 3)
+[perfect] formation 11/1@16: t=4 danger nearby, but the plan is predicted safe: continue
+[perfect] formation 11/1@16: t=52 skip the shot at zako #2: the bubble is already off
+[seq] 1P #29: 30/0[WP]  (predicted: sure hit)
+[seq]    next 1P: dir=1 warn=0% [27:100%] (seed hyps=1)  later: [10, 14, 21, 16, 8]
+[perfect] formation 11/1@16: t=245 attack (slot 2) launching at t=306 will come 5 dots near the plan; no shift helps
+[perfect] formation 11/1@16: t=281 attack (slot 3) launching at t=307 will come 8 dots near the plan; no shift helps
+[perfect] formation 11/1@16: t=289 attack (slot 4) launching at t=315 will come 12 dots near the plan; no shift helps
+[perfect] formation 11/1@16: t=298 attack (slot 5) launching at t=324 will come 15 dots near the plan; no shift helps
+[perfect] formation 11/1@16: t=307 attack (slot 6) launching at t=333 will come 7 dots near the plan; no shift helps
+[perfect] formation 11/1@16: t=325 attack (slot 8) launching at t=351 will come 11 dots near the plan; no shift helps
+[seq] 1P #30: 27/1[FP]  (predicted: sure hit)
+[seq]    next 1P: dir=0 warn=0% [10:100%] (seed hyps=1)  later: [14, 21, 16, 8, 13]
+[survey] {"id": 395, "time": "2026-12-27 22:26:23", "frame": 15392, "sc": 11, "dir": 1, "speed": 16, "x": 41728, "y": 35520, "side": "opp", "off": 34, "near": {"plan": 23, "toward": 12, "at": 6, "dodge": 3}, "window": {"toward": 17, "dodge": 23, "at": 8, "plan": 89}, "last": "at", "key": "11/1@16", "gx": 41472, "gy": 35168, "gside": "opp", "goff": 36, "dist": 2, "prepared": "11/1@16", "picked": false, "slow": false, "outcome": "fail", "why": "danger at t=342: kind 10 66 dots, back to dodging"}
+[perfect] formation 11/1@16: no perfect (danger at t=342: kind 10 66 dots, back to dodging)  [2/3]
+[perfect] f=15779 next formation 30/0@18 (100%): go to waiting position [now 45 dots away, own zako 9] (0xb200, 0x5a00)
+[clear] f15779: formation 11: clear the 9 zako left (9 came, 0 by explosion, 0 lost outside the chain); first target slot 22 at X 0xc393 (cannot reach it in time yet)
+[clear] f15902: formation over 104 frames after starting to clear
+[seq] 2P #29: 30/0[F]  (predicted: sure hit)
+[seq]    next 2P: dir=1 warn=0% [27:100%] (seed hyps=1)  later: [10, 14, 21, 16, 8]
+[survey] f=15924 formation 30/0@18: player at (0xb340, 0x6a40), center side (-2 dots from the center; + = opposite to the formation), last 60 frames {'at': 20, 'dodge': 6, 'toward': 32}
+[perfect] f=15924 formation 30/0@18: start 43 dots from the waiting position (prepared for 30/0@18, last mode wait for 145 frames)
+[perfect] formation 30/0@18: start plan (act, 速さ 20 の手順を時間を 20/18 倍にして使う: 人のプレイから（human）: パーフェクト（1P）: 事前の撃ち込み なし、泡を外した 5 匹目・1 匹目、5 匹目を 80 F に倒して起爆、撃った数 9)
+[seq] 1P #31: 10/0[F]  (predicted: sure hit)
+[seq]    next 1P: dir=1 warn=0% [14:100%] (seed hyps=1)  later: [21, 16, 8, 13, 28]
+[perfect] formation 30/0@18: t=58 zako nearby, but the plan is predicted safe: continue
+[perfect] formation 30/0@18: t=93 attack (slot 10) launching at t=113 would come 6 dots near the plan (after shifting: 35 dots): shift L for 20 frames, then back to the plan
+[perfect] formation 30/0@18: t=113 back to the plan
+[survey] {"id": 396, "time": "2026-12-27 22:26:32", "frame": 15924, "sc": 30, "dir": 0, "speed": 18, "x": 45888, "y": 27200, "side": "center", "off": -2, "near": {"at": 20, "dodge": 6, "toward": 32}, "window": {"plan": 33, "toward": 61, "dodge": 39, "at": 25}, "last": "toward", "key": "30/0@18", "gx": 46080, "gy": 32768, "gside": "center", "goff": 0, "dist": 43, "prepared": "30/0@18", "picked": false, "slow": false, "outcome": "perfect", "why": "formation over at t=127: 11 of 12 by explosion, after 1 dodges"}
+[perfect] formation 30/0@18: PERFECT (formation over at t=127: 11 of 12 by explosion, after 1 dodges)  [1/1]
+[perfect] f=16104 next formation 27/1@16 (100%): go to waiting position [now 57 dots away, own zako 0] (0xa1c0, 0x7580)
+[seq] 2P #30: 27/1[P]  (predicted: sure hit)
+[seq]    next 2P: dir=0 warn=0% [10:100%] (seed hyps=1)  later: [14, 21, 16, 8, 13]
+[survey] f=16146 formation 27/1@16: player at (0xa300, 0x7300), opp side (+34 dots from the center; + = opposite to the formation), last 60 frames {'plan': 9, 'toward': 18, 'dodge': 3}
+[perfect] f=16146 formation 27/1@16: start 5 dots from the waiting position (prepared for 27/1@16, last mode wait for 42 frames)
+[perfect] formation 27/1@16: start plan (act, 人のプレイから（human）: パーフェクト（1P）: 事前の撃ち込み なし、泡を外した なし、1 匹目を 75 F に倒して起爆、撃った数 3)
+[perfect] formation 27/1@16: t=2 a chain or blast left on the field is taking this formation before the detonation; the plan would end with not over, hit: shoot just one zako instead (chase a zako; perfect predicted, 11 of 12 by explosion)
+[perfect] formation 27/1@16: t=9 danger nearby, but the plan is predicted safe: continue
+[seq] 1P #32: 14/1[FP]  (predicted: sure hit)
+[seq]    next 1P: dir=0 warn=0% [21:100%] (seed hyps=1)  later: [16, 8, 13, 28, 24]
+[perfect] formation 27/1@16: t=90 attack (slot 9) launching at t=100 would come 4 dots near the plan (after shifting: 27 dots): shift UL for 10 frames, then back to the plan
+[survey] {"id": 397, "time": "2026-12-27 22:26:35", "frame": 16146, "sc": 27, "dir": 1, "speed": 16, "x": 41728, "y": 29440, "side": "opp", "off": 34, "near": {"plan": 9, "toward": 18, "dodge": 3}, "window": {"plan": 90, "toward": 18, "dodge": 3}, "last": "toward", "key": "27/1@16", "gx": 41408, "gy": 30080, "gside": "opp", "goff": 36, "dist": 5, "prepared": "27/1@16", "picked": false, "slow": false, "outcome": "fail", "why": "perfect impossible at t=91: the chain stopped 46 frames ago with 3 zako left, back to normal play, after 1 dodges"}
+[perfect] formation 27/1@16: no perfect (perfect impossible at t=91: the chain stopped 46 frames ago with 3 zako left, back to normal play, after 1 dodges)  [0/1]
+[perfect] f=16326 next formation 10/0@17 (100%): go to waiting position [now 15 dots away, own zako 3] (0xa200, 0x6000)
+[boss] f16326: the boss (health 21) is coming in at (0xb400,0x9000): go under it first
+[clear] f16340: formation 27: clear the 2 zako left (12 came, 8 by explosion, 2 lost outside the chain); first target slot 28 at X 0x9c00, hit in 7 frames, formation over in ~24 frames (2 by the chain)
+[clear] f16358: formation over 9 frames after starting to clear
+[seq] 2P #31: 10/0  (predicted: sure hit)
+[seq]    next 2P: dir=1 warn=0% [14:100%] (seed hyps=1)  later: [21, 16, 8, 13, 28]
+[survey] f=16400 formation 10/0@17: player at (0xb480, 0x7800), center side (+1 dots from the center; + = opposite to the formation), last 60 frames {'over:boss': 30}
+[perfect] formation 10/0@17: a reaper (slot 1) would reach the player at t=50 along the plan's path (the formation ends at t=123) — do not start the plan, stay safe instead
+[survey] {"id": 398, "time": "2026-12-27 22:26:40", "frame": 16400, "sc": 10, "dir": 0, "speed": 17, "x": 46208, "y": 30720, "side": "center", "off": 1, "near": {"over:boss": 30}, "window": {"plan": 53, "over:boss": 37}, "last": "over:boss", "outcome": "skip", "why": "reaper: a reaper (slot 1) would reach the player at t=50 along the plan's path (the formation ends at t=123)"}
+[perfect] f=16400 next formation 14/1@17 (100%): go to waiting position [now 47 dots away, own zako 0] (0xbfc0, 0x8fc0)
+[boss] f16402: the boss (health 21) can be hit now: fire every other step (went under it from f16326)
+[clear] f16410: formation 10: clear the 10 zako left (10 came, 0 by explosion, 0 lost outside the chain); first target slot 27 at X 0x9830, hit in 92 frames, formation over in ~404 frames (1 by the chain)
+[boss] f16476: boss mode over after 150 frames (74 since it could be hit): destroyed
+[seq] 1P #33: 21/0  (predicted: sure hit)
+[seq]    next 1P: dir=1 warn=0% [16:100%] (seed hyps=1)  later: [8, 13, 28, 24, 18]
+[clear] f16757: formation over 183 frames after starting to clear
+[seq] 2P #32: 14/1[P]  (predicted: sure hit)
+[seq]    next 2P: dir=0 warn=0% [21:100%] (seed hyps=1)  later: [16, 8, 13, 28, 24]
+[survey] f=16799 formation 14/1@17: player at (0xbc00, 0x7e40), same side (-16 dots from the center; + = opposite to the formation), last 60 frames {'dodge': 12, 'toward': 18}
+[perfect] f=16799 formation 14/1@17: start 35 dots from the waiting position (prepared for 14/1@17, last mode wait for 399 frames)
+[perfect] formation 14/1@17: start plan (act, 左右反転: 人のプレイから（human）: パーフェクト（1P）: 事前の撃ち込み 2 匹目に 1、泡を外した なし、1 匹目を 143 F に倒して起爆、撃った数 3)
+[perfect] formation 14/1@17: t=2 danger nearby, but the plan is predicted safe: continue
+[perfect] formation 14/1@17: t=12 attack (slot 4) launching at t=32 would come 1 dots near the plan (after shifting: 50 dots): shift L for 20 frames, then back to the plan
+[perfect] formation 14/1@17: t=32 going back to the plan now would be hit, and waiting does not help: go back
+[perfect] formation 14/1@17: t=32 back to the plan
+[perfect] formation 14/1@17: t=33 attack (slot 5) launching at t=43 will come 6 dots near the plan; no shift helps
+[perfect] formation 14/1@17: t=35 attack (slot 10) launching at t=61 will come 9 dots near the plan; every shift that helps would touch a zako (2 tried)
+[perfect] formation 14/1@17: t=36 dodge D for 20 frames, then back to the plan
+[survey] {"id": 399, "time": "2026-12-27 22:26:46", "frame": 16799, "sc": 14, "dir": 1, "speed": 17, "x": 48128, "y": 32320, "side": "same", "off": -16, "near": {"dodge": 12, "toward": 18}, "window": {"toward": 29, "dodge": 63}, "last": "toward", "key": "14/1@17", "gx": 49088, "gy": 36800, "gside": "same", "goff": -24, "dist": 35, "prepared": "14/1@17", "picked": false, "slow": false, "outcome": "fail", "why": "boss lure: gave up the perfect to send a boss attack, after 2 dodges"}
+[perfect] formation 14/1@17: no perfect (boss lure: gave up the perfect to send a boss attack, after 2 dodges)  [0/1]
+[boss-lure] f16898: 3 reverse attacks (+3 normal attacks in the 1P chain): go to (0xc3c0,0x88ed), shoot from 1 frames later: a boss attack is predicted 119 frames later (16 hits), gave up the perfect of 14/1@17
+[seq] 1P #34: 16/1  (predicted: sure hit)
+[seq]    next 1P: dir=0 warn=0% [8:100%] (seed hyps=1)  later: [13, 28, 24, 18, 21]
+[seq] 2P #33: 21/0[P]  (predicted: sure hit)
+[seq]    next 2P: dir=1 warn=100% [16:100%] (seed hyps=1)  later: [8, 13, 28, 24, 18]
+[survey] f=17099 formation 21/0@17: player at (0xc600, 0x85c0), opp side (+36 dots from the center; + = opposite to the formation), last 60 frames {'boss-lure': 30}
+[perfect] formation 21/0: luring reverse attacks into blasts for a boss attack (skip)
+[survey] {"id": 400, "time": "2026-12-27 22:26:51", "frame": 17099, "sc": 21, "dir": 0, "speed": 17, "x": 50688, "y": 34240, "side": "opp", "off": 36, "near": {"boss-lure": 30}, "window": {"boss-lure": 91}, "last": "boss-lure", "outcome": "skip", "why": "charge"}
+[boss-lure] f17132: boss attack sent (3 reverse attacks broken by blasts, 16 hits)
+[perfect] f=17132 next formation 21/0@17 (100%): go to waiting position [now 43 dots away, own zako 8] (0xbd00, 0x7000)
+[clear] f17132: formation 21: clear the 8 zako left (8 came, 0 by explosion, 0 lost outside the chain); first target slot 18 at X 0x9c00 (cannot reach it in time yet)
+[seq] 1P #35: 8/0  (predicted: sure hit)
+[seq]    next 1P: dir=1 warn=0% [13:100%] (seed hyps=1)  later: [28, 24, 18, 21, 27]
+[boss-charge] f17238: our boss will attack (stage 13) in 41 frames
+[boss-charge] f17238: not used for this attack (stage 13): the extra attacks would arrive 202 frames into it, it lasts 96
+[seq] 1P #36: 13/1  (predicted: sure hit)
+[seq]    next 1P: dir=0 warn=0% [28:100%] (seed hyps=1)  later: [24, 18, 21, 27, 14]
+[clear] f17562: formation over 231 frames after starting to clear
+[orb-charge] f17582: formation 16: an orb comes (orb-marked zako #3) — hold a level-1 charge after the plan's last shot / in normal play
+[seq] 2P #34: 16/1[W]  (predicted: sure hit)
+[seq]    next 2P: dir=0 warn=0% [8:100%] (seed hyps=1)  later: [13, 28, 24, 18, 21]
+[perfect] f=17703 next formation 16/1@17 (100%): go to waiting position [now 62 dots away, own zako 0] (0xb100, 0x8480)
+[survey] f=17704 formation 16/1@17: player at (0xbd40, 0x6540), same side (-19 dots from the center; + = opposite to the formation), last 60 frames {'toward': 27, 'dodge': 33}
+[perfect] formation 16/1: the player was on the same side as the formation's direction (X 0xbd40) — the yellow zako follow the player, so give up the perfect
+[survey] {"id": 401, "time": "2026-12-27 22:27:02", "frame": 17704, "sc": 16, "dir": 1, "speed": 17, "x": 48448, "y": 25920, "side": "same", "off": -19, "near": {"toward": 27, "dodge": 33}, "window": {"toward": 94, "dodge": 79}, "last": "dodge", "outcome": "skip", "why": "side rule"}
+[perfect] f=17704 next formation 8/0@17 (100%): go to waiting position [now 72 dots away, own zako 0] (0xc740, 0x8980)
+[clear] f17710: formation 16: clear the 4 zako left (4 came, 0 by explosion, 0 lost outside the chain); first target slot 21 at X 0xc000 (cannot reach it in time yet)
+[seq] 1P #37: 28/0  (predicted: sure hit)
+[seq]    next 1P: dir=1 warn=100% [24:100%] (seed hyps=1)  later: [18, 21, 27, 14, 22]
+[clear] f17759: aim at slot 21 at X 0xb61a: its chain also takes the orb (the fever starts)
+[orb-charge] f17760: release (gauge 0x06e8): zako clearing aims at a zako whose chain takes the orb
+[orb-charge] f17899: the orb was destroyed (the fever starts)
+[perfect] f=17899 next formation 8/0@20 (100%): go to waiting position [now 27 dots away, own zako 3] (0xb100, 0x6b80)
+[clear] f17978: formation over 166 frames after starting to clear
+[seq] 2P #35: 8/0[F]  (predicted: sure hit)
+[seq]    next 2P: dir=1 warn=0% [13:100%] (seed hyps=1)  later: [28, 24, 18, 21, 27]
+[survey] f=18001 formation 8/0@20: player at (0xb340, 0x6900), center side (-2 dots from the center; + = opposite to the formation), last 60 frames {'dodge': 20, 'toward': 17, 'at': 4}
+[perfect] f=18001 formation 8/0@20: start 5 dots from the waiting position (prepared for 8/0@20, last mode wait for 102 frames)
+[perfect] formation 8/0@20: start plan (act, 体力がそろう編隊用（own#0+2: 同じキーの手順 own・近い速さ near・もう一方の向きの左右反転 mir、x は時間の倍率、末尾は遅らせたフレーム数、2026-12-04）: キャラクター 5 の人の記録から: 左右反転: 人のプレイから（human）: パーフェクト（1P）: 事前の撃ち込み 5 匹目に 1、泡を外した なし、2 匹目を 51 F に倒して起爆、撃った数 4)
+[perfect] formation 8/0@20: t=59 danger nearby, but the plan is predicted safe: continue
+[survey] {"id": 402, "time": "2026-12-27 22:27:07", "frame": 18001, "sc": 8, "dir": 0, "speed": 20, "x": 45888, "y": 26880, "side": "center", "off": -2, "near": {"dodge": 20, "toward": 17, "at": 4}, "window": {"dodge": 91, "toward": 17, "at": 4}, "last": "dodge", "key": "8/0@20", "gx": 45312, "gy": 27520, "gside": "same", "goff": -6, "dist": 5, "prepared": "8/0@20", "picked": false, "slow": false, "outcome": "perfect", "why": "formation over at t=67: 6 of 7 by explosion"}
+[perfect] formation 8/0@20: PERFECT (formation over at t=67: 6 of 7 by explosion)  [1/2]
+[perfect] f=18074 next formation 13/1@20 (100%): go to waiting position [now 21 dots away, own zako 0] (0xba20, 0x7300)
+[seq] 2P #36: 13/1[FP]  (predicted: sure hit)
+[seq]    next 2P: dir=0 warn=0% [28:100%] (seed hyps=1)  later: [24, 18, 21, 27, 14]
+[survey] f=18097 formation 13/1@20: player at (0xbac0, 0x7300), same side (-14 dots from the center; + = opposite to the formation), last 60 frames {'plan': 32, 'toward': 21}
+[perfect] formation 13/1@20: fever (timer 534): the bubble zako come as normal zako: plans checked in fever (chars_fever)
+[perfect] f=18097 formation 13/1@20: start 1 dots from the waiting position (prepared for 13/1@20, last mode wait for 23 frames)
+[perfect] formation 13/1@20: start plan (act, 左右反転: 人のプレイから（human）: パーフェクト（1P）: 事前の撃ち込み 2 匹目に 1・3 匹目に 1、泡を外した 6 匹目・7 匹目、1 匹目を 62 F に倒して起爆、撃った数 4（起爆が ±数フレームずれても成功する幅 11 フレーム）)
+[seq] 1P #38: 24/1[WP]  (predicted: sure hit)
+[seq]    next 1P: dir=0 warn=0% [18:100%] (seed hyps=1)  later: [21, 27, 14, 22, 19]
+[survey] {"id": 403, "time": "2026-12-27 22:27:08", "frame": 18097, "sc": 13, "dir": 1, "speed": 20, "x": 47808, "y": 29440, "side": "same", "off": -14, "near": {"plan": 32, "toward": 21}, "window": {"dodge": 41, "toward": 38, "at": 4, "plan": 66}, "last": "toward", "key": "13/1@20", "gx": 47648, "gy": 29440, "gside": "same", "goff": -13, "dist": 1, "prepared": "13/1@20", "picked": false, "slow": false, "outcome": "perfect", "why": "formation over at t=116: 11 of 12 by explosion"}
+[perfect] formation 13/1@20: PERFECT (formation over at t=116: 11 of 12 by explosion)  [1/1]
+[perfect] f=18267 next formation 28/0@17 (100%): go to waiting position [now 84 dots away, own zako 0] (0xb500, 0x9200)
+[seq] 2P #37: 28/0[FP]  (predicted: sure hit)
+[seq]    next 2P: dir=1 warn=0% [24:100%] (seed hyps=1)  later: [18, 21, 27, 14, 22]
+[survey] f=18356 formation 28/0@17: player at (0xb480, 0x8200), center side (+1 dots from the center; + = opposite to the formation), last 60 frames {'dodge': 2, 'toward': 39}
+[perfect] formation 28/0@17: fever (timer 397): the bubble zako come as normal zako: plans checked in fever (chars_fever)
+[perfect] f=18356 formation 28/0@17: start 32 dots from the waiting position (prepared for 28/0@17, last mode wait for 89 frames)
+[perfect] formation 28/0@17: start plan (act, 速さ 20 の手順を時間を 20/17 倍にして使う: 人のプレイから（human）: パーフェクト（1P）: 事前の撃ち込み なし、泡を外した 2 匹目、1 匹目を 64 F に倒して起爆、撃った数 4)
+[perfect] formation 28/0@17: t=12 attack (slot 4) launching at t=32 would come 15 dots near the plan (after shifting: 66 dots): shift UL for 20 frames, then back to the plan
+[survey] {"id": 404, "time": "2026-12-27 22:27:13", "frame": 18356, "sc": 28, "dir": 0, "speed": 17, "x": 46208, "y": 33280, "side": "center", "off": 1, "near": {"dodge": 2, "toward": 39}, "window": {"plan": 45, "toward": 52, "dodge": 4}, "last": "toward", "key": "28/0@17", "gx": 46336, "gy": 37376, "gside": "center", "goff": 2, "dist": 32, "prepared": "28/0@17", "picked": false, "slow": false, "outcome": "fail", "why": "boss lure: gave up the perfect to send a boss attack, after 1 dodges"}
+[perfect] formation 28/0@17: no perfect (boss lure: gave up the perfect to send a boss attack, after 1 dodges)  [0/1]
+[boss-lure] f18400: 5 reverse attacks (+6 normal attacks in the 1P chain): go to (0xb842,0x509b), shoot from 21 frames later: a boss attack is predicted 108 frames later (21 hits), gave up the perfect of 28/0@17
+[seq] 1P #39: 18/0[FP]  (predicted: sure hit)
+[seq]    next 1P: dir=1 warn=0% [21:100%] (seed hyps=1)  later: [27, 14, 22, 19, 29]
+[seq] 2P #38: 24/1[FP]  (predicted: sure hit)
+[seq]    next 2P: dir=0 warn=0% [18:100%] (seed hyps=1)  later: [21, 27, 14, 22, 19]
+[survey] f=18603 formation 24/1@18: player at (0xb5c0, 0x5000), center side (-4 dots from the center; + = opposite to the formation), last 60 frames {'boss-lure': 31}
+[perfect] formation 24/1: luring reverse attacks into blasts for a boss attack (skip)
+[survey] {"id": 405, "time": "2026-12-27 22:27:17", "frame": 18603, "sc": 24, "dir": 1, "speed": 18, "x": 46528, "y": 20480, "side": "center", "off": -4, "near": {"boss-lure": 31}, "window": {"boss-lure": 91}, "last": "boss-lure", "outcome": "skip", "why": "charge"}
+[boss-lure] f18621: boss attack sent (3 reverse attacks broken by blasts, 21 hits)
+[perfect] f=18621 next formation 24/1@18 (100%): go to waiting position [now 36 dots away, own zako 6] (0xb300, 0x6200)
+[clear] f18621: formation 24: clear the 6 zako left (6 came, 0 by explosion, 0 lost outside the chain); first target slot 19 at X 0xc020, hit in 30 frames, formation over in ~56 frames (6 by the chain)
+[seq] 1P #40: 21/1[F]  (predicted: sure hit)
+[seq]    next 1P: dir=0 warn=0% [27:100%] (seed hyps=1)  later: [14, 22, 19, 29, 9]
+[boss-charge] f18734: our boss will attack (stage 11) in 222 frames
+[center] f18814: head for the reaper's turning-circle center (0xc57f,0x756b)
+[clear] f18858: formation over 118 frames after starting to clear
+[boss-charge] f18892: not used for this attack (stage 11): the extra attacks would arrive 110 frames into it, it lasts 89; blocked by another charge
+[seq] 2P #39: 18/0[FP]  (predicted: sure hit)
+[seq]    next 2P: dir=1 warn=0% [21:100%] (seed hyps=1)  later: [27, 14, 22, 19, 29]
+[perfect] f=18900 next formation 18/0@18 (100%): go to waiting position [now 25 dots away, own zako 0] (0xb240, 0x6e00)
+[survey] f=18902 formation 18/0@18: player at (0xb200, 0x62c0), center side (-4 dots from the center; + = opposite to the formation), last 60 frames {'toward': 18, 'dodge': 11}
+[perfect] formation 18/0@18: fever (timer 118): the bubble zako come as normal zako: plans checked in fever (chars_fever)
+[perfect] f=18902 formation 18/0@18: start 22 dots from the waiting position (prepared for 18/0@18, last mode wait for 2 frames)
+[perfect] formation 18/0@18: start plan (act, キャラクター 5 の人の記録から: 左右反転: 人のプレイから（human）: パーフェクト（1P）: 事前の撃ち込み 2 匹目に 1、泡を外した 3 匹目・8 匹目、5 匹目を 76 F に倒して起爆、撃った数 5)
+[perfect] formation 18/0@18: t=2 a chain or blast left on the field is taking this formation before the detonation; the plan would end with 12 of 12 by explosion: shoot just one zako instead (chase a zako; perfect predicted, 11 of 12 by explosion)
+[seq] 1P #41: 27/0[F]  (predicted: sure hit)
+[seq]    next 1P: dir=1 warn=0% [14:100%] (seed hyps=1)  later: [22, 19, 29, 9, 8]
+[survey] {"id": 406, "time": "2026-12-27 22:27:22", "frame": 18902, "sc": 18, "dir": 0, "speed": 18, "x": 45568, "y": 25280, "side": "center", "off": -4, "near": {"toward": 18, "dodge": 11}, "window": {"dodge": 63, "toward": 26}, "last": "toward", "key": "18/0@18", "gx": 45632, "gy": 28160, "gside": "center", "goff": -4, "dist": 22, "prepared": "18/0@18", "picked": false, "slow": false, "outcome": "fail", "why": "perfect impossible at t=122: the chain stopped 57 frames ago with 3 zako left, back to normal play"}
+[perfect] formation 18/0@18: no perfect (perfect impossible at t=122: the chain stopped 57 frames ago with 3 zako left, back to normal play)  [0/3]
+[perfect] f=19124 next formation 21/1@15 (100%): go to waiting position [now 74 dots away, own zako 3] (0xa700, 0x6500)
+[center] f19136: head for the reaper's turning-circle center (0xb0aa,0xa000)
+[clear] f19140: formation 18: clear the 3 zako left (12 came, 8 by explosion, 1 lost outside the chain); first target slot 19 at X 0xcc00, hit in 6 frames, formation over in ~600 frames (1 by the chain)
+[clear] f19178: formation over 19 frames after starting to clear
+[seq] 2P #40: 21/1[P]  (predicted: sure hit)
+[seq]    next 2P: dir=0 warn=100% [27:100%] (seed hyps=1)  later: [14, 22, 19, 29, 9]
+[survey] f=19220 formation 21/1@15: player at (0xb0c0, 0x76c0), opp side (+6 dots from the center; + = opposite to the formation), last 60 frames {'dodge': 21, 'toward': 9}
+[perfect] formation 21/1@15: a reaper (slot 1) would reach the player at t=74 along the plan's path (the formation ends at t=209) — do not start the plan, stay safe instead
+[survey] {"id": 407, "time": "2026-12-27 22:27:27", "frame": 19220, "sc": 21, "dir": 1, "speed": 15, "x": 45248, "y": 30400, "side": "opp", "off": 6, "near": {"dodge": 21, "toward": 9}, "window": {"plan": 47, "dodge": 39, "toward": 9}, "last": "dodge", "outcome": "skip", "why": "reaper: a reaper (slot 1) would reach the player at t=74 along the plan's path (the formation ends at t=209)"}
+[perfect] f=19220 next formation 27/0@15 (100%): go to waiting position [now 6 dots away, own zako 0] (0xb400, 0x7380)
+[clear] f19241: formation 21: clear the 8 zako left (8 came, 0 by explosion, 0 lost outside the chain); first target slot 18 at X 0xcc00 (cannot reach it in time yet)
+[center] f19272: head for the reaper's turning-circle center (0xbf57,0x8de7)
+[seq] 1P #42: 14/1[F]  (predicted: sure hit)
+[seq]    next 1P: dir=0 warn=0% [22:100%] (seed hyps=1)  later: [19, 29, 9, 8, 15]
+[center] f19446: head for the reaper's turning-circle center (0xbf4b,0x8c8b)
+[seq] 1P #43: 22/0  (predicted: sure hit)
+[seq]    next 1P: dir=1 warn=0% [19:100%] (seed hyps=1)  later: [29, 9, 8, 15, 16]
+[clear] f19659: formation over 210 frames after starting to clear
+[orb-charge] f19699: formation 27: an orb comes (orb-marked zako #2) — hold a level-1 charge after the plan's last shot / in normal play
+[center] f19703: head for the reaper's turning-circle center (0xbf81,0x8c9a)
+[center] f19743: head for the reaper's turning-circle center (0xbf81,0x8c9a)
+[seq] 2P #41: 27/0[W]  (predicted: sure hit)
+[seq]    next 2P: dir=1 warn=0% [14:100%] (seed hyps=1)  later: [22, 19, 29, 9, 8]
+[survey] f=19937 formation 27/0@15: player at (0xbfc0, 0x7d00), opp side (+23 dots from the center; + = opposite to the formation), last 60 frames {'dodge': 18, 'toward': 12}
+[perfect] formation 27/0@15: a reaper (slot 1) would reach the player at t=129 along the plan's path (the formation ends at t=118) — do not start the plan, stay safe instead
+[survey] {"id": 408, "time": "2026-12-27 22:27:39", "frame": 19937, "sc": 27, "dir": 0, "speed": 15, "x": 49088, "y": 32000, "side": "opp", "off": 23, "near": {"dodge": 18, "toward": 12}, "window": {"dodge": 80, "toward": 12}, "last": "dodge", "outcome": "skip", "why": "reaper: a reaper (slot 1) would reach the player at t=129 along the plan's path (the formation ends at t=118)"}
+[perfect] f=19937 next formation 14/1@15 (100%): go to waiting position [now 52 dots away, own zako 4] (0xae00, 0x6300)
+[clear] f19937: formation 27: clear the 4 zako left (4 came, 0 by explosion, 0 lost outside the chain); first target slot 20 at X 0x9c00, hit in 42 frames, formation over in ~64 frames (4 by the chain)
+[seq] 1P #44: 19/1  (predicted: sure hit)
+[seq]    next 1P: dir=0 warn=0% [29:100%] (seed hyps=1)  later: [9, 8, 15, 16, 23]
+[clear] f19949: aim at slot 20 at X 0x9c00: its chain also takes the orb (the fever starts)
+[orb-charge] f19951: release (gauge 0x016c): zako clearing aims at a zako whose chain takes the orb
+[orb-charge] f20153: the orb was destroyed (the fever starts)
+[perfect] f=20153 next formation 14/1@18 (100%): go to waiting position [now 75 dots away, own zako 6] (0xbfc0, 0x8fc0)
+[clear] f20219: formation over 151 frames after starting to clear
+[seq] 2P #42: 14/1[F]  (predicted: sure hit)
+[seq]    next 2P: dir=0 warn=0% [22:100%] (seed hyps=1)  later: [19, 29, 9, 8, 15]
+[survey] f=20261 formation 14/1@18: player at (0xad00, 0x6e00), opp side (+14 dots from the center; + = opposite to the formation), last 60 frames {'toward': 15, 'dodge': 15}
+[perfect] f=20261 formation 14/1@18: start 67 dots from the waiting position (prepared for 14/1@18, last mode wait for 108 frames)
+[perfect] formation 14/1@18: start plan (act, 速さ 17 の手順を時間を 17/18 倍にして使う: 左右反転: 人のプレイから（human）: パーフェクト（1P）: 事前の撃ち込み 2 匹目に 1、泡を外した なし、1 匹目を 143 F に倒して起爆、撃った数 3)
+[perfect] formation 14/1@18: t=4 danger nearby, but the plan is predicted safe: continue
+[survey] {"id": 409, "time": "2026-12-27 22:27:45", "frame": 20261, "sc": 14, "dir": 1, "speed": 18, "x": 44288, "y": 28160, "side": "opp", "off": 14, "near": {"toward": 15, "dodge": 15}, "window": {"dodge": 31, "toward": 68, "at": 1}, "last": "dodge", "key": "14/1@18", "gx": 49088, "gy": 36800, "gside": "same", "goff": -24, "dist": 67, "prepared": "14/1@18", "picked": false, "slow": false, "outcome": "fail", "why": "boss lure: gave up the perfect to send a boss attack"}
+[perfect] formation 14/1@18: no perfect (boss lure: gave up the perfect to send a boss attack)  [0/1]
+[boss-lure] f20331: 1 reverse attacks (+7 normal attacks in the 1P chain): go to (0xb4b1,0x78a7), shoot from 3 frames later: a boss attack is predicted 103 frames later (15 hits), gave up the perfect of 14/1@18
+[boss-lure] f20367: the boss attack is not predicted any more: back to the usual play
+[perfect] f=20367 next formation 22/0@18 (100%): go to waiting position [now 57 dots away, own zako 7] (0x9c00, 0x5f00)
+[clear] f20367: formation 14: clear the 7 zako left (7 came, 0 by explosion, 0 lost outside the chain); first target slot 18 at X 0xad55, hit in 25 frames, formation over in ~202 frames (5 by the chain)
+[seq] 1P #45: 29/0  (predicted: sure hit)
+[seq]    next 1P: dir=1 warn=0% [9:100%] (seed hyps=1)  later: [8, 15, 16, 23, 25]
+[boss-lure] f20386: 3 reverse attacks (+5 normal attacks in the 1P chain): go to (0xc57e,0x7709), shoot from 8 frames later: a boss attack is predicted 63 frames later (11 hits)
+[boss-lure] f20498: boss attack sent (3 reverse attacks broken by blasts, 11 hits)
+[perfect] f=20498 next formation 22/0@19 (100%): go to waiting position [now 76 dots away, own zako 0] (0x9c00, 0x5f00)
+[clear] f20498: formation over 74 frames after starting to clear
+[seq] 2P #43: 22/0[FP]  (predicted: sure hit)
+[seq]    next 2P: dir=1 warn=0% [19:100%] (seed hyps=1)  later: [29, 9, 8, 15, 16]
+[survey] f=20504 formation 22/0@19: player at (0xc240, 0x7440), opp side (+28 dots from the center; + = opposite to the formation), last 60 frames {'boss-lure': 29, 'dodge': 3}
+[perfect] formation 22/0@19: a reaper (slot 1) would reach the player at t=90 along the plan's path (the formation ends at t=141) — do not start the plan, stay safe instead
+[survey] {"id": 410, "time": "2026-12-27 22:27:49", "frame": 20504, "sc": 22, "dir": 0, "speed": 19, "x": 49728, "y": 29760, "side": "opp", "off": 28, "near": {"boss-lure": 29, "dodge": 3}, "window": {"plan": 4, "boss-lure": 84, "toward": 8, "dodge": 7}, "last": "dodge", "outcome": "skip", "why": "reaper: a reaper (slot 1) would reach the player at t=90 along the plan's path (the formation ends at t=141)"}
+[perfect] f=20504 next formation 19/1@19 (100%): go to waiting position [now 60 dots away, own zako 4] (0xa400, 0x5800)
+[clear] f20504: formation 22: clear the 4 zako left (4 came, 0 by explosion, 0 lost outside the chain); first target slot 20 at X 0xb800, hit in 19 frames, formation over in ~600 frames (2 by the chain)
+[center] f20504: head for the reaper's turning-circle center (0xbc65,0xa000)
+[clear] f20540: formation over 18 frames after starting to clear
+[clear] f20594: formation 22: clear the 4 zako left (8 came, 4 by explosion, 0 lost outside the chain); first target slot 19 at X 0xb82d, hit in 24 frames, formation over in ~45 frames (4 by the chain)
+[boss-charge] f20610: our boss will attack (stage 11) in 222 frames
+[clear] f20688: formation over 48 frames after starting to clear
+[boss-charge] f20722: not used for this attack (stage 11): the extra attacks would arrive 110 frames into it, it lasts 89; blocked by another charge
+[clear] f20730: formation 22: clear the 4 zako left (12 came, 6 by explosion, 2 lost outside the chain); first target slot 22 at X 0xac92, hit in 25 frames, formation over in ~38 frames (4 by the chain)
+[clear] f20770: formation over 20 frames after starting to clear
+[seq] 1P #46: 9/1  (predicted: sure hit)
+[seq]    next 1P: dir=0 warn=100% [8:100%] (seed hyps=1)  later: [15, 16, 23, 25, 30]
+[seq] 2P #44: 19/1[F]  (predicted: sure hit)
+[seq]    next 2P: dir=0 warn=0% [29:100%] (seed hyps=1)  later: [9, 8, 15, 16, 23]
+[survey] f=20812 formation 19/1@19: player at (0xa6c0, 0x5f00), opp side (+26 dots from the center; + = opposite to the formation), last 60 frames {'toward': 29, 'dodge': 1}
+[perfect] formation 19/1@19: the player is on the opp side (+26 dots from the center): use the plan that succeeds 3/3 from that side (速さ 20 の手順をそのまま使う: 左右反転: 一旦広がった黄 4 匹が中央に戻) instead of the main plan (2/3)
+[perfect] f=20812 formation 19/1@19: start 38 dots from the waiting position (prepared for 19/1@19, last mode wait for 308 frames)
+[perfect] formation 19/1@19: start plan (act, 速さ 20 の手順をそのまま使う: 左右反転: 一旦広がった黄 4 匹が中央に戻るところで起爆: $AE00,$6800（ショットが届くよう高め）で待ち、90 フレーム目から 4 フレームおきに 2 発で黄（体力 2）を倒す（撃ち始め 58〜118 のどこでも成功）)
+[perfect] formation 19/1@19: t=6 danger nearby, but the plan is predicted safe: continue
+[perfect] formation 19/1@19: t=10 going back right after the dodge is not safe: wait 12 frames after it
+[perfect] formation 19/1@19: t=10 dodge UR for 20 frames, then back to the plan
+[perfect] formation 19/1@19: t=42 back to the plan (after waiting 12 frames)
+[perfect] formation 19/1@19: t=42 zako nearby, but the plan is predicted safe: continue
+[survey] {"id": 411, "time": "2026-12-27 22:27:54", "frame": 20812, "sc": 19, "dir": 1, "speed": 19, "x": 42688, "y": 24320, "side": "opp", "off": 26, "near": {"toward": 29, "dodge": 1}, "window": {"dodge": 25, "toward": 64, "at": 2}, "last": "toward", "key": "19/1@19", "gx": 47616, "gy": 26624, "gside": "same", "goff": -12, "dist": 38, "prepared": "19/1@19", "picked": true, "slow": false, "outcome": "fail", "why": "reaper check at t=96: a reaper (slot 1) would reach the player in 43 frames along the rest of the plan's path — gave up the perfect, back to normal play, after 1 dodges"}
+[perfect] formation 19/1@19: no perfect (reaper check at t=96: a reaper (slot 1) would reach the player in 43 frames along the rest of the plan's path — gave up the perfect, back to normal play, after 1 dodges)  [0/1]
+[perfect] f=20990 next formation 29/0@20 (100%): go to waiting position [now 42 dots away, own zako 11] (0xaf00, 0x7e00)
+[clear] f20990: formation 19: clear the 11 zako left (12 came, 0 by explosion, 1 lost outside the chain); first target slot 26 at X 0xbd4b, hit in 18 frames, formation over in ~39 frames (11 by the chain)
+[center] f21020: head for the reaper's turning-circle center (0x9fc5,0x7c65)
+[clear] f21064: formation over 37 frames after starting to clear
+[seq] 2P #45: 29/0[FP]  (predicted: sure hit)
+[seq]    next 2P: dir=1 warn=0% [9:100%] (seed hyps=1)  later: [8, 15, 16, 23, 25]
+[survey] f=21106 formation 29/0@20: player at (0xa6c0, 0x7d00), same side (-27 dots from the center; + = opposite to the formation), last 60 frames {'dodge': 24, 'toward': 6}
+[perfect] formation 29/0@20: a reaper (slot 1) would reach the player at t=101 along the plan's path (the formation ends at t=190) — do not start the plan, stay safe instead
+[survey] {"id": 412, "time": "2026-12-27 22:27:59", "frame": 21106, "sc": 29, "dir": 0, "speed": 20, "x": 42688, "y": 32000, "side": "same", "off": -27, "near": {"dodge": 24, "toward": 6}, "window": {"plan": 38, "dodge": 52, "toward": 6}, "last": "dodge", "outcome": "skip", "why": "reaper: a reaper (slot 1) would reach the player at t=101 along the plan's path (the formation ends at t=190)"}
+[perfect] f=21106 next formation 9/1@20 (100%): go to waiting position [now 90 dots away, own zako 0] (0xc400, 0x5000)
+[clear] f21114: formation 29: clear the 6 zako left (6 came, 0 by explosion, 0 lost outside the chain); first target slot 20 at X 0x984c, hit in 36 frames, formation over in ~197 frames (5 by the chain)
+[seq] 1P #47: 8/0[WP]  (predicted: sure hit)
+[seq]    next 1P: dir=1 warn=0% [15:100%] (seed hyps=1)  later: [16, 23, 25, 30, 20]
+[clear] f21240: formation over 63 frames after starting to clear
+[seq] 2P #46: 9/1[F]  (predicted: sure hit)
+[seq]    next 2P: dir=0 warn=0% [8:100%] (seed hyps=1)  later: [15, 16, 23, 25, 30]
+[survey] f=21282 formation 9/1@20: player at (0xaf80, 0x7080), opp side (+9 dots from the center; + = opposite to the formation), last 60 frames {'dodge': 20, 'toward': 10}
+[perfect] formation 9/1@20: the player is on the opp side (+9 dots from the center): use the plan that succeeds 3/3 from that side (待つ位置 [(0, '0xc400', '0x5000')]、3 発（当たるフレ) instead of the main plan (1/3)
+[perfect] formation 9/1@20: a reaper (slot 1) would reach the player at t=94 along the plan's path (the formation ends at t=87) — do not start the plan, stay safe instead
+[survey] {"id": 413, "time": "2026-12-27 22:28:02", "frame": 21282, "sc": 9, "dir": 1, "speed": 20, "x": 44928, "y": 28800, "side": "opp", "off": 9, "near": {"dodge": 20, "toward": 10}, "window": {"dodge": 80, "toward": 10}, "last": "toward", "outcome": "skip", "why": "reaper: a reaper (slot 1) would reach the player at t=94 along the plan's path (the formation ends at t=87)"}
+[perfect] f=21282 next formation 8/0@20 (100%): go to waiting position [now 10 dots away, own zako 4] (0xb100, 0x6b80)
+[clear] f21282: formation 9: clear the 4 zako left (4 came, 0 by explosion, 0 lost outside the chain); first target slot 19 at X 0xbfe9, hit in 23 frames, formation over in ~40 frames (4 by the chain)
+[center] f21363: head for the reaper's turning-circle center (0xa07b,0x7b05)
+[perfect] f=21405 next formation 8/0@17 (100%): go to waiting position [now 21 dots away, own zako 8] (0xa800, 0x7000)
+[seq] 1P #48: 15/1[F]  (predicted: sure hit)
+[seq]    next 1P: dir=0 warn=0% [16:100%] (seed hyps=1)  later: [23, 25, 30, 20, 10]
+[center] f21429: head for the reaper's turning-circle center (0x9fe1,0x7af6)
+[clear] f21595: formation over 172 frames after starting to clear
+[seq] 2P #47: 8/0  (predicted: sure hit)
+[seq]    next 2P: dir=1 warn=0% [15:100%] (seed hyps=1)  later: [16, 23, 25, 30, 20]
+[survey] f=21622 formation 8/0@17: player at (0xa580, 0x7a80), same side (-29 dots from the center; + = opposite to the formation), last 60 frames {'dodge': 38}
+[perfect] formation 8/0@17: a reaper (slot 1) would reach the player at t=24 along the plan's path (the formation ends at t=69) — do not start the plan, stay safe instead
+[survey] {"id": 414, "time": "2026-12-27 22:28:08", "frame": 21622, "sc": 8, "dir": 0, "speed": 17, "x": 42368, "y": 31360, "side": "same", "off": -29, "near": {"dodge": 38}, "window": {"dodge": 95, "toward": 4}, "last": "dodge", "outcome": "skip", "why": "reaper: a reaper (slot 1) would reach the player at t=24 along the plan's path (the formation ends at t=69)"}
+[perfect] f=21622 next formation 15/1@17 (100%): go to waiting position [now 11 dots away, own zako 3] (0xab00, 0x7e00)
+[clear] f21622: formation 8: clear the 3 zako left (3 came, 0 by explosion, 0 lost outside the chain); first target slot 19 at X 0xac00, hit in 18 frames, formation over in ~31 frames (3 by the chain)
+[clear] f21737: formation over 70 frames after starting to clear
+[seq] 2P #48: 15/1  (predicted: sure hit)
+[seq]    next 2P: dir=0 warn=0% [16:100%] (seed hyps=1)  later: [23, 25, 30, 20, 10]
+[seq] 1P #49: 16/0[F]  (predicted: sure hit)
+[seq]    next 1P: dir=1 warn=0% [23:100%] (seed hyps=1)  later: [25, 30, 20, 10, 31]
+[survey] f=21768 formation 15/1@17: player at (0xa940, 0x7a80), opp side (+21 dots from the center; + = opposite to the formation), last 60 frames {'dodge': 35}
+[perfect] formation 15/1@17: a reaper (slot 1) would reach the player at t=116 along the plan's path (the formation ends at t=148) — do not start the plan, stay safe instead
+[survey] {"id": 415, "time": "2026-12-27 22:28:10", "frame": 21768, "sc": 15, "dir": 1, "speed": 17, "x": 43328, "y": 31360, "side": "opp", "off": 21, "near": {"dodge": 35}, "window": {"dodge": 109, "toward": 7}, "last": "dodge", "outcome": "skip", "why": "reaper: a reaper (slot 1) would reach the player at t=116 along the plan's path (the formation ends at t=148)"}
+[perfect] f=21768 next formation 16/0@17 (100%): go to waiting position [now 27 dots away, own zako 4] (0xb700, 0x8480)
+[clear] f21768: formation 15: clear the 4 zako left (4 came, 0 by explosion, 0 lost outside the chain); first target slot 19 at X 0xc784, hit in 37 frames, formation over in ~74 frames (4 by the chain)
+[seq] 1P #50: 23/1[F]  (predicted: sure hit)
+[seq]    next 1P: dir=0 warn=0% [25:100%] (seed hyps=1)  later: [30, 20, 10, 31, 17]
+[clear] f22056: formation over 170 frames after starting to clear
+[seq] 2P #49: 16/0  (predicted: sure hit)
+[seq]    next 2P: dir=1 warn=0% [23:100%] (seed hyps=1)  later: [25, 30, 20, 10, 31]
+[survey] f=22093 formation 16/0@17: player at (0xb840, 0x7300), opp side (+8 dots from the center; + = opposite to the formation), last 60 frames {'toward': 10, 'dodge': 22}
+[perfect] f=22093 formation 16/0@17: start 35 dots from the waiting position (prepared for 16/0@17, last mode wait for 325 frames)
+[perfect] formation 16/0@17: start plan (act, 人のプレイから（human）: パーフェクト（1P）: 事前の撃ち込み なし、泡を外した なし、3 匹目を 35 F に倒して起爆、撃った数 2)
+[perfect] formation 16/0@17: t=1 danger nearby, but the plan is predicted safe: continue
+[perfect] formation 16/0@17: t=5 going back right after the dodge is not safe: wait 12 frames after it
+[perfect] formation 16/0@17: t=5 dodge D for 10 frames, then back to the plan
+[perfect] formation 16/0@17: t=27 back to the plan (after waiting 12 frames)
+[survey] {"id": 416, "time": "2026-12-27 22:28:16", "frame": 22093, "sc": 16, "dir": 0, "speed": 17, "x": 47168, "y": 29440, "side": "opp", "off": 8, "near": {"toward": 10, "dodge": 22}, "window": {"toward": 61, "dodge": 40}, "last": "dodge", "key": "16/0@17", "gx": 46272, "gy": 33920, "gside": "center", "goff": 1, "dist": 35, "prepared": "16/0@17", "picked": false, "slow": false, "outcome": "fail", "why": "plan check after a dodge at t=27: it would not detonate any more (hit at t=61), back to normal play, after 1 dodges"}
+[perfect] formation 16/0@17: no perfect (plan check after a dodge at t=27: it would not detonate any more (hit at t=61), back to normal play, after 1 dodges)  [0/1]
+[perfect] f=22137 next formation 23/1@17 (100%): go to waiting position [now 38 dots away, own zako 12] (0xa200, 0x8000)
+[clear] f22137: formation 16: clear the 12 zako left (12 came, 0 by explosion, 0 lost outside the chain); first target slot 20 at X 0xb23a, hit in 12 frames, formation over in ~600 frames (1 by the chain)
+[seq] 1P #51: 25/0[F]  (predicted: sure hit)
+[seq]    next 1P: dir=1 warn=0% [30:100%] (seed hyps=1)  later: [20, 10, 31, 17, 12]
+[center] f22200: head for the reaper's turning-circle center (0xa45c,0xa000)
+[center] f22260: head for the reaper's turning-circle center (0xbd1f,0x8583)
+[clear] f22332: formation over 99 frames after starting to clear
+[seq] 2P #50: 23/1  (predicted: sure hit)
+[seq]    next 2P: dir=0 warn=100% [25:100%] (seed hyps=1)  later: [30, 20, 10, 31, 17]
+[survey] f=22374 formation 23/1@17: player at (0xb5c0, 0x7e40), center side (-4 dots from the center; + = opposite to the formation), last 60 frames {'dodge': 25, 'toward': 5}
+[perfect] formation 23/1@17: a reaper (slot 1) would reach the player at t=79 along the plan's path (the formation ends at t=91) — do not start the plan, stay safe instead
+[survey] {"id": 417, "time": "2026-12-27 22:28:20", "frame": 22374, "sc": 23, "dir": 1, "speed": 17, "x": 46528, "y": 32320, "side": "center", "off": -4, "near": {"dodge": 25, "toward": 5}, "window": {"dodge": 79, "toward": 11}, "last": "dodge", "outcome": "skip", "why": "reaper: a reaper (slot 1) would reach the player at t=79 along the plan's path (the formation ends at t=91)"}
+[perfect] f=22374 next formation 25/0@17 (100%): go to waiting position [now 36 dots away, own zako 4] (0xbb00, 0x6c00)
+[clear] f22374: formation 23: clear the 4 zako left (4 came, 0 by explosion, 0 lost outside the chain); first target slot 20 at X 0xbd0b, hit in 20 frames, formation over in ~42 frames (4 by the chain)
+[seq] 1P #52: 30/1  (predicted: sure hit)
+[seq]    next 1P: dir=0 warn=0% [20:100%] (seed hyps=1)  later: [10, 31, 17, 12, 26]
+[boss] f22472: the boss (health 21) is coming in at (0xb400,0x9000): go under it first
+[clear] f22524: formation over 77 frames after starting to clear
+[boss] f22547: the boss (health 21) can be hit now: fire every other step (went under it from f22472)
+[orb-charge] f22561: formation 25: an orb comes (orb-marked zako #1) — hold a level-1 charge after the plan's last shot / in normal play
+[boss] f22671: boss mode over after 199 frames (124 since it could be hit): destroyed
+[seq] 1P #53: 20/0  (predicted: sure hit)
+[seq]    next 1P: dir=1 warn=0% [10:100%] (seed hyps=1)  later: [31, 17, 12, 26, 28]
+[center] f22760: head for the reaper's turning-circle center (0x9c59,0xa000)
+[perfect] f=22764 next formation 25/0@18 (100%): go to waiting position [now 16 dots away, own zako 0] (0xad50, 0x7030)
+[perfect] f=22766 next formation 25/0@16 (100%): go to waiting position [now 13 dots away, own zako 0] (0xbb00, 0x6c00)
+[seq] 2P #51: 25/0[W]  (predicted: sure hit)
+[seq]    next 2P: dir=1 warn=0% [30:100%] (seed hyps=1)  later: [20, 10, 31, 17, 12]
+[perfect] f=22788 next formation 25/0@17 (100%): go to waiting position [now 50 dots away, own zako 0] (0xbb00, 0x6c00)
+[survey] f=22789 formation 25/0@17: player at (0xa080, 0x8200), same side (-39 dots from the center; + = opposite to the formation), last 60 frames {'dodge': 25, 'toward': 12}
+[perfect] formation 25/0@17: a reaper (slot 1) would reach the player at t=42 along the plan's path (the formation ends at t=89) — do not start the plan, stay safe instead
+[survey] {"id": 418, "time": "2026-12-27 22:28:27", "frame": 22789, "sc": 25, "dir": 0, "speed": 17, "x": 41088, "y": 33280, "side": "same", "off": -39, "near": {"dodge": 25, "toward": 12}, "window": {"over:boss": 31, "over:lure": 1, "toward": 27, "dodge": 38}, "last": "dodge", "outcome": "skip", "why": "reaper: a reaper (slot 1) would reach the player at t=42 along the plan's path (the formation ends at t=89)"}
+[perfect] f=22789 next formation 30/1@16 (100%): go to waiting position [now 75 dots away, own zako 4] (0xc600, 0x8000)
+[clear] f22789: formation 25: clear the 4 zako left (4 came, 0 by explosion, 0 lost outside the chain); first target slot 20 at X 0x9900, hit in 39 frames, formation over in ~65 frames (4 by the chain)
+[clear] f22789: aim at slot 20 at X 0x9900: its chain also takes the orb (the fever starts)
+[orb-charge] f22791: release (gauge 0x0000): zako clearing aims at a zako whose chain takes the orb
+[center] f22813: head for the reaper's turning-circle center (0xb6d0,0x8f66)
+[center] f22884: head for the reaper's turning-circle center (0xb713,0x8fa1)
+[orb-charge] f22916: the orb was destroyed (the fever starts)
+[perfect] f=22916 next formation 30/1@19 (100%): go to waiting position [now 107 dots away, own zako 7] (0xb600, 0x5a00)
+[seq] 1P #54: 10/1  (predicted: sure hit)
+[seq]    next 1P: dir=0 warn=0% [31:100%] (seed hyps=1)  later: [17, 12, 26, 28, 14]
+[center] f23080: head for the reaper's turning-circle center (0xb6ee,0x8f8c)
+[clear] f23094: formation over 192 frames after starting to clear
+[seq] 2P #52: 30/1[F]  (predicted: sure hit)
+[seq]    next 2P: dir=0 warn=0% [20:100%] (seed hyps=1)  later: [10, 31, 17, 12, 26]
+[survey] f=23115 formation 30/1@19: player at (0xb700, 0x8fc0), same side (-6 dots from the center; + = opposite to the formation), last 60 frames {'dodge': 51, 'toward': 3}
+[perfect] formation 30/1@19: 1 reaper(s) on the field, but none reaches the player along the plan's path before the formation ends (t=128): start the plan
+[perfect] formation 30/1@19: fever (timer 373): the bubble zako come as normal zako: plans checked in fever (chars_fever)
+[perfect] f=23115 formation 30/1@19: start 107 dots from the waiting position (prepared for 30/1@19, last mode wait for 199 frames)
+[perfect] formation 30/1@19: start plan (act, 体力がそろう編隊用（own#0-2: 同じキーの手順 own・近い速さ near・もう一方の向きの左右反転 mir、x は時間の倍率、末尾は遅らせたフレーム数、2026-12-04）: 速さ 20 の手順を時間を 20/19 倍にして使う: 左右反転: 人のプレイから（human）: パーフェクト（1P）: 事前の撃ち込み なし、泡を外した 5 匹目・1 匹目、5 匹目を 80 F に倒して起爆、撃った数 9)
+[perfect] formation 30/1@19: t=1 danger nearby, but the plan is predicted safe: continue
+[perfect] formation 30/1@19: t=36 skip the shot at zako #5: the bubble is already off
+[perfect] formation 30/1@19: t=69 skip the shot at zako #5: already gone
+[perfect] formation 30/1@19: t=74 skip the shot at zako #5: already gone
+[perfect] formation 30/1@19: t=81 skip the shot at zako #5: already gone
+[survey] {"id": 419, "time": "2026-12-27 22:28:33", "frame": 23115, "sc": 30, "dir": 1, "speed": 19, "x": 46848, "y": 36800, "side": "same", "off": -6, "near": {"dodge": 51, "toward": 3}, "window": {"toward": 40, "dodge": 89}, "last": "dodge", "key": "30/1@19", "gx": 46592, "gy": 23040, "gside": "center", "goff": -4, "dist": 107, "prepared": "30/1@19", "picked": false, "slow": false, "outcome": "perfect", "why": "formation over at t=109: 11 of 12 by explosion"}
+[perfect] formation 30/1@19: PERFECT (formation over at t=109: 11 of 12 by explosion)  [1/1]
+[perfect] f=23297 next formation 20/0@19 (100%): go to waiting position [now 53 dots away, own zako 0] (0xba80, 0x75e0)
+[seq] 1P #55: 31/0  (predicted: sure hit)
+[seq]    next 1P: dir=1 warn=0% [17:100%] (seed hyps=1)  later: [12, 26, 28, 14, 22]
+[seq] 2P #53: 20/0[FP]  (predicted: sure hit)
+[seq]    next 2P: dir=1 warn=0% [10:100%] (seed hyps=1)  later: [31, 17, 12, 26, 28]
+[survey] f=23323 formation 20/0@19: player at (0xb980, 0x7580), opp side (+11 dots from the center; + = opposite to the formation), last 60 frames {'plan': 17, 'toward': 18, 'dodge': 3}
+[perfect] formation 20/0@19: fever (timer 243): the bubble zako come as normal zako: plans checked in fever (chars_fever)
+[perfect] f=23323 formation 20/0@19: start 2 dots from the waiting position (prepared for 20/0@19, last mode wait for 26 frames)
+[perfect] formation 20/0@19: start plan (act, 速さ 20 の手順をそのまま使う: 人のプレイから（human）: パーフェクト（1P）: 事前の撃ち込み なし、泡を外した 4 匹目、7 匹目を 37 F に倒して起爆、撃った数 5)
+[perfect] formation 20/0@19: t=12 skip the shot at zako #4: the bubble is already off
+[perfect] formation 20/0@19: t=34 skip the shot at zako #7: already gone
+[perfect] formation 20/0@19: t=59 fever chain bridge: shoot one zako of this formation into the chain (chase a zako): top hit count 21 -> 24, attacks sent 0 -> 3, shot at t=75 into the chain at 21 hits
+[survey] {"id": 420, "time": "2026-12-27 22:28:37", "frame": 23323, "sc": 20, "dir": 0, "speed": 19, "x": 47488, "y": 30080, "side": "opp", "off": 11, "near": {"plan": 17, "toward": 18, "dodge": 3}, "window": {"plan": 83, "toward": 18, "dodge": 3}, "last": "toward", "key": "20/0@19", "gx": 47744, "gy": 30176, "gside": "opp", "goff": 13, "dist": 2, "prepared": "20/0@19", "picked": false, "slow": false, "outcome": "fail", "why": "perfect impossible at t=75: 2 zako were lost outside the chain (shot or escaped), back to normal play"}
+[perfect] formation 20/0@19: no perfect (perfect impossible at t=75: 2 zako were lost outside the chain (shot or escaped), back to normal play)  [0/1]
+[perfect] f=23465 next formation 10/1@19 (100%): go to waiting position [now 61 dots away, own zako 3] (0xb500, 0x66e0)
+[clear] f23465: formation 20: clear the 3 zako left (12 came, 7 by explosion, 2 lost outside the chain); first target slot 27 at X 0xcae8, hit in 20 frames, formation over in ~33 frames (3 by the chain)
+[clear] f23483: formation over 9 frames after starting to clear
+[seq] 2P #54: 10/1[F]  (predicted: sure hit)
+[seq]    next 2P: dir=0 warn=0% [31:100%] (seed hyps=1)  later: [17, 12, 26, 28, 14]
+[survey] f=23525 formation 10/1@19: player at (0xb200, 0x67c0), center side (+4 dots from the center; + = opposite to the formation), last 60 frames {'toward': 26, 'dodge': 4}
+[perfect] formation 10/1@19: fever (timer 139): the bubble zako come as normal zako: plans checked in fever (chars_fever)
+[perfect] f=23525 formation 10/1@19: start 6 dots from the waiting position (prepared for 10/1@19, last mode wait for 60 frames)
+[perfect] formation 10/1@19: start plan (act, 速さ 20 の手順をそのまま使う: 左右反転: 人のプレイから（human）: パーフェクト（1P）: 事前の撃ち込み 5 匹目に 1・7 匹目に 1・9 匹目に 1、泡を外した 2 匹目・4 匹目・6 匹目・8 匹目、1 匹目を 142 F に倒して起爆、撃った数 7)
+[survey] {"id": 421, "time": "2026-12-27 22:28:40", "frame": 23525, "sc": 10, "dir": 1, "speed": 19, "x": 45568, "y": 26560, "side": "center", "off": 4, "near": {"toward": 26, "dodge": 4}, "window": {"plan": 62, "toward": 26, "dodge": 4}, "last": "dodge", "key": "10/1@19", "gx": 46336, "gy": 26336, "gside": "center", "goff": -2, "dist": 6, "prepared": "10/1@19", "picked": false, "slow": false, "outcome": "round_over", "why": "t=23: 2P won (1P K.O.); not counted"}
+[perfect] formation 10/1@19: round over (t=23: 2P won (1P K.O.); not counted)  [0/0]
+[perfect] f=23573 next formation 31/0@19 (100%): go to waiting position [now 23 dots away, own zako 9] (0xa900, 0x7000)
+[clear] f23573: formation 10: clear the 9 zako left (9 came, 0 by explosion, 0 lost outside the chain); first target slot 26 at X 0xcfd0, hit in 56 frames, formation over in ~94 frames (9 by the chain)
+[hurt] round 14 over: won, in-game 10366 = 172.77 s, hit 0 times (life lost 0, in plan 0)
+[agent] normal play: {'zako_frames': 32068, 'zako_still': 10898, 'zako_fire': 17823, 'hurt': 0, 'hurt_plan': 0, 'hurt_life': 0, 'hurt_by': {}, 'rounds': 14, 'hurt_rounds': [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 'queue_unseen': 978, 'lure': 93, 'launch_lured': 10, 'launch': 2869, 'wait': {27: 2389, 25: 374, 9: 31, 62: 70, 3: 1, 2: 1, 11: 1, 17: 1, 60: 1}, 'launch_edge': 417, 'away': 100, 'cross': 1698, 'cross_near16': 143, 'cross_near32': 654, 'att_seen': 1959, 'att_edge': 1516, 'aim_noshift': [14, 39, 12, 11, 17, 20, 8, 31, 32, 25, 18, 22, 15, 23, 32, 36, 12, 16, 82, 29, 18, 9, 31, 34, 50, 10, 21, 15, 25, 16, 36, 30, 49, 27, 11, 29, 30, 26, 7, 16, 21, 9, 35, 8, 35, 9, 21, 66, 39, 12, 21, 31, 28, 20, 9, 20, 13, 8, 86, 84, 45, 16, 40, 36, 28, 36, 25, 20, 12, 18, 55, 73, 18, 16, 27, 78, 13, 36, 20, 12, 12, 8, 14, 28, 10, 21, 18, 38, 23, 18, 29, 47, 55, 50, 54, 30, 38, 17, 25, 25, 9, 27, 19, 16, 19, 51, 8, 8, 23, 29, 41, 19, 20, 17, 22, 37, 23, 23, 14, 21, 22, 14, 17, 29, 26, 15, 21, 13, 41, 50, 42, 49, 72, 11, 12, 23, 39, 55, 28, 40, 17, 9, 13, 9, 57, 8, 11, 38, 20, 29, 15, 26, 29], 'queue_eta_exact': 1855, 'queue_lead': {9: 435, 18: 242, 27: 188, 36: 168, 45: 121, 63: 59, 0: 24, 72: 42, 81: 55, 54: 95, 90: 52, 99: 37, 108: 39, 117: 33, 144: 24, 135: 27, 162: 20, 171: 16, 126: 35, 153: 22, 189: 13, 198: 20, 207: 15, 216: 25, 225: 15, 180: 15, 234: 8, 243: 8, 270: 6, 279: 8, 288: 8, 297: 5, 306: 7, 261: 7, 315: 1, 324: 2, 252: 4, 351: 1, 360: 1, 369: 2}, 'aim_shifted': [51, 39, 43, 21, 21, 17, 45, 40, 20, 27, 36, 28, 59, 38, 24, 38, 18, 11, 25, 14, 56, 57, 30, 23, 45, 20, 8, 9, 20, 14, 55, 18, 35, 8, 14, 11, 30, 68, 67, 26, 51, 18, 37, 47, 13, 56, 57, 57, 19, 81, 52, 42, 61, 39, 59, 18, 21, 35, 28, 14, 37, 98, 17, 22, 48, 17, 19, 36, 72, 9, 18, 37, 17, 14, 27, 12, 23, 18, 19, 47, 37, 11, 50, 75, 8, 37, 22, 15, 78, 16, 51, 24, 20, 22, 11, 17, 17, 52, 46, 73, 43, 51, 8, 45, 56, 40, 34, 11, 49, 70, 50, 23, 39, 46, 16, 94], 'att_close': 837, 'queue_eta_blocked': 47, 'freeze_probe': 2583, 'freeze_ms': 933.4, 'att_lure': 4, 'queue_eta_early': 3, 'queue_kind_diff': 2}
+[agent] think ahead: ready when the state arrived 14884, differed from the look-ahead 16 (time x6, $103600+00 x2, $10B945 x2, $10D028 x1, $103800+02 x1, $10CAF1 x1, $103E00+00 x1, $101700+00 x1), next state came first 11, errors 0; thinking 2.15 ms on average, 32.5 ms at most
+[agent] shared evaluation: 18980 of 22560 evaluations were shared by 3 processes
+[agent] charge attacks: {'planned': 59, 'fired': 31, 'late': 10, 'skipped_late': 3, 'broken': 1, 'early_l3': 0, 'timeout': 0, 'not_target': 23, 'pre_warning': 46, 'recharge': 5, 'cancelled': 19, 'orb_first': 0}, reaching the plan position vs aim (frames): -8 -5 -4 -3 -2 -1 +0 +2 +5 +5 +6 +8 +12 +12 +12 +14 +14 +15 +42 +44 +47 +48 +55 +71, in the window 18/24, not reached 3; near the opponent's player vs aim: -2 +4 +6 +7 +8 +9 +9 +11 +15 +27 +28 +29 +69 +89 +101 +109 +113; the opponent's warnings vs the estimate (frames): -29 -9 -1 +0 -22 +4 -45 -34 -5 +39 +0 -4 -5 +3 +0 +9 -14 +16 -58 -18 -13 +17 +19 -10 +66 -16 -15 -33 -16 +0 +22 +44 +11 +0 +8 -1 -14 +56 -2 -1 +73 +0 -4 +8 +24 -32 +0 +0 -1 +27 +67 +3 -8 +41 +25 -1 -5
+[agent] orb charge: {'formations': 32, 'hold_frames': 822, 'plan_hold_frames': 277, 'aimed_releases': 3, 'orb_by_release': 2, 'orb_killed': 27, 'orb_escaped': 5, 'guard_releases': 1, 'plan_waits': 0, 'natural_waits': 0, 'late_waits': 0, 'plans_checked': 52, 'plans_stopped': 2, 'sims': 660}
+[agent] boss charge: {'bosses': 34, 'attacks': 32, 'started': 18, 'early': 7, 'fired': 9, 'in_attack': 8, 'too_late': 12, 'orb': 0, 'plan': 0, 'plans_stopped': 5, 'returned': 14, 'cancelled': 7, 'lost': 2, 'sims': 2, 'taken': 3, 'given': 0, 'reach': [209, 121, 36, 160, 74, 161, 103, 90, None], 'exact': [16]}
+[agent] reverse shot: {'reverses': 220, 'below': 112, 'below_ready': 15, 'aimed': 10, 'targets': 10, 'fast': 20, 'slow': 104, 'charged': 101, 'dumped': 20, 'aim_others': 2, 'delayed_shots': 2, 'press_ng': 61, 'move_frames': 271, 'hold_frames': 4035, 'ready_frames': 760, 'frames': 43245, 'ms_sum': 1345.4, 'ms_max': 0.85}
+[agent] boss lure: {'chances': 219, 'started': 40, 'from_plan': 19, 'boss': 34, 'boss_other': 1, 'lost': 6, 'hurt': 0, 'replanned': 5, 'plan_gives_boss': 21, 'unconfirmed': 12, 'sims': 26103}
+[agent] aim shift: {'checked': 862, 'danger': 295, 'shift': 104, 'no_shift': 153, 'cancelled': 1, 'deferred': 737, 'prefiltered': 29}, move recheck: {'checked': 2486, 'stopped': 0}
+[agent] aim prefilter: {'formula_s': 0.19422729639336467, 'sim_s': 2.4156632006634027, 'n_formula': 466, 'n_sim': 862, 'p>=0.3 sim far': 244, 'p>=0.3 sim near': 147, 'off_path': 342, 'p<0.3 sim far': 24, 'p<0.1 sim far': 7, 'p<0.3 sim near': 2}
+[agent] dodges: {'continue': 2645, 'dodge': 77, 'none': 192, 'eval_cut': 0, 'carried': 0, 'verify_hit': 481, 'verify_graze': 27, 'verify_wait': 25}, return check: {'checked': 150, 'wait': 2, 'unsafe': 6}
+[agent] detonation check: gave up 12 plans
+[agent] plan check after dodges: checked 142, delayed the shots 4, gave up 9
+[agent] one-shot check: checked 561, kept the plan 58, switched 19; fever chain bridge: checked 299, bridged 1, spawn shots 2; spawn shot into the next formation: checked 76, used 3 (3628 look-aheads)
+[agent] boss check before plans: checked 47, did not start 28
+[agent] reaper check before plans: checked 41, did not start 29; gave up during plans 7
+[agent] plans chosen by the player's side: 27 (right after contact: 0)
+[agent] MAME disconnected (decided 15285, skipped 0, mid-logic 6806, errors 0, broken 0, boss-rush frames 7562, bosses destroyed 22 / left 21, reaper-center moves 805, center holds 376, emergencies 125, budget cuts 0 / emergency skips 0)
+[agent] zako clearing: 232 times, 29146 frames, 398 shots, aimed at the orb 14 times; path table: 4165 of 4165 zako matched, 399 lost the match
