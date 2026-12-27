@@ -1013,6 +1013,8 @@ class Agent:
 
     CHASE = True
     RESUME_GAP = 3            # decide がこれより長く呼ばれなかったら（手順の実行など）、動きを選び直す
+    RESUME_NOW = True         # 手順・誘い込みが 1〜2 フレームで終わったときも、戻ったらすぐ選び直す（--no-start-check で止める。2026-12-26）
+    resume = False            # 前のフレームの入力を、手順か誘い込みが決めた（RESUME_NOW のとき、serve が入れる）
     HURT_LOG = True           # 被弾したときに、直前 30 フレーム（考えたフレーム）の様子を表示する
     CHASE_BELOW = 0x1C00      # 狙うザコのこれだけ下から撃つ（ショットの届く高さ SHOT_RANGE の内側）
     CHASE_MIN_UP = 0x0C00     # ザコが自機の動ける下端（$5000）からこれより下にいれば撃てないので狙わない
@@ -2168,7 +2170,7 @@ class Agent:
             if ticks > self.RESUME_GAP + 2:
                 ticks = 1                                  # ラウンドが変わったなど
         self.prev_lc = lc
-        if (self.FREEZE_KEEP and sig == self.prev_sig and self.prev is not None and self.last_frame is not None
+        if (self.FREEZE_KEEP and not self.resume and sig == self.prev_sig and self.prev is not None and self.last_frame is not None
                 and 0 < s.frame - self.last_frame <= self.RESUME_GAP):
             self.frozen += 1
             if self.freeze_planned and len(self.plan_seq) >= self.FREEZE_KEEP + ticks:
@@ -2190,13 +2192,17 @@ class Agent:
             self.round_t = 0
         else:
             self.round_t += 1
-        if self.last_frame is None or not (0 < s.frame - self.last_frame <= self.RESUME_GAP):
+        if self.resume or self.last_frame is None or not (0 < s.frame - self.last_frame <= self.RESUME_GAP):
             # 手順を実行していた間（など）は decide が呼ばれない。戻った最初のフレームで、手順の前に選んだ動きの残りを
-            # 使わず、すぐ選び直す（以前は、戻ってから最大 2 フレーム、古い動きのまま止まっていて被弾した）
+            # 使わず、すぐ選び直す（以前は、戻ってから最大 2 フレーム、古い動きのまま止まっていて被弾した）。
+            # 手順が 1〜2 フレームで終わったときも選び直す（resume。2026-12-26）: 以前は処理落ちで飛んだフレームと同じ扱いで、
+            # 「撃ち続ければ当たらない」と見て選んだ動きを、手順で撃つのが止まった後もそのまま続けて被弾した（記録 1219_230746 の
+            # 21668 フレーム目: 右下の隅で、真上から落ちてくる攻撃を撃ち落とす途中に、編隊 11 の手順が 1 フレームだけ動いた）
             self.plan_seq = []
             self.plan_age = 0
             self.plan = STAY
             self.last_first_hit = 0
+        self.resume = False
         self.last_frame = s.frame
         bg = self.boss_goal(s) if self.BOSS_RUSH else None
         if bg is not None:
@@ -3080,6 +3086,8 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                     # ゲーム内時間が上限（59999 = 999.98 秒）で止まった後は、ゲームが進んでいても増えないので、止まったとはみなさない
                     still = still + 1 if (lc is not None and lc == last_lc and lc != LOGIC_CAP_B) else 0
                     last_lc = lc
+                    if lb is not None or pb is not None:
+                        agent.resume = getattr(agent, "RESUME_NOW", False)      # ふだんの動きに戻ったら、すぐに動きを選び直す
                     if lb is not None:
                         bits = lb
                         hint = lb & ~FIRE
@@ -3494,6 +3502,10 @@ def main():
                     help="かわしてから手順に戻る仕組みを止める。この仕組みは --rom があるときに既定で動く: 手順の途中で危ない物体が"
                          "近づいたら、手順を続けて当たらないかを先読みし、当たるなら perfect/tss_dodge_profiles.json の表で"
                          "許される向き・長さでかわしてから手順に戻る（perfect/README_dodge.md）")
+    ap.add_argument("--no-start-check", action="store_true",
+                    help="2026-12-26 までの動き: 手順を始めるフレームでは危ない物体が近くても確かめず、手順が 1〜2 フレームで終わったときは、"
+                         "手順の前に選んだ動きを続ける（既定では、手順を 1 フレーム進めると逃げ道がなくなるときは始めるフレームで判断し、"
+                         "手順から戻ったらすぐに動きを選び直す）")
     ap.add_argument("--dodge", action="store_true",
                     help="--rom がなくても、かわしてから戻る仕組みを使う（先読みなしの簡単な判定。MAME の試験では効果がなかった）")
     ap.add_argument("--zako-guard", default="all", metavar="LIST",
@@ -3716,6 +3728,7 @@ def main():
             PERFECT.DEMO_SIDE = (ps[0], int(ps[1]) if len(ps) > 1 else 20, int(ps[2], 0) if len(ps) > 2 else 0x7200)
         PERFECT.FRAME_BUDGET = a.frame_budget if a.frame_budget > 0 else None
         PERFECT.BOSS_CHECK = not a.no_boss_check
+        PERFECT.START_CHECK = not a.no_start_check
         PerfectPlayer.PLAN_LEAD = a.plan_lead
         PERFECT.CONTINUE_MARGIN = not a.no_continue_margin
         PERFECT.CONTINUE_GAP = int(a.continue_gap * 128)
@@ -3795,6 +3808,7 @@ def main():
         BOSS_LURE = BossLure(GAME_SIM, log=lambda m: print(m, file=sys.stderr, flush=True))
         print("[agent] boss lure: lure returned reverse attacks into zako blasts to send boss attacks", file=sys.stderr)
     Agent.CHASE = not a.no_chase
+    Agent.RESUME_NOW = not a.no_start_check
     global ZAKO_CLEAR
     zp_path = os.path.join(script_dir, "perfect", "tss_zako_paths.json.gz")
     if not a.no_zako_clear and os.path.exists(zp_path):

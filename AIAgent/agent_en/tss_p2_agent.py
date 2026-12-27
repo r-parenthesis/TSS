@@ -1024,6 +1024,8 @@ class Agent:
 
     CHASE = True
     RESUME_GAP = 3            # if decide was not called for longer than this (e.g. running a plan), choose the move again
+    RESUME_NOW = True         # also choose again at once when a plan or a lure ran for only 1-2 frames (disable with --no-start-check; 2026-12-26)
+    resume = False            # the input of the previous frame came from a plan or a lure (set by serve when RESUME_NOW is on)
     HURT_LOG = True           # on a hit, show the last 30 frames (frames that were thought about)
     CHASE_BELOW = 0x1C00      # fire from this far below the targeted zako (inside the shot's reach SHOT_RANGE)
     CHASE_MIN_UP = 0x0C00     # if the zako is lower than this above the player's lowest position ($5000), it cannot be shot, so do not target it
@@ -2202,7 +2204,7 @@ class Agent:
             if ticks > self.RESUME_GAP + 2:
                 ticks = 1                                  # e.g. the round changed
         self.prev_lc = lc
-        if (self.FREEZE_KEEP and sig == self.prev_sig and self.prev is not None and self.last_frame is not None
+        if (self.FREEZE_KEEP and not self.resume and sig == self.prev_sig and self.prev is not None and self.last_frame is not None
                 and 0 < s.frame - self.last_frame <= self.RESUME_GAP):
             self.frozen += 1
             if self.freeze_planned and len(self.plan_seq) >= self.FREEZE_KEEP + ticks:
@@ -2224,13 +2226,18 @@ class Agent:
             self.round_t = 0
         else:
             self.round_t += 1
-        if self.last_frame is None or not (0 < s.frame - self.last_frame <= self.RESUME_GAP):
+        if self.resume or self.last_frame is None or not (0 < s.frame - self.last_frame <= self.RESUME_GAP):
             # decide is not called while running a plan (etc.). On the first frame back, do not use the remainder of the move chosen before the plan;
-            # choose again at once (previously it kept the old move for up to 2 frames after returning and was hit)
+            # choose again at once (previously it kept the old move for up to 2 frames after returning and was hit).
+            # Also choose again when the plan ran for only 1-2 frames (resume; 2026-12-26): before, this was treated like frames skipped by lag,
+            # and the move chosen because "it is not hit if the firing goes on" was kept although the plan had stopped the firing, and the agent was
+            # hit (record 1219_230746, frame 21668: in the bottom-right corner, the plan of formation 11 ran for just 1 frame while an attack
+            # falling from right above was being shot down)
             self.plan_seq = []
             self.plan_age = 0
             self.plan = STAY
             self.last_first_hit = 0
+        self.resume = False
         self.last_frame = s.frame
         bg = self.boss_goal(s) if self.BOSS_RUSH else None
         if bg is not None:
@@ -3123,6 +3130,8 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                     # once the in-game time reaches its cap (59999 = 999.98 s) it no longer increases while the game runs: not a stop
                     still = still + 1 if (lc is not None and lc == last_lc and lc != LOGIC_CAP_B) else 0
                     last_lc = lc
+                    if lb is not None or pb is not None:
+                        agent.resume = getattr(agent, "RESUME_NOW", False)      # back in normal play, choose the move again at once
                     if lb is not None:
                         bits = lb
                         hint = lb & ~FIRE
@@ -3542,6 +3551,10 @@ def main():
                     help="disable dodging and returning to the plan. On by default with --rom: when a dangerous object "
                          "approaches midway through a plan, look ahead whether continuing the plan gets hit; if so, dodge in a direction and length allowed by "
                          "the table in perfect/tss_dodge_profiles.json and return to the plan (perfect/README_dodge.md)")
+    ap.add_argument("--no-start-check", action="store_true",
+                    help="the behavior before 2026-12-26: do not check dangerous objects in the frame that starts a plan, and when a plan "
+                         "ran for only 1-2 frames, keep the move chosen before it (by default, if one frame of the plan would leave no "
+                         "way out, the judgement is made in the first frame, and the move is chosen again right after a plan)")
     ap.add_argument("--dodge", action="store_true",
                     help="use dodge-and-return even without --rom (simple judgement without lookahead; had no effect in MAME tests)")
     ap.add_argument("--zako-guard", default="all", metavar="LIST",
@@ -3765,6 +3778,7 @@ def main():
             PERFECT.DEMO_SIDE = (ps[0], int(ps[1]) if len(ps) > 1 else 20, int(ps[2], 0) if len(ps) > 2 else 0x7200)
         PERFECT.FRAME_BUDGET = a.frame_budget if a.frame_budget > 0 else None
         PERFECT.BOSS_CHECK = not a.no_boss_check
+        PERFECT.START_CHECK = not a.no_start_check
         PerfectPlayer.PLAN_LEAD = a.plan_lead
         PERFECT.CONTINUE_MARGIN = not a.no_continue_margin
         PERFECT.CONTINUE_GAP = int(a.continue_gap * 128)
@@ -3844,6 +3858,7 @@ def main():
         BOSS_LURE = BossLure(GAME_SIM, log=lambda m: print(m, file=sys.stderr, flush=True))
         print("[agent] boss lure: lure returned reverse attacks into zako blasts to send boss attacks", file=sys.stderr)
     Agent.CHASE = not a.no_chase
+    Agent.RESUME_NOW = not a.no_start_check
     global ZAKO_CLEAR
     zp_path = os.path.join(script_dir, "perfect", "tss_zako_paths.json.gz")
     if not a.no_zako_clear and os.path.exists(zp_path):

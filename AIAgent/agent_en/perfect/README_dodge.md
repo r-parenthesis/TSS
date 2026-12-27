@@ -14,6 +14,9 @@ Previously, when a dangerous object came within 40 dots midway through a plan, t
 3. **If none works, abandon the plan as before**
    - Return to normal evasion.
 
+This judgement begins in the frame after the start of a plan. When that would be too late, it is made in the frame that starts the plan (since
+2026-12-26; see "Preventing hits at the start of a plan" below).
+
 ## Allowance table (perfect/tss_dodge_profiles.json)
 
 A table per plan, checked in the simulator.
@@ -44,6 +47,61 @@ python3 tss_dodge.py build --rom twinspri.zip --bios neogeo.zip --jobs 4
 ```
 
 To rebuild specific keys, add `--keys 21/0@15,13/0 --redo`.
+
+## Preventing hits at the start of a plan (`START_CHECK`, `RESUME_NOW`, `--no-start-check`, 2026-12-26)
+
+The judgement above begins in the frame after the start of a plan. The first frame just returned the plan's input.
+
+- **Problem**: many plans do not shoot at the beginning. When normal play is in the middle of shooting down an attack, the firing stops and the attack
+  survives. Even if the next frame finds out that the plan would be hit and gives it up, the agent could be hit.
+  - Example: record `20261219_230746`, frame 21668. In the bottom-right corner, the plan of formation 11 started while a normal attack falling from
+    right above was being shot down. The plan ended after 1 frame, but the pause in the firing let the attack survive, and the agent was hit
+    (life 40 -> 16).
+
+There were two causes, and both are fixed.
+
+1. **The move was not chosen again right after coming back** (`tss_p2_agent.Agent.RESUME_NOW`)
+   - When a plan ended after 1-2 frames, normal play went on with the move it had chosen before the plan. That move had been chosen because "it is not
+     hit if the firing goes on", so it is hit once the firing has paused. In the example too, moving down at once while shooting would have been safe.
+   - Now normal play chooses its move again as soon as it comes back from a plan (or from luring a reverse attack to send a boss attack). It already did
+     so after plans that ran for 3 frames or more.
+2. **There was no judgement in the frame that starts the plan** (`PerfectPlayer.START_CHECK`)
+   - In a corner with few ways out, a single frame of the plan can be enough to make a hit unavoidable, however the agent moves afterwards.
+   - Now, if a dangerous object is near in the frame that starts a plan, the lookahead checks whether a way out remains after one frame of the plan
+     (9 directions are tried in turn, stopping at the first one that is not hit).
+     - It remains -> start as before.
+     - It does not -> make the judgement above (go on, dodge or give up) at once instead of in the next frame. When giving up, the plan is not started,
+       and normal play goes on, shooting and evading. The log shows `one more frame of the plan would leave no way out: decide now`.
+
+- **Both are needed**: with only 1, the agent is hit 13 times in the "125 artificial scenes" below. With only 2, it is hit in 18 of 18 runs of the scene
+  in the example.
+- **When it happens**: case 2 occurs almost only when the agent is in a corner. States with one attack placed right above the agent were checked with the
+  lookahead. A 2-frame pause in the firing alone made the hit unavoidable in 25 of 27,973 states within 5 dots of a corner, and in 0 of 8,390 states at the
+  recorded positions.
+- `--no-start-check` restores the previous behavior of both.
+
+### Tests (previous / new version)
+
+| Test | Hits | Bombs | Other |
+|---|---|---|---|
+| The scene in the example, 18 runs each | 18 / 0 | 0 / 0 | |
+| The scene in the example with the real clock, 24 runs each | 6 / 0 | 0 / 0 | |
+| 125 artificial scenes (the agent is in a corner, a formation starts 1-8 frames before an attack arrives) | 13 / 0 | 42 / 40 | no scene got worse |
+| 50 recorded scenes in which the plan is given up or a dodge begins at the start, 35 variations each | 13 / 12 | 0 / 0 | perfects of that formation 565 / 565, all perfects 1094 / 1102, attacks sent 22766 / 22805 |
+| 113 recorded scenes with something dangerous near at the start in which the plan goes on | 0 / 0 | 0 / 0 | same result in 112 scenes |
+| 22 scenes with bombs or hits in earlier test plays, 4 runs each | 0 / 0 | 16 / 16 | same result in all 88 runs |
+| 72 scenes in the middle of a round, 3 runs each | 0 / 0 | 3 / 3 | same result in 206 of 216 runs; perfects 249 / 250, attacks sent 4548 / 4565, K.O. of 1P 148 / 147 |
+| 71 formations with an orb for 2P, 3 runs each | 0 / 0 | 5 / 5 | same result in 212 of 213 runs; orbs destroyed 191 / 191 |
+| 24 matches each at the real pace (3,000 frames) | 0 / 0 | 0 / 0 | perfects 90 / 88, attacks sent 1624 / 1647, boss attacks 29 / 31, mean reply time 0.36 / 0.36 ms |
+
+- Except for the tests marked "real", the clock was stopped (no candidates are dropped by time limits), so that both versions run under the same
+  conditions.
+- The hits in the test with varied starts come from the first inputs, which were fixed to vary the start and led towards an attack. The 12 cases of the new version are
+  also hit with the previous version.
+- The mean reply time over all 72,000 frames of `20261226_102717` and `20261226_170117` is 1.23 / 1.23 ms. In the 35 frames that start a plan with something dangerous
+  near, the mean is 2.0 / 2.6 ms and the maximum 10.8 / 11.5 ms.
+- Replays of records (`20261226_102717`, `20261226_170117` and `20261226_232922`, 76,476 frames): with `--no-start-check`, all replies are the same as those of
+  the previous version. The replies of the Japanese and the English version are also all the same.
 
 ## Tests in MAME (AI vs CPU, one run each)
 

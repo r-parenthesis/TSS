@@ -283,7 +283,8 @@ formation 12, was surrounded by the 4 zako of its own formation 12, and used a b
 - The one bomb of the new version in this scene is from a run that starts after the exit to the right had closed (frame 79540).
 - The one hit in the earlier scenes happened while not charging and has nothing to do with this change: a plan started while an attack falling from
   right above was being shot down, the firing paused for 2 frames, and the attack was not destroyed in time. With the previous version it also
-  happens, once in 24 runs of that scene (not fixed yet).
+  happens, once in 24 runs of that scene (fixed on 2026-12-26: "Preventing hits at the start of a plan" in
+  `perfect/README_dodge.md`).
 - Replays of records (`20261226_230728` and `20261226_232922`, 40,476 frames): with `--no-charge-room`, all replies are the same as those of the
   previous version. By default, 229 replies differ, and all 21 places where they start to differ are while charging.
 ## Charging for our own boss's attack (`tss_boss_charge.py`, 2026-12-25)

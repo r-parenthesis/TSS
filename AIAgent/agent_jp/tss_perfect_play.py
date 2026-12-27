@@ -1208,20 +1208,10 @@ class PerfectPlayer:
                         self.n_dodges += 1
                         return dir_
                 if not self.demo and self._danger(s):
-                    act = self._dodge_decision(s, key, ctl, t) if self.DODGE else None
-                    if act is None:
-                        o = self._danger_obj(s)
-                        self._finish(False, f"danger at t={t}: kind {o.kind} {max(abs(o.x - s.x), abs(o.y - s.y)) // DOT} dots, "
-                                            f"back to dodging" + (f" (after {self.n_dodges} dodges)" if self.n_dodges else ""))
-                        self.prev_ptr = ptr
-                        return None
+                    act = self._danger_act(s, key, ctl, t)
                     if act != "continue":
-                        dir_, k = act
-                        w = self.verified_wait if self.verified_wait else 0
-                        self.verified_wait = 0
-                        self.dodging = [dir_, t + k, t + k + w, w]
-                        self.n_dodges += 1
-                        return dir_
+                        self.prev_ptr = ptr
+                        return act
                 if self.bubble12 is not None and not self.demo:
                     b12 = self.bubble12.step(t, ram, self.agent_char, bool(ram[0x5978]))
                     for m in self.bubble12.log:
@@ -1447,11 +1437,17 @@ class PerfectPlayer:
         self.prep_last = None
         if first_now:
             self._start(key, entry, s.frame, ram, now=s.frame, orb=orb)       # この局面が 0 フレーム目。この入力は 0 → 1 フレーム目に使われる
+            act = self._start_check(s, key, 0)
+            if act != "continue":
+                return act
             b_, u_ = plan_bits(self.active[2], 0)
-            return self._filter_fire(b_, u_, key, entry, ram) if u_ > 0 else 0
+            return self._filter_fire(b_, u_, key, self.active[1], ram) if u_ > 0 else 0
         self._start(key, entry, s.frame - 1, ram, now=s.frame, orb=orb)       # この局面が 1 フレーム目
+        act = self._start_check(s, key, 1)
+        if act != "continue":
+            return act
         b_, u_ = plan_bits(self.active[2], 1)
-        return self._filter_fire(b_, u_, key, entry, ram)
+        return self._filter_fire(b_, u_, key, self.active[1], ram)
 
     # キャラクター（$x007）ごとの自機の 1 フレームの移動量（通常時。P ROM $0E4CE の表。tss_speeds.py を参照）
     CHAR_SPEED = {c: v[0] for c, v in SPD.MOVE.items()}
@@ -2606,6 +2602,64 @@ class PerfectPlayer:
             if mn < base - DOT:                                  # ずれると、手順どおりより近づく
                 return False
         return True
+
+    def _danger_act(self, s, key, ctl, t):
+        """危ない物体が近いときの判定（手順の最中と、始まりのフレーム）。手順を続けてよければ "continue"、かわすならその入力、
+        かわせなければ手順をやめて None"""
+        act = self._dodge_decision(s, key, ctl, t) if self.DODGE else None
+        if act is None:
+            o = self._danger_obj(s)
+            self._finish(False, f"danger at t={t}: kind {o.kind} {max(abs(o.x - s.x), abs(o.y - s.y)) // DOT} dots, "
+                                f"back to dodging" + (f" (after {self.n_dodges} dodges)" if self.n_dodges else ""))
+            return None
+        if act != "continue":
+            dir_, k = act
+            w = self.verified_wait if self.verified_wait else 0
+            self.verified_wait = 0
+            self.dodging = [dir_, t + k, t + k + w, w]
+            self.n_dodges += 1
+            return dir_
+        return act
+
+    # 手順を始めるフレームの確認（--no-start-check で止める。2026-12-26）:
+    # 始まりのフレームでは手順の入力をそのまま返し、危ない物体は次のフレームから確かめる。手順は撃たないことが多いので、ふだんの動きで
+    # 撃ち落としている途中の攻撃が残り、次のフレームで手順をやめても、もう間に合わないことがあった（隅にいて、逃げ道が少ないとき）。
+    # そこで、始まりのフレームで手順を 1 フレーム進めると逃げ道がなくなるなら、次のフレームを待たずに判断する: かわして手順を
+    # 続けられるなら、すぐにかわす。だめなら手順を始めず、ふだんの動きで撃ち続ける。逃げ道が残るなら、前と同じ動きをする
+    # （次のフレームで手順をやめたら、ふだんの動きはすぐに動きを選び直す。tss_p2_agent.Agent.RESUME_NOW）
+    START_CHECK = True
+    WAY_DIRS = (8, 4, 2, 0, 10, 6, 9, 5, 1)       # 逃げ道を調べる順（記録では、1〜3 通り調べれば見つかる）
+
+    def _way_out(self, s, ctl, t):
+        """手順を 1 フレーム進めても間に合うか: 次のフレームから、ふだんの撃ち方でどれかの向きへ動けば当たらない（DODGE_H
+        フレームの先読み。見つかったらそこでやめる）"""
+        H = self.DODGE_H
+        b = self._plan_inputs(s, ctl, t, 1)[0]
+        fires = self.agent._cand_fires(s)[:H - 1] if self.agent is not None else []
+        for d in self.WAY_DIRS if fires else ():
+            if self._time_left() < 0.003:
+                break
+            ev = self._eval_dodges(s, [[[b] + [d | f for f in fires]]])[0]
+            if ev is not None and ev[6] > H:
+                return True
+        return False
+
+    def _start_check(self, s, key, t):
+        """手順を始めるフレームの確認。返す値は _danger_act と同じ（このまま始めてよければ "continue"）"""
+        if self.demo or not self.START_CHECK or not self._danger(s):
+            return "continue"
+        ctl = self.active[2]
+        if self.DODGE and self.evaluator is not None and self.plan_sim is not None and s.regs is not None:
+            try:
+                if self._way_out(s, ctl, t):
+                    return "continue"
+                self.log(f"[perfect] formation {key}: t={t} one more frame of the plan would leave no way out: decide now")
+            except Exception as e:
+                self.log(f"[perfect] formation {key}: t={t} start check failed ({e}): decide now")
+        act = self._danger_act(s, key, ctl, t)
+        if act == "continue":
+            self.safe_until = -1            # 次のフレームでも確かめる
+        return act
 
     def _dodge_decision(self, s, key, ctl, t, why="danger"):
         """危ない物体が近いとき: "continue"（手順を続けても当たらない）/ (方向, k)（かわす）/ None（手順をやめる）"""

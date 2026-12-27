@@ -1222,20 +1222,10 @@ class PerfectPlayer:
                         self.n_dodges += 1
                         return dir_
                 if not self.demo and self._danger(s):
-                    act = self._dodge_decision(s, key, ctl, t) if self.DODGE else None
-                    if act is None:
-                        o = self._danger_obj(s)
-                        self._finish(False, f"danger at t={t}: kind {o.kind} {max(abs(o.x - s.x), abs(o.y - s.y)) // DOT} dots, "
-                                            f"back to dodging" + (f" (after {self.n_dodges} dodges)" if self.n_dodges else ""))
-                        self.prev_ptr = ptr
-                        return None
+                    act = self._danger_act(s, key, ctl, t)
                     if act != "continue":
-                        dir_, k = act
-                        w = self.verified_wait if self.verified_wait else 0
-                        self.verified_wait = 0
-                        self.dodging = [dir_, t + k, t + k + w, w]
-                        self.n_dodges += 1
-                        return dir_
+                        self.prev_ptr = ptr
+                        return act
                 if self.bubble12 is not None and not self.demo:
                     b12 = self.bubble12.step(t, ram, self.agent_char, bool(ram[0x5978]))
                     for m in self.bubble12.log:
@@ -1462,11 +1452,17 @@ class PerfectPlayer:
         self.prep_last = None
         if first_now:
             self._start(key, entry, s.frame, ram, now=s.frame, orb=orb)       # this state is frame 0. This input is used for frame 0 -> 1
+            act = self._start_check(s, key, 0)
+            if act != "continue":
+                return act
             b_, u_ = plan_bits(self.active[2], 0)
-            return self._filter_fire(b_, u_, key, entry, ram) if u_ > 0 else 0
+            return self._filter_fire(b_, u_, key, self.active[1], ram) if u_ > 0 else 0
         self._start(key, entry, s.frame - 1, ram, now=s.frame, orb=orb)       # this state is frame 1
+        act = self._start_check(s, key, 1)
+        if act != "continue":
+            return act
         b_, u_ = plan_bits(self.active[2], 1)
-        return self._filter_fire(b_, u_, key, entry, ram)
+        return self._filter_fire(b_, u_, key, self.active[1], ram)
 
     # player movement per frame by character ($x007) (normal; P ROM $0E4CE table; see tss_speeds.py)
     CHAR_SPEED = {c: v[0] for c, v in SPD.MOVE.items()}
@@ -2639,6 +2635,65 @@ class PerfectPlayer:
             if mn < base - DOT:                                  # shifting comes closer than following the plan
                 return False
         return True
+
+    def _danger_act(self, s, key, ctl, t):
+        """The judgement when a dangerous object is near (during a plan and in its first frame). "continue" if the plan can go on, the
+        input to dodge, or None after giving up the plan when no dodge helps"""
+        act = self._dodge_decision(s, key, ctl, t) if self.DODGE else None
+        if act is None:
+            o = self._danger_obj(s)
+            self._finish(False, f"danger at t={t}: kind {o.kind} {max(abs(o.x - s.x), abs(o.y - s.y)) // DOT} dots, "
+                                f"back to dodging" + (f" (after {self.n_dodges} dodges)" if self.n_dodges else ""))
+            return None
+        if act != "continue":
+            dir_, k = act
+            w = self.verified_wait if self.verified_wait else 0
+            self.verified_wait = 0
+            self.dodging = [dir_, t + k, t + k + w, w]
+            self.n_dodges += 1
+            return dir_
+        return act
+
+    # The check in the frame that starts a plan (disable with --no-start-check; 2026-12-26):
+    # The first frame just returns the plan's input, and dangerous objects are checked from the next frame on. A plan often does not shoot, so
+    # an attack that normal play was shooting down stayed alive, and giving up the plan in the next frame could be too late (in a corner with
+    # few ways out). So if one frame of the plan would leave no way out, the judgement is made at once instead of in the next frame: dodge
+    # right away if the plan can go on after it, otherwise do not start the plan and keep shooting in normal play. If a way out remains, the
+    # movement is the same as before (if the plan is given up in the next frame, normal play chooses its move again at once;
+    # tss_p2_agent.Agent.RESUME_NOW)
+    START_CHECK = True
+    WAY_DIRS = (8, 4, 2, 0, 10, 6, 9, 5, 1)       # the order in which the ways out are checked (in the records, 1-3 are enough)
+
+    def _way_out(self, s, ctl, t):
+        """Whether one frame of the plan is still in time: from the next frame on, moving in some direction with normal play's firing does
+        not get hit (lookahead of DODGE_H frames; stops at the first one found)"""
+        H = self.DODGE_H
+        b = self._plan_inputs(s, ctl, t, 1)[0]
+        fires = self.agent._cand_fires(s)[:H - 1] if self.agent is not None else []
+        for d in self.WAY_DIRS if fires else ():
+            if self._time_left() < 0.003:
+                break
+            ev = self._eval_dodges(s, [[[b] + [d | f for f in fires]]])[0]
+            if ev is not None and ev[6] > H:
+                return True
+        return False
+
+    def _start_check(self, s, key, t):
+        """The check in the frame that starts a plan. Returns the same values as _danger_act ("continue" if the plan can start as it is)"""
+        if self.demo or not self.START_CHECK or not self._danger(s):
+            return "continue"
+        ctl = self.active[2]
+        if self.DODGE and self.evaluator is not None and self.plan_sim is not None and s.regs is not None:
+            try:
+                if self._way_out(s, ctl, t):
+                    return "continue"
+                self.log(f"[perfect] formation {key}: t={t} one more frame of the plan would leave no way out: decide now")
+            except Exception as e:
+                self.log(f"[perfect] formation {key}: t={t} start check failed ({e}): decide now")
+        act = self._danger_act(s, key, ctl, t)
+        if act == "continue":
+            self.safe_until = -1            # check again in the next frame
+        return act
 
     def _dodge_decision(self, s, key, ctl, t, why="danger"):
         """When a dangerous object is near: "continue" (continuing the plan does not get hit) / (direction, k) (dodge) / None (abandon the plan)"""
