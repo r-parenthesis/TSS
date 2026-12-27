@@ -1267,6 +1267,18 @@ class Agent:
     CLEAR_CHAIN_GAP = 3       # 爆風がなくなり、爆発で倒れた数がこのフレーム数増えなければ、連鎖は終わったとみなす
     CLEAR_LOG = True
 
+    # ボスはショットを遮る（ORB_AIM_FIRST のとき。2026-12-27）: ボスの箱（±26 ドット）にショットの幅を足した範囲の下からは、
+    # その上のザコに届かない。知らずに狙うと、ボスの端の下で、ザコが通り過ぎるまで撃ち続けていた
+    WALL_SHOT = 6 * DOT       # ショットの横の半幅
+
+    def _boss_wall(self, s: State):
+        """ショットを遮るボスの範囲 (左, 右, 下, 上)。ボスがいない・倒した後・登場の初め（体の部品の箱がまだない）なら None"""
+        b = next((o for o in s.objects if o.kind == 20), None)
+        if b is None or b.box is None or b.hp <= 0 or not any(o.kind == 21 and o.box for o in s.objects):
+            return None
+        ylo, yhi, xlo, xhi = b.box
+        return (b.x + xlo - self.WALL_SHOT, b.x + xhi + self.WALL_SHOT, b.y + ylo, b.y + yhi)
+
     def clear_goal(self, s: State, perfect):
         """片付けるなら目標 (x, y, "clear", 枠)、片付けないなら None"""
         zc = ZAKO_CLEAR
@@ -1287,6 +1299,7 @@ class Agent:
             if alive:
                 self.speed, self.shot_vy = SPD.p2_speeds(ram)
                 zc.update(ram)
+                zc.wall = self._boss_wall(s) if self.ORB_AIM_FIRST else None
                 if nonchain == 1 and chain_on:
                     # 起爆の後の連鎖が続いている: 今ある爆風から続く連鎖で、残ったザコが全部倒れると見込めるか、分からないなら、
                     # 撃たずに、次に撃つ位置へ動いておくだけ（連鎖でパーフェクトになるかもしれない）。残るザコがあると
@@ -1339,13 +1352,29 @@ class Agent:
             return FIRE
         return 0
 
+    # オーブを巻き込めるザコを狙うのを先にする（ORB_AIM_FIRST。--no-orb-aim-first で止める。2026-12-27）: 片付け（clear_goal）が、
+    # 連爆でオーブも倒れるザコを今狙っている（clear_orb_now）間は、
+    # (1) 送られた攻撃が自機より上にあっても、当たると分かった瞬間に撃つ（以前は、攻撃が上にあると、当たるかどうかを見ない
+    #     ふだんの撃ち方（3 フレーム押して 3 フレーム離す）になり、当てるのが遅れて、爆風がオーブに届かなかった）
+    # (2) 自分のフィールドにボスがいても、ボスの真下（boss_goal）へは行かず、そのザコを撃つ位置へ動く
+    # 被弾しない動きを先に選ぶことは変わらない
+    ORB_AIM_FIRST = True
+
     def fire_override(self, s: State):
         """実際に送る A を、ふだんの撃ち方（fire_at）から上書きする場面なら、その A（0 か FIRE）。上書きしないなら None。
-        片付けている間（自機より上に送られた攻撃がなければ clear_fire）と、待機位置で撃たない間（GOAL_HOLD_FIRE）"""
+        片付けている間（自機より上に送られた攻撃がなければ clear_fire。あっても、連爆でオーブも倒れるザコを狙っている間は、
+        当たると分かるときに撃つ。ORB_AIM_FIRST）と、待機位置で撃たない間（GOAL_HOLD_FIRE）"""
         if self.goal is None or self.charge_fire is not None:
             return None
         if self.goal[2] == "clear" and not any(o.kind in self.ATTACK_KINDS and o.y > s.y for o in s.objects):
             return self.clear_fire(s, count=False)
+        if self.goal[2] == "clear" and self.ORB_AIM_FIRST and self.clear_orb_now and not self.clear_hold:
+            if self.clear_fire(s, count=False):
+                return FIRE
+            # 今撃つと当たるが、前のフレームに押していた: 離す（次のフレームに、また押せるように）
+            if self.prev is not None and self.prev[2] & FIRE and ZAKO_CLEAR.fire_now(s.x, s.y, self.shot_vy or self.SHOT_VY):
+                return 0
+            # 当たらない: ふだんの撃ち方（上から来る攻撃を撃ち落とす）
         if (self.goal[2] == "wait" and max(abs(s.x - self.goal[0]), abs(s.y - self.goal[1])) <= self.GOAL_HOLD_FIRE
                 and not any(o.kind in (1, 2, 3) for o in s.objects)):
             return 0
@@ -1961,6 +1990,11 @@ class Agent:
         if self.FIRE_MATCH:
             ov = self.fire_override(s)
             if ov is not None:
+                if self.goal[2] == "clear" and any(o.kind in self.ATTACK_KINDS and o.y > s.y for o in s.objects):
+                    # 攻撃が上にある間（ORB_AIM_FIRST）: 今撃つなら次は離し、今離すなら次に撃ってまた離す。その後は、ふだんの撃ち方を
+                    # 続けるとみなす（離した後に撃つのを入れないと、攻撃を撃ち落として通れる動きが、危ないと見えた）
+                    head = [FIRE, 0] if ov else [0, FIRE, 0]
+                    return head + [self.fire_at(t) for t in range(len(head) + 1, self.H + 1)]
                 return [ov] + [0] * (self.H - 1)
         if not self.fire_ok(s):
             return [0] * self.H
@@ -2216,7 +2250,8 @@ class Agent:
             self.boss_mode = True
             self.boss_watch(s)
             self.boss_frames += 1
-            self.goal = bg
+            if not (self.ORB_AIM_FIRST and self.clear_orb_now and self.goal is not None and self.goal[2] == "clear"):
+                self.goal = bg            # オーブを巻き込めるザコを狙えるときは、そちらが先
         elif self.boss_mode:
             self.boss_watch(s)
             self.boss_mode = False
@@ -2461,7 +2496,7 @@ class Agent:
         fire = self.fire_at(1) if self.fire_on else 0
         if self.fire_override(s) is not None:
             if self.goal[2] == "clear":
-                # 片付けている間: 撃つ相手に当たると分かるときだけ押して放す（自機より上に送られた攻撃があるときは、ふだんの撃ち方）
+                # 片付けている間: 撃つ相手に当たると分かるときだけ押して放す（自機より上に送られた攻撃があるときの決め方は fire_override）
                 fire = self.clear_fire(s)
             else:
                 # 待機位置で撃たない
@@ -3612,6 +3647,9 @@ def main():
     ap.add_argument("--no-orb-plan-stop", action="store_true",
                     help="オーブの編隊で、手順の失敗が決まったと先読みで分かっても、手順を途中でやめない"
                          "（既定では、すぐにやめて、オーブの起爆をねらう）")
+    ap.add_argument("--no-orb-aim-first", action="store_true",
+                    help="2026-12-27 までの動き: 連爆でオーブも倒れるザコを狙っているときも、送られた攻撃が上にあればふだんの撃ち方をし、"
+                         "ボスがいればボスの真下へ行く（既定では、そのザコに当たると分かった瞬間に撃ち、ボスより先に狙う）")
     ap.add_argument("--no-charge-room", action="store_true",
                     help="溜めている間も、端から離れることより、物体とのすき間を 6 ドットまで広げることを優先する"
                          "（既定では、溜めている間は、すき間が 3 ドットを超えていれば、端から離れるほうを選ぶ）")
@@ -3809,6 +3847,7 @@ def main():
         print("[agent] boss lure: lure returned reverse attacks into zako blasts to send boss attacks", file=sys.stderr)
     Agent.CHASE = not a.no_chase
     Agent.RESUME_NOW = not a.no_start_check
+    Agent.ORB_AIM_FIRST = not a.no_orb_aim_first
     global ZAKO_CLEAR
     zp_path = os.path.join(script_dir, "perfect", "tss_zako_paths.json.gz")
     if not a.no_zako_clear and os.path.exists(zp_path):

@@ -506,6 +506,12 @@ class ZakoClear:
         self.miss = 0             # 今の相手に当てられないフレームが続いた数
         self.shot_ys = []         # 画面にあるショットの Y（ショットの物体に空きがなければ、空く時刻をこれから見積もる）
         self.fire_from = 1        # 撃てるいちばん早い時刻（plan で決める）
+        self.wall = None          # ショットを遮るボスの範囲 (左, 右, 下, 上)（tss_p2_agent.Agent._boss_wall）。いなければ None
+
+    def _walled(self, x, y, zy):
+        """高さ y から真上に撃ったショット（X = x）が、高さ zy のザコに届く前に、ボスに当たるか"""
+        w = self.wall
+        return w is not None and w[0] <= x <= w[1] and y < w[3] and zy > w[2]
 
     def update(self, ram):
         """このフレームの各ザコの先の位置を引いておく: preds[枠] = [1 フレーム先, 2 フレーム先, …]（分からなくなるところまで。
@@ -560,6 +566,8 @@ class ZakoClear:
                 if sy > p[1] + half + self.HIT_Y:
                     break
                 if abs(p[0] - px) <= half + self.HIT_X and abs(p[1] - sy) <= half + self.HIT_Y:
+                    if self._walled(px, py, p[1]):
+                        break
                     return True
         return False
 
@@ -586,6 +594,8 @@ class ZakoClear:
             for y in hs:
                 if zy - y < self.MIN_UP:
                     continue
+                if self._walled(zx, y, zy):
+                    continue                    # ボスに遮られて届かない
                 j = max(0, -(-(zy - half - self.HIT_Y - y - SHOT_Y0) // vs))   # ショットが届くまでのフレーム数
                 tf = th - j
                 if tf < fire_from:

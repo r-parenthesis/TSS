@@ -2478,6 +2478,30 @@ The orb is not destroyed by shots, only by blasts or bombs. Of the 40 orbs on 2P
 - **Effect elsewhere**: in 24 matches each at the real pace (16.9 ms per frame, 3,000 frames per match, `--workers 3`), previous / new version: hits 0 / 0, bombs 1 / 1, perfects 84 / 86, attacks sent 1603 / 1657, mean reply time 0.36 / 0.36 ms. Nothing got worse.
 - **Real play in MAME**: in the test play of 2026-12-26 23:07 (10 rounds) it worked twice (frames 55778 and 77927, formations 1 and 27), and the orb was destroyed both times.
 
+**Aiming at a zako that takes the orb comes first (`Agent.ORB_AIM_FIRST`, `--no-orb-aim-first`, 2026-12-27)**
+- **Why**: in the test play of 2026-12-27 11:44, one orb escaped (frame 18370, formation 25). After the plan was stopped, zako clearing aimed at a zako whose chain also takes the orb, but hit it about 8 frames late, and its blast did not reach the orb.
+- **How**: only while clearing aims right now at a zako whose chain also takes the orb:
+  - **Shoot at the moment it hits**: also with a sent attack above the player, shoot as soon as the shot is known to hit. Before, an attack above meant firing at a fixed interval without looking at whether it hits. When it would not hit, the usual firing goes on and shoots down the attacks coming from above.
+  - **Before the boss**: with a boss on our own field, go to the position to shoot that zako, not under the boss.
+  - **Not from where the boss blocks the shot**: the boss stops shots, so they do not reach a zako above it. Positions below the boss's hit box (+-26 dots) widened by the shot's width (6 dots) are not used. If no other position is left, the boss is shot as before.
+- Moves without a hit still come first, and no bombs are used for the orb.
+- `--no-orb-aim-first` restores the previous behavior of all three.
+- **Care taken**: at first, "release A and shoot in the next frame" was simulated as "keep it released". Moves that get through by shooting down an attack then looked dangerous, and in one scene the orb was no longer destroyed. The lookahead now uses the firing that really follows.
+
+**Test** (with the clock stopped, to compare both versions under the same conditions; previous / new version)
+
+| | Orbs destroyed | Escaped | Hits on 2P | Bombs of 2P | Attacks sent | Perfects |
+|---|---|---|---|---|---|---|
+| 39 scenes that aimed at a zako that takes the orb x 8 kinds of start (312 runs) | 264 / 293 | 45 / 16 | 0 / 0 | 13 / 6 | 5480 / 5903 | 150 / 150 |
+| 71 formations in which an orb came to 2P x 3 (213 runs) | 190 / 195 | 13 / 8 | 0 / 0 | 5 / 3 | 4521 / 4735 | 177 / 176 |
+| 72 scenes in the middle of a round x 3 (216 runs) | 60 / 60 | 9 / 9 | 0 / 0 | 3 / 3 | 4565 / 4458 | 250 / 247 |
+| 22 scenes with bombs or hits x 4 (88 runs) | 5 / 5 | 0 / 0 | 0 / 0 | 16 / 16 | 1284 / 1282 | 21 / 19 |
+
+- In the scene that led to this, the orb escaped in 5 of 8 runs with the previous version and in none with the new one.
+- One scene got worse (formation 29, together with a boss): an orb that was destroyed with the previous version escaped in 3 of the 312 runs and in 2 of the 213 runs.
+- **Matches at the real pace** (24 each, 3,000 frames per match, `--workers 3`): hits 0 / 0, bombs 0 / 0, perfects 90 / 91, attacks sent 1669 / 1655, orbs that escaped 1 / 0, mean reply time 0.29 / 0.29 ms (maximum 23.8 / 25.4 ms). Nothing got worse.
+- **Replays of records** (4 records, 101,579 frames): with `--no-orb-aim-first`, all replies are the same as those of the previous version. The Japanese and English versions also reply the same.
+
 ## Luring returned reverse attacks into blasts to send a boss attack (`tss_boss_lure.py`, `--no-boss-lure`, 2026-12-22)
 
 Destroying 3 reverse attacks by blasts within one chain turns the third one into a boss attack (while our boss is not out; `docs/attacks.md`). When the opponent destroys 3 or more of our normal attacks, 3 or more reverse attacks come back, and we lure them into zako blasts. When a boss attack can be sent, a perfect plan is given up midway.

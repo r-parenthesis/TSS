@@ -1282,6 +1282,19 @@ class Agent:
     CLEAR_CHAIN_GAP = 3       # once no blasts are left and the count of zako destroyed by explosions has not grown for this many frames, the chain is over
     CLEAR_LOG = True
 
+    # The boss blocks shots (with ORB_AIM_FIRST; 2026-12-27): from below the boss's box (+-26 dots) widened by the shot's width, a shot
+    # does not reach the zako above it. Without knowing this, it kept shooting from under the boss's edge until the zako had passed
+    WALL_SHOT = 6 * DOT       # half width of a shot
+
+    def _boss_wall(self, s: State):
+        """The area of the boss that blocks shots (left, right, bottom, top). None without a boss, after it was destroyed, and early in its
+        entrance (while its body part has no box yet)"""
+        b = next((o for o in s.objects if o.kind == 20), None)
+        if b is None or b.box is None or b.hp <= 0 or not any(o.kind == 21 and o.box for o in s.objects):
+            return None
+        ylo, yhi, xlo, xhi = b.box
+        return (b.x + xlo - self.WALL_SHOT, b.x + xhi + self.WALL_SHOT, b.y + ylo, b.y + yhi)
+
     def clear_goal(self, s: State, perfect):
         """Goal (x, y, "clear", slot) when clearing, None otherwise"""
         zc = ZAKO_CLEAR
@@ -1302,6 +1315,7 @@ class Agent:
             if alive:
                 self.speed, self.shot_vy = SPD.p2_speeds(ram)
                 zc.update(ram)
+                zc.wall = self._boss_wall(s) if self.ORB_AIM_FIRST else None
                 if nonchain == 1 and chain_on:
                     # the chain after the trigger goes on: if every remaining zako is expected to be destroyed by the chain that
                     # continues from the blasts on the field now, or it is unknown, only move to the next shooting position
@@ -1356,14 +1370,31 @@ class Agent:
             return FIRE
         return 0
 
+    # Aiming at a zako that takes the orb comes first (ORB_AIM_FIRST; off with --no-orb-aim-first; 2026-12-27): while clearing
+    # (clear_goal) aims right now at a zako whose chain also takes the orb (clear_orb_now),
+    # (1) shoot at the moment the shot is known to hit even with a sent attack above the player (before, an attack above meant the
+    #     usual firing (3 frames pressed, 3 released), which does not look at whether it hits: the zako was hit late and its
+    #     blast did not reach the orb)
+    # (2) with a boss on our own field, go to the position to shoot that zako, not under the boss (boss_goal)
+    # Moves without a hit still come first
+    ORB_AIM_FIRST = True
+
     def fire_override(self, s: State):
         """When the actual A overrides the usual firing (fire_at), that A (0 or FIRE); None when it does not.
-        While clearing (clear_fire, when no sent attack is above the player) and while holding fire at the waiting position
+        While clearing (clear_fire, when no sent attack is above the player; also with one above, while aiming at a zako whose
+        chain takes the orb, when the shot is known to hit: ORB_AIM_FIRST) and while holding fire at the waiting position
         (GOAL_HOLD_FIRE)"""
         if self.goal is None or self.charge_fire is not None:
             return None
         if self.goal[2] == "clear" and not any(o.kind in self.ATTACK_KINDS and o.y > s.y for o in s.objects):
             return self.clear_fire(s, count=False)
+        if self.goal[2] == "clear" and self.ORB_AIM_FIRST and self.clear_orb_now and not self.clear_hold:
+            if self.clear_fire(s, count=False):
+                return FIRE
+            # a shot now would hit, but A was pressed in the previous frame: release it (to press again in the next frame)
+            if self.prev is not None and self.prev[2] & FIRE and ZAKO_CLEAR.fire_now(s.x, s.y, self.shot_vy or self.SHOT_VY):
+                return 0
+            # it would not hit: the usual firing (shoots down attacks coming from above)
         if (self.goal[2] == "wait" and max(abs(s.x - self.goal[0]), abs(s.y - self.goal[1])) <= self.GOAL_HOLD_FIRE
                 and not any(o.kind in (1, 2, 3) for o in s.objects)):
             return 0
@@ -1994,6 +2025,12 @@ class Agent:
         if self.FIRE_MATCH:
             ov = self.fire_override(s)
             if ov is not None:
+                if self.goal[2] == "clear" and any(o.kind in self.ATTACK_KINDS and o.y > s.y for o in s.objects):
+                    # with an attack above (ORB_AIM_FIRST): after a shot now, release; after a release now, shoot and release again. Then
+                    # the usual firing is assumed to go on (without the shot after the release, moves that get through by shooting
+                    # down the attack looked dangerous)
+                    head = [FIRE, 0] if ov else [0, FIRE, 0]
+                    return head + [self.fire_at(t) for t in range(len(head) + 1, self.H + 1)]
                 return [ov] + [0] * (self.H - 1)
         if not self.fire_ok(s):
             return [0] * self.H
@@ -2251,7 +2288,8 @@ class Agent:
             self.boss_mode = True
             self.boss_watch(s)
             self.boss_frames += 1
-            self.goal = bg
+            if not (self.ORB_AIM_FIRST and self.clear_orb_now and self.goal is not None and self.goal[2] == "clear"):
+                self.goal = bg            # a zako that takes the orb comes first when it can be aimed at
         elif self.boss_mode:
             self.boss_watch(s)
             self.boss_mode = False
@@ -2497,7 +2535,7 @@ class Agent:
         fire = self.fire_at(1) if self.fire_on else 0
         if self.fire_override(s) is not None:
             if self.goal[2] == "clear":
-                # while clearing: press and release only when the shot is known to hit the target (the usual firing when a sent attack is above the player)
+                # while clearing: press and release only when the shot is known to hit the target (with a sent attack above the player, fire_override decides)
                 fire = self.clear_fire(s)
             else:
                 # do not fire at the waiting position
@@ -3662,6 +3700,10 @@ def main():
     ap.add_argument("--no-orb-plan-stop", action="store_true",
                     help="in orb formations, do not stop a plan early even if the lookahead shows it is bound to fail "
                          "(by default it is stopped at once to detonate the orb)")
+    ap.add_argument("--no-orb-aim-first", action="store_true",
+                    help="the behavior before 2026-12-27: also while aiming at a zako whose chain takes the orb, use the usual firing when "
+                         "a sent attack is above, and go under the boss when there is one (by default, shoot at the moment the shot is "
+                         "known to hit that zako, and aim at it before the boss)")
     ap.add_argument("--no-charge-room", action="store_true",
                     help="also while charging, prefer widening the gap to objects up to 6 dots over staying away from the edges "
                          "(by default, while charging, it stays away from the edges as long as the gap is above 3 dots)")
@@ -3859,6 +3901,7 @@ def main():
         print("[agent] boss lure: lure returned reverse attacks into zako blasts to send boss attacks", file=sys.stderr)
     Agent.CHASE = not a.no_chase
     Agent.RESUME_NOW = not a.no_start_check
+    Agent.ORB_AIM_FIRST = not a.no_orb_aim_first
     global ZAKO_CLEAR
     zp_path = os.path.join(script_dir, "perfect", "tss_zako_paths.json.gz")
     if not a.no_zako_clear and os.path.exists(zp_path):
