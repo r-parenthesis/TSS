@@ -31,6 +31,7 @@ Everything is decided by reading a little RAM every frame.
 | `--no-charge-ex` | do not use it |
 | `--no-orb-over-charge` | keep charging even when an orb comes on our own field (by default the orb comes first; see "Our own orb comes first" below) |
 | `--no-charge-room` | also while charging, prefer widening the gap to objects over staying away from the edges (see "Staying away from the edges while charging" below) |
+| `--no-charge-quit` | keep charging even when every move is predicted to lose life (see "Stop charging and shoot when nothing else avoids damage" below) |
 | `--charge-config FILE` | another settings file (default `perfect/charge_ex.json`) |
 
 ## How charging works (game)
@@ -287,6 +288,36 @@ formation 12, was surrounded by the 4 zako of its own formation 12, and used a b
   `perfect/README_dodge.md`).
 - Replays of records (`20261226_230728` and `20261226_232922`, 40,476 frames): with `--no-charge-room`, all replies are the same as those of the
   previous version. By default, 229 replies differ, and all 21 places where they start to differ are while charging.
+
+### Stop charging and shoot when nothing else avoids damage (`CHARGE_QUIT`, `--no-charge-quit`, 2026-12-28)
+
+- **Why**: in round 15 of the test play on 2026-12-28 (frame 46935 of `20261228_195838`), the agent went into the bottom-right corner while
+  charging for an orb, was surrounded by zako and used a bomb. As long as it kept charging, there was no way out from about 30 frames before.
+  Releasing A and shooting would have avoided it even right before the bomb. Until then, "stop charging and shoot" was never compared while charging.
+- **How**: in normal play, while charging, only when every move, including the ones that turn once, is predicted to lose life within 24 frames
+  (`QUIT_LOOK`), the look-ahead also tries "release A for 2 frames, then move while shooting".
+  - If a move then loses no life, charging stops and that move is taken. No charge is started for the next 24 frames (`QUIT_FRAMES`).
+  - If there is none, it keeps charging as before (the condition for using a bomb is also the same).
+- It works for every kind of charge (formation 12, our boss's attack, orbs, reverse attacks). At level 2, the release sends the extra attacks.
+- It is shown as `[charge-quit] f...: every move loses life within 24 frames while charging ...`. `charge quits` in the final summary is the count.
+- **Trade-off**: one charge shot is lost. In an orb formation, the orb may escape.
+
+**Tests** (simulator; not yet confirmed in real play on MAME; previous / new version)
+
+| Test | Hits | Bombs | Other |
+|---|---|---|---|
+| The scene above (5 starts from 25 to 200 frames before the bomb x 8 variations, 40 runs) | 0 / 0 | 25 / 0 | attacks sent 261 / 317, orbs destroyed 28 / 12, escaped 1 / 17 |
+| The bomb of 12/27 (frame 116313 of `20261227_220526`; also 40 runs) | 0 / 0 | 4 / 0 | attacks sent 130 / 121 |
+| Other scenes (1,405 runs) | 4 / 4 | 176 / 176 | charging stopped 21 times; orbs destroyed and escaped are the same, perfects 856 / 857, attacks sent 22139 / 22157, K.O.s of 1P 708 / 705 |
+| Matches at real speed (3,000 frames), 24 each | 0 / 0 | 0 / 0 | charging was never stopped (the differences are variation between matches); perfects 88 / 85, attacks sent 1664 / 1621, mean reply time 0.39 / 0.39 ms |
+
+- Of the 28 orbs the previous version destroyed in the first scene, 25 broke within 60 frames after the bomb it used to escape.
+- Checking only from 16 or 12 frames before the damage (to keep charging longer) left 6 to 7 bombs in the first scene; charging again after
+  12 frames left 5.
+- Replays of records (18 records, 496,079 frames): with `--no-charge-quit`, all replies were the same as the previous version's, and the
+  Japanese and English versions gave the same replies. Charging stopped in 4 places, 2 of which are the two bomb scenes above.
+- It does not help when surrounded while not charging (round 13 of the same day, frame 23414).
+
 ## Charging for our own boss's attack (`tss_boss_charge.py`, 2026-12-25)
 
 This is separate from the charge above. It makes level-2 charged extra attacks reach the opponent's player **while the boss we sent is attacking**

@@ -292,6 +292,18 @@ class BossCharge:
         elif self.skip_plan and perfect is not None:
             perfect.charge_hold = True
 
+    def quit(self, st, frames):
+        """避けるために、溜めるのをやめて撃つことにした（Agent.CHARGE_QUIT）: frames フレームの間は溜め始めない。
+        段階 2 で放したなら、この攻撃には使い終わったことにする"""
+        if self.state == "hold":
+            self.stats["lost"] += 1
+            self.log(f"[boss-charge] f{st.frame}: stop charging to dodge (gauge {self.prev_gauge:#06x})")
+            if self.boss is not None and self.prev_gauge >= 2 * LEVEL:
+                self.boss["done"] = True
+            self.state = "idle"
+        self.want = None
+        self.cool = max(self.cool, self.now + frames)
+
     def interrupted(self):
         """ほかのしくみ（BossLure）が、このフレームの入力を決めた"""
         if self.state != "idle":

@@ -194,7 +194,7 @@ class ChargeEX:
         self.prev_gauge = 0
         self.rel_left = 0
         self.stats = {"planned": 0, "fired": 0, "late": 0, "skipped_late": 0, "broken": 0, "early_l3": 0, "timeout": 0,
-                      "not_target": 0, "pre_warning": 0, "recharge": 0, "cancelled": 0, "orb_first": 0}
+                      "not_target": 0, "pre_warning": 0, "recharge": 0, "cancelled": 0, "orb_first": 0, "quit": 0}
         self.errors = 0
         self.now = 0
         self.prev_dir = None      # 相手の向き（変わったら、次の編隊を選んだ）
@@ -306,6 +306,14 @@ class ChargeEX:
             return p["start"] - self.now <= self.PLAN_GUARD
         q = p.get("eta")
         return q is not None and q[1] - p["lead_hi"] <= self.PLAN_GUARD
+
+    def quit(self, st, frames):
+        """避けるために、溜めるのをやめて撃つことにした（Agent.CHARGE_QUIT）: 予定をやめ、frames フレームの間は溜め始めない"""
+        if self.state == "hold":
+            self.stats["quit"] += 1
+            self.log(f"[charge] f{st.frame}: stop charging to dodge (gauge {self.prev_gauge:#06x})")
+            self.state, self.plan = "idle", None
+        self.cool_until = max(self.cool_until, self.now + frames)
 
     def update(self, st, agent, perfect=None):
         """考えるフレームごとに、パーフェクトの手順・ふだんの動きより先に呼ぶ。agent.charge_fire を決める

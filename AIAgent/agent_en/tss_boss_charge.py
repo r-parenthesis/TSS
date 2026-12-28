@@ -293,6 +293,18 @@ class BossCharge:
         elif self.skip_plan and perfect is not None:
             perfect.charge_hold = True
 
+    def quit(self, st, frames):
+        """Charging was stopped to dodge while shooting (Agent.CHARGE_QUIT): do not start charging for frames frames.
+        If it was released at level 2, this attack counts as done"""
+        if self.state == "hold":
+            self.stats["lost"] += 1
+            self.log(f"[boss-charge] f{st.frame}: stop charging to dodge (gauge {self.prev_gauge:#06x})")
+            if self.boss is not None and self.prev_gauge >= 2 * LEVEL:
+                self.boss["done"] = True
+            self.state = "idle"
+        self.want = None
+        self.cool = max(self.cool, self.now + frames)
+
     def interrupted(self):
         """Another part (BossLure) decided the input of this frame"""
         if self.state != "idle":

@@ -988,6 +988,16 @@ class Agent:
     # go under that position first. MAME test 2026-12-07: going there only after it could be hit, own zako formations were often
     # left between us and the boss and blocked the way; 5 of 12 bosses left (time up), and kills took 355-509 frames. --no-boss-prep turns it off
     BOSS_PREP = True
+    # Stop charging and shoot when no move avoids damage (CHARGE_QUIT; off with --no-charge-quit; 2026-12-28): while A is held
+    # (charge_fire = "hold") and every move, including the ones that turn once, loses life within H frames, also look ahead with
+    # "release A, then move while shooting". If a move then loses no life, stop charging, take it, and do not charge again for
+    # QUIT_FRAMES frames (charge_fire = "quit"). If there is none, keep charging as before.
+    # Record 1228_195838, frame 46935: surrounded by zako in the bottom-right corner while charging, a bomb was used (releasing and
+    # shooting would still have avoided it right before that)
+    CHARGE_QUIT = True
+    QUIT_LOOK = 24            # check whether to stop when every move loses life within this many frames
+    QUIT_FRAMES = 24
+    QUIT_PERIOD = 4           # shooting period after that (frames; half pressed, half released). The first 2 frames are released, then shoot
     BOSS_OBJ = 0x3F00         # the boss body object on 2P's field ($103F00 = field base $10B400 - $7500)
 
     # Do not go where the boss and the edge close in (BOSS_PIN; off with --no-boss-pin; 2026-12-27): when ORB_AIM_FIRST would aim at
@@ -2006,6 +2016,9 @@ class Agent:
         self.emergencies = 0      # number of times moves changing direction midway were examined
         self.frame_t0 = None      # when this frame's state arrived (time.perf_counter(); set by serve)
         self.budget_cuts = 0      # number of times some candidates were not evaluated because of the time limit (EVAL_BUDGET_MS)
+        self.charge_quits = 0     # times charging was stopped to shoot (CHARGE_QUIT)
+        self.quit_at = None       # when charging was stopped (game logic count; only for QUIT_FRAMES frames after that)
+        self.quit_t0 = 0          # fire_timer at that time
         self.budget_skips = 0     # number of times moves changing direction midway were not examined because of the time limit
         self.death_center_n = 0   # DEATH_CENTER: frames the center move was chosen
         self.death_center_on = False
@@ -2034,6 +2047,9 @@ class Agent:
             return FIRE
         if cf == "release" and t <= 2:
             return 0
+        if cf == "quit":
+            k = self.fire_timer + t - 1 - self.quit_t0 - 2
+            return FIRE if k >= 0 and k % self.QUIT_PERIOD < self.QUIT_PERIOD // 2 else 0
         p = self.BOSS_FIRE_PERIOD if self.boss_mode else 6
         return FIRE if (self.fire_timer + t - 1) % p < max(1, p // 2) else 0
 
@@ -2532,6 +2548,10 @@ class Agent:
                 scored += [(key(p, ev), p, ev) for p, ev in zip(plans, evs2) if ev is not None]
                 scored.sort(key=lambda x: x[0], reverse=True)
                 self.emergencies += 1
+                if self.CHARGE_QUIT and self.charge_fire == "hold" and scored[0][2][6] <= self.QUIT_LOOK:
+                    q = self.quit_moves(s, key, k, deadline)      # can it be avoided by releasing the charge and shooting
+                    if q:
+                        scored = q
             is_center = (lambda m: center is not None and ((isinstance(m, list) and m == cseq) or
                                                            (calias is not None and m == calias)))
             if lock is not None and self.CENTER_HOLD and not is_center(scored[0][1]):
@@ -2631,6 +2651,36 @@ class Agent:
         self.fire_timer += 1
         self.prev = (s.x, s.y, bits)
         return bits
+
+    def quit_moves(self, s: State, key, k: int, deadline=None):
+        """The candidates (best first) when charging stops and we move while shooting. None if every move loses life (keep charging).
+        Otherwise charge_fire becomes "quit" (CHARGE_QUIT). First holding each of the 9 directions, then also turning once"""
+        t0 = self.quit_t0
+        self.charge_fire, self.quit_t0 = "quit", self.fire_timer
+        out = []
+        for plans, share in ((list(MOVES), 0), ([[a] * k + [b] * (self.H - k) for a in MOVES for b in MOVES if b != a], k)):
+            if deadline is not None and time.perf_counter() >= deadline:
+                break
+            out += [(key(p, ev), p, ev) for p, ev in zip(plans, self.evaluate_plans(s, plans, share=share, deadline=deadline))
+                    if ev is not None]
+            if any(e[2][6] > self.H for e in out):
+                out.sort(key=lambda x: x[0], reverse=True)
+                self.quit_at = s.ticks if s.ticks is not None else s.frame
+                self.charge_quits += 1
+                gauge = 0 if s.ram is None else s.ram[0xD088] << 8 | s.ram[0xD089]
+                print(f"[charge-quit] f{s.frame}: every move loses life within {self.H} frames while charging (gauge {gauge:#06x}): "
+                      f"release and shoot instead", file=sys.stderr, flush=True)
+                return out
+        self.charge_fire, self.quit_t0 = "hold", t0
+        return None
+
+    def quitting(self, s: State) -> bool:
+        """Whether we are within QUIT_FRAMES frames after charging was stopped"""
+        if self.quit_at is None:
+            return False
+        if not 0 <= (s.ticks if s.ticks is not None else s.frame) - self.quit_at < self.QUIT_FRAMES:
+            self.quit_at = None
+        return self.quit_at is not None
 
     last_first_hit = H + 1
     fire_on = False
@@ -3209,6 +3259,8 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                                 import traceback
                                 print(f"[reverse-shot] ERROR at frame {st.frame} (#{revs_err}):\n{traceback.format_exc()}",
                                       file=sys.stderr, flush=True)
+                    if agent.quitting(st) and agent.charge_fire is None:
+                        agent.charge_fire = "quit"      # charging has just been stopped: shoot without charging again (CHARGE_QUIT)
                     try:
                         pb = perfect.step(st) if perfect is not None and lb is None else None
                     finally:
@@ -3254,12 +3306,17 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                             if rg is not None:
                                 agent.goal = rg
                         g0 = agent.goal
+                        n_quit = agent.charge_quits
                         bits = agent.decide(st)
+                        if agent.charge_quits != n_quit:
+                            for c in (charge, orbc, bossc, revs):     # charging was stopped (CHARGE_QUIT): tell the charging parts too
+                                if c is not None:
+                                    c.quit(st, agent.QUIT_FRAMES)
                         if getattr(perfect, "survey", None) is not None:
                             _survey_note(perfect, st, _survey_cat(agent, perfect, st, g0, bits), agent)
                         if NEXT_HINT and hasattr(agent, "next_hint"):
                             hint = _next_hint(agent, bits)
-                        if agent.charge_fire is not None:
+                        if agent.charge_fire in ("hold", "release"):
                             # charged shot: keep A pressed / release it (the normal fire pattern is not used)
                             bits = (bits & ~FIRE) | agent.fire_at(1)
                             if hint is not None:
@@ -3490,7 +3547,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                   f"gave up during plans {getattr(perfect, 'death_aborts', 0)}", file=sys.stderr)
             print(f"[agent] plans chosen by the player's side: {getattr(perfect, 'side_picks', 0)} "
                   f"(right after contact: {getattr(perfect, 'slow_picks', 0)})", file=sys.stderr)
-        print(f"[agent] MAME disconnected (decided {decided}, skipped {skipped}, mid-logic {mid_skips}, errors {errors}, broken {bad}, boss-rush frames {agent.boss_frames}, bosses destroyed {agent.boss_kills} / left {agent.boss_escapes}, reaper-center moves {agent.death_center_n}, center holds {agent.center_holds}, emergencies {agent.emergencies}, budget cuts {agent.budget_cuts} / emergency skips {agent.budget_skips})", file=sys.stderr)
+        print(f"[agent] MAME disconnected (decided {decided}, skipped {skipped}, mid-logic {mid_skips}, errors {errors}, broken {bad}, boss-rush frames {agent.boss_frames}, bosses destroyed {agent.boss_kills} / left {agent.boss_escapes}, reaper-center moves {agent.death_center_n}, center holds {agent.center_holds}, emergencies {agent.emergencies}, charge quits {agent.charge_quits}, budget cuts {agent.budget_cuts} / emergency skips {agent.budget_skips})", file=sys.stderr)
         if ZAKO_CLEAR is not None:
             zs_ = ZAKO_CLEAR.zp.stats
             print(f"[agent] zako clearing: {agent.clear_stats['episodes']} times, {agent.clear_stats['frames']} frames, "
@@ -3757,6 +3814,8 @@ def main():
                          "(by default it is stopped at once to detonate the orb)")
     ap.add_argument("--no-freeze-orb", action="store_true",
                     help="also while there is an orb, look past the freeze at the start of a Fever only when something seems to hit within 24 frames (the previous behavior; by default, always look past it while there is an orb)")
+    ap.add_argument("--no-charge-quit", action="store_true",
+                    help="keep charging even when every move is predicted to lose life within 24 frames (by default, charging stops if releasing and shooting avoids it)")
     ap.add_argument("--no-boss-pin", action="store_true",
                     help="aim at a zako that takes the orb before the boss also when the boss coming down would close the way out at the edge (by default, the boss comes first then)")
     ap.add_argument("--no-orb-aim-first", action="store_true",
@@ -3964,6 +4023,7 @@ def main():
     Agent.ORB_AIM_FIRST = not a.no_orb_aim_first
     Agent.FREEZE_ORB = not a.no_freeze_orb
     Agent.BOSS_PIN = not a.no_boss_pin
+    Agent.CHARGE_QUIT = not a.no_charge_quit
     global ZAKO_CLEAR
     zp_path = os.path.join(script_dir, "perfect", "tss_zako_paths.json.gz")
     if not a.no_zako_clear and os.path.exists(zp_path):

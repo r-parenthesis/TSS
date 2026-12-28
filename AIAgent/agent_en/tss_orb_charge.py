@@ -150,6 +150,7 @@ class OrbCharge:
         self.goal = None          # (X, Y, until) goal position in normal play
         self.cands, self.cres = [], []
         self.last_now = -99
+        self.quit_until = 0       # until when not to charge after it was stopped to dodge (quit)
         self.released_at = None   # frame of the aimed release
         self.agent = None
         self.base = None          # (frame checked, expected frame destroyed by other blasts, expected escape frame, orb slot)
@@ -225,6 +226,9 @@ class OrbCharge:
         use = (in_round and not fever and (self.orb_slot is not None or pending) and gmax >= self.LEVEL1
                and ram[0x5940] not in (5, 6) and not (charge is not None and charge.busy()))
         plan = perfect is not None and getattr(perfect, "active", None)
+        if now < self.quit_until:
+            self.holding, self.mode = False, None      # charging has just been stopped to dodge (quit)
+            return
         if charge is not None and charge.busy():
             self.holding = False          # ChargeEX decides A (if we were holding, it uses that charge as it is)
             return
@@ -288,6 +292,13 @@ class OrbCharge:
         self._hold("play")
         agent.charge_fire = "hold"
         self.stats["hold_frames"] += 1
+
+    def quit(self, st, frames):
+        """Charging was stopped to dodge while shooting (Agent.CHARGE_QUIT): do not charge for frames frames"""
+        if self.want == "hold" and st.ram is not None and _u16(st.ram, GAUGE) >= self.LEVEL1:
+            self.released_at = self.now
+        self.quit_until = self.now + frames
+        self.want, self.mode, self.holding = None, None, False
 
     def goal_for(self, st):
         """Goal position (X, Y, "orb") in normal play, or None. The lookahead that picks it also advances here, a little at a time"""

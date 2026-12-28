@@ -143,6 +143,7 @@ class OrbCharge:
         self.goal = None          # (X, Y, まで) ふだんの動きの目標の位置
         self.cands, self.cres = [], []
         self.last_now = -99
+        self.quit_until = 0       # 避けるために溜めるのをやめた後（quit）、溜めない終わりの時刻
         self.released_at = None   # 起爆をねらって放したフレーム
         self.agent = None
         self.base = None          # (調べたフレーム, ほかの爆風で壊れる見込みのフレーム, 逃げる見込みのフレーム, オーブの枠)
@@ -218,6 +219,9 @@ class OrbCharge:
         use = (in_round and not fever and (self.orb_slot is not None or pending) and gmax >= self.LEVEL1
                and ram[0x5940] not in (5, 6) and not (charge is not None and charge.busy()))
         plan = perfect is not None and getattr(perfect, "active", None)
+        if now < self.quit_until:
+            self.holding, self.mode = False, None      # 避けるために溜めるのをやめた直後（quit）
+            return
         if charge is not None and charge.busy():
             self.holding = False          # ChargeEX が A を決める（押し続けていたなら、その溜めをそのまま使う）
             return
@@ -281,6 +285,13 @@ class OrbCharge:
         self._hold("play")
         agent.charge_fire = "hold"
         self.stats["hold_frames"] += 1
+
+    def quit(self, st, frames):
+        """避けるために、溜めるのをやめて撃つことにした（Agent.CHARGE_QUIT）: frames フレームの間は溜めない"""
+        if self.want == "hold" and st.ram is not None and _u16(st.ram, GAUGE) >= self.LEVEL1:
+            self.released_at = self.now
+        self.quit_until = self.now + frames
+        self.want, self.mode, self.holding = None, None, False
 
     def goal_for(self, st):
         """ふだんの動きの目標の位置 (X, Y, "orb")。なければ None。目標を選ぶ先読みも、ここで少しずつ進める"""
