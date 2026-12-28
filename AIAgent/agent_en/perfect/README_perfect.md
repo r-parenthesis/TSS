@@ -2360,6 +2360,12 @@ Computing the guess takes 0.05-0.07 ms on average while a plan runs, and 0.004 m
 - It took 3-5 ms per frame in the dangerous cases.
 - In the MAME smoke run (still running), the `[freeze]` lines show the agent switching moves. No errors so far.
 
+**Always look while there is an orb (`Agent.FREEZE_ORB`, `--no-freeze-orb`, 2026-12-27)**
+- **Why**: at frame 44602 of the test play of 2026-12-27 21:01, a bomb was used right after an orb was destroyed. The detonation started a Fever and the freeze, and a nearby boss attack would have hit right after it.
+- **Why it was missed**: step 1 above looks only when a box hits within H frames. The lookahead counts the frozen frames in H too, so close to the freeze nothing seemed to hit and no check was made.
+- **Change**: while there is an orb on either field, the check is also made when no box seems to hit. Steps 2 and later are the same.
+- `--no-freeze-orb` restores the previous behavior. The test results are at the end of the section on destroying the orb (`BOSS_PIN`).
+
 ## One-shot, Fever chain bridge and spawn shot (`ONE_SHOT`, `FEVER_BRIDGE`, `FEVER_SPAWN`, 2026-12-19 to 20)
 
 All three are in `PerfectPlayer` (`tss_perfect_play.py`) and on by default. Turn them off with `--no-one-shot`, `--no-fever-bridge` and `--no-fever-spawn`.
@@ -2501,6 +2507,31 @@ The orb is not destroyed by shots, only by blasts or bombs. Of the 40 orbs on 2P
 - One scene got worse (formation 29, together with a boss): an orb that was destroyed with the previous version escaped in 3 of the 312 runs and in 2 of the 213 runs.
 - **Matches at the real pace** (24 each, 3,000 frames per match, `--workers 3`): hits 0 / 0, bombs 0 / 0, perfects 90 / 91, attacks sent 1669 / 1655, orbs that escaped 1 / 0, mean reply time 0.29 / 0.29 ms (maximum 23.8 / 25.4 ms). Nothing got worse.
 - **Replays of records** (4 records, 101,579 frames): with `--no-orb-aim-first`, all replies are the same as those of the previous version. The Japanese and English versions also reply the same.
+
+**Do not go where the boss and the edge close in (`Agent.BOSS_PIN`, `--no-boss-pin`, 2026-12-27)**
+- **Why**: a bomb was used at frame 30800 of the test play of 2026-12-27 16:31. Because of `ORB_AIM_FIRST`, the agent aimed at a zako at the left edge before the boss, and the boss came down and closed the way out.
+- **How**: when a zako that takes the orb would be aimed at before the boss, and both of these hold, the boss is shot as usual instead of going after the zako:
+  - The room between the boss (widened by the shot's width) and the edge, on the side of the shooting position, is narrower than 28 dots (`BOSS_PIN_ROOM`).
+  - It is still narrow 60 frames later (`BOSS_PIN_LOOK`), and the boss has come down close to the height of the shooting position (within 40 dots, `BOSS_PIN_ABOVE`).
+- The lookahead runs only once every 8 frames and takes less than 1 ms. Once the boss is seen to come down, the boss comes first for 60 frames.
+- It is shown as `[boss] f...: the boss will come down beside the position ...`. `--no-boss-pin` restores the previous behavior.
+- **Trade-off**: fewer bombs, but a few more orbs escape.
+
+**Test** (version with both `FREEZE_ORB` and `BOSS_PIN`; with the clock stopped, to compare under the same conditions; previous / new version)
+
+| | Bombs of 2P | Orbs that escaped | Hits on 2P | Attacks sent | Perfects |
+|---|---|---|---|---|---|
+| Bomb scene B (frame 30800 of 16:31) x 32 | 24 / 16 | 0 / 4 | 0 / 0 | 965 / 960 | - |
+| Bomb scene D (frame 44602 of 21:01) x 32 | 2 / 0 | 0 / 0 | 0 / 0 | 766 / 776 | - |
+| 39 scenes that aimed at a zako that takes the orb x 8 kinds of start (312 runs) | 6 / 7 | 16 / 16 | 0 / 0 | 5903 / 5672 | 150 / 154 |
+| 71 formations in which an orb came to 2P x 3 (213 runs) | 3 / 3 | 8 / 10 | 0 / 0 | 4735 / 4572 | 176 / 181 |
+| 72 scenes in the middle of a round x 3 (216 runs) | 3 / 0 | 9 / 12 | 0 / 0 | 4458 / 4362 | 247 / 247 |
+| 22 scenes with bombs or hits x 4 (88 runs) | 16 / 17 | 0 / 0 | 0 / 0 | 1282 / 1289 | 19 / 20 |
+
+- The 16 bombs left in scene B come from the starts 60 and 100 frames before the bomb (8 each), the same number as with the previous version. From the starts 150 and 220 frames before, they went from 8 to 0.
+- The room and the other values were chosen by looking at scene B and 3 of the 39 scenes.
+- **Matches at the real pace** (24 each, 3,000 frames per match, `--workers 3`): no hits on 2P, no bombs by 2P and no errors with either version. 88 / 90 perfects, 1,644 / 1,665 attacks sent, 20 / 20 orbs destroyed, 0.37 / 0.36 ms per reply on average. `BOSS_PIN` never came into play in these matches.
+- **Replays of records** (10 records, 267,033 frames): with both options off, all replies are the same as those of the previous version. The Japanese and English versions also reply the same.
 
 ## Luring returned reverse attacks into blasts to send a boss attack (`tss_boss_lure.py`, `--no-boss-lure`, 2026-12-22)
 

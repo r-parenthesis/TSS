@@ -928,6 +928,10 @@ class Agent:
     FREEZE_PROBE = 11
     FREEZE_ACT = 16
     FREEZE_CANDS = 12
+    # オーブがある間は毎回確かめる（FREEZE_ORB。--no-freeze-orb で止める。2026-12-27）: オーブを起爆するとフィーバーが始まって止まる。
+    # 先読みは停止中のフレームも数えるので、停止が近いときは「H フレーム以内に箱が当たらない」と見えて、上の確認が始まらなかった
+    # （記録 1227_211245 の 44564 フレーム目: 起爆の 2 フレーム前まで安全と見え、停止が明けてすぐボスアタックに当たるのでボムを使った）
+    FREEZE_ORB = True
                                # （手順は「編隊が始まったときにショットが出ていない」状態で作ってある）
 
     # 撃つ目標があるときだけ撃つ（編隊の合間などに撃ったショットが、次の編隊に当たってしまうのを防ぐ）
@@ -974,6 +978,45 @@ class Agent:
     # 12 体のうち 5 体を時間切れで逃がした（撃破までも 355〜509 フレーム）。--no-boss-prep で止める
     BOSS_PREP = True
     BOSS_OBJ = 0x3F00         # 2P のフィールドのボスの本体の物体（$103F00 = フィールドの基準 $10B400 − $7500）
+
+    # ボスと端に挟まれる所へは行かない（BOSS_PIN。--no-boss-pin で止める。2026-12-27）: ORB_AIM_FIRST で、ボスより先にオーブを
+    # 巻き込めるザコを狙うとき、撃つ位置のある側の、ボス（ショットの幅を足した範囲）と端の間が BOSS_PIN_ROOM より狭く、
+    # BOSS_PIN_LOOK フレーム後のボスも狭いまま、撃つ位置の高さの近く（BOSS_PIN_ABOVE 以内）まで降りてくるなら、ザコを追わずに
+    # ふだんどおりボスを撃つ。先読みは BOSS_PIN_EVERY フレームに 1 回だけで、降りてくると分かったら BOSS_PIN_HOLD フレームの間続ける。
+    # 記録 1227_163159 の 30800 フレーム目: 左端でザコを狙ううちに、降りてきたボスと端の間に挟まれてボムを使った
+    BOSS_PIN = True
+    BOSS_PIN_ROOM = 28 * DOT
+    BOSS_PIN_LOOK = 60
+    BOSS_PIN_ABOVE = 40 * DOT
+    BOSS_PIN_EVERY = 8
+    BOSS_PIN_HOLD = 60
+    pin_seen = (-999, False)
+
+    def boss_pin(self, s: State) -> bool:
+        """今の目標（self.goal）へ行くと、ボスと端の間に挟まれそうか"""
+        w = self._boss_wall(s)
+        if w is None or GAME_SIM is None or s.regs is None:
+            return False
+        gx, gy = self.goal[0], self.goal[1]
+        left = gx < s.boss.x
+        room = w[0] - FIELD_X[0] if left else FIELD_X[1] - w[1]
+        if room >= self.BOSS_PIN_ROOM:
+            return False
+        f0, res = self.pin_seen
+        if 0 <= s.frame - f0 < (self.BOSS_PIN_HOLD if res else self.BOSS_PIN_EVERY):
+            return res
+        res = False
+        if GAME_SIM.predict_run(s.ram, s.regs, self.BOSS_PIN_LOOK, kinds=(), p2_input=0, p1_input=s.ram[0xFD96]):
+            b = bytes(GAME_SIM.u.mem_read(0x100000 + self.BOSS_OBJ, 0x100))
+            if b[0x28] and b[0x7B] == 20 and b[0xB2] != 2:
+                dx = (b[2] << 8 | b[3]) - s.boss.x
+                room2 = room + (dx if left else -dx)
+                res = room2 < self.BOSS_PIN_ROOM and (b[0] << 8 | b[1]) - gy < self.BOSS_PIN_ABOVE
+                if res:
+                    print(f"[boss] f{s.frame}: the boss will come down beside the position to shoot the zako that takes the orb "
+                          f"(room to the edge {room / DOT:.0f} -> {room2 / DOT:.0f} dots): the boss comes first", file=sys.stderr, flush=True)
+        self.pin_seen = (s.frame, res)
+        return res
 
     def boss_goal(self, s: State):
         """ボスを撃つ位置 (x, y, "boss", None)。ボスがいない・倒した後なら None。
@@ -2052,6 +2095,11 @@ class Agent:
             pass
         return res["fz"], res["hit"]
 
+    def orb_near_fever(self, s: State) -> bool:
+        """どちらかのフィールドにオーブ（種類 3）があるか"""
+        m = s.ram
+        return any(m[o + 0x28] and m[o + 0x7B] == 3 for a in (0x3400, 0x0000) for o in range(a, a + 30 * 0x100, 0x100))
+
     def freeze_check(self, s: State, scored, plan, ev):
         """停止を見込んだ確認（FREEZE_LOOK を参照）。戻り値は (使う動き, その評価, 停止の前にボムを使うか)"""
         st = self.stats
@@ -2250,7 +2298,8 @@ class Agent:
             self.boss_mode = True
             self.boss_watch(s)
             self.boss_frames += 1
-            if not (self.ORB_AIM_FIRST and self.clear_orb_now and self.goal is not None and self.goal[2] == "clear"):
+            if not (self.ORB_AIM_FIRST and self.clear_orb_now and self.goal is not None and self.goal[2] == "clear"
+                    and not (self.BOSS_PIN and self.boss_pin(s))):
                 self.goal = bg            # オーブを巻き込めるザコを狙えるときは、そちらが先
         elif self.boss_mode:
             self.boss_watch(s)
@@ -2454,7 +2503,9 @@ class Agent:
             _, plan, ev = scored[0]
             # フィーバー開始の停止が近いとき: 停止を除いて数えて被弾するなら、動きを替えるか、停止の前にボムを使う（FREEZE_LOOK）
             fz_bomb = False
-            if (self.FREEZE_LOOK and use_sim and s.regs is not None and ev[0] <= self.H and ev[6] > self.DANGER_BOMB
+            # オーブがあれば、箱が H フレーム以内に当たらないと見えるときも確かめる（FREEZE_ORB）
+            if (self.FREEZE_LOOK and use_sim and s.regs is not None and ev[6] > self.DANGER_BOMB
+                    and (ev[0] <= self.H or (self.FREEZE_ORB and self.orb_near_fever(s)))
                     and not (s.ram[0xBB42] | s.ram[0xBB43])):
                 plan, ev, fz_bomb = self.freeze_check(s, scored, plan, ev)
             if is_center(plan):
@@ -3647,6 +3698,10 @@ def main():
     ap.add_argument("--no-orb-plan-stop", action="store_true",
                     help="オーブの編隊で、手順の失敗が決まったと先読みで分かっても、手順を途中でやめない"
                          "（既定では、すぐにやめて、オーブの起爆をねらう）")
+    ap.add_argument("--no-freeze-orb", action="store_true",
+                    help="オーブがある間も、24 フレーム以内に物体が当たると見えるときだけ、フィーバー開始の停止を見込む（これまでの動き。既定では、オーブがある間は毎回見込む）")
+    ap.add_argument("--no-boss-pin", action="store_true",
+                    help="降りてくるボスと画面の端の間に挟まれそうでも、オーブを巻き込めるザコをボスより先に狙う（既定では、挟まれそうならボスを先に撃つ）")
     ap.add_argument("--no-orb-aim-first", action="store_true",
                     help="2026-12-27 までの動き: 連爆でオーブも倒れるザコを狙っているときも、送られた攻撃が上にあればふだんの撃ち方をし、"
                          "ボスがいればボスの真下へ行く（既定では、そのザコに当たると分かった瞬間に撃ち、ボスより先に狙う）")
@@ -3848,6 +3903,8 @@ def main():
     Agent.CHASE = not a.no_chase
     Agent.RESUME_NOW = not a.no_start_check
     Agent.ORB_AIM_FIRST = not a.no_orb_aim_first
+    Agent.FREEZE_ORB = not a.no_freeze_orb
+    Agent.BOSS_PIN = not a.no_boss_pin
     global ZAKO_CLEAR
     zp_path = os.path.join(script_dir, "perfect", "tss_zako_paths.json.gz")
     if not a.no_zako_clear and os.path.exists(zp_path):

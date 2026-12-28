@@ -938,6 +938,11 @@ class Agent:
     FREEZE_PROBE = 11
     FREEZE_ACT = 16
     FREEZE_CANDS = 12
+    # Always look while there is an orb (FREEZE_ORB; off with --no-freeze-orb; 2026-12-27): destroying an orb starts a Fever and the
+    # freeze. The lookahead counts the frozen frames too, so close to the freeze it saw "no box hit within H frames" and the check
+    # above did not start (record 1227_211245, frame 44564: it looked safe up to 2 frames before the detonation; a boss attack would
+    # have hit right after the freeze, so a bomb was used)
+    FREEZE_ORB = True
                                # (plans are made in the state "no shots out when the formation starts")
 
     # fire only when there is a target (prevents shots fired between formations from hitting the next formation)
@@ -984,6 +989,46 @@ class Agent:
     # left between us and the boss and blocked the way; 5 of 12 bosses left (time up), and kills took 355-509 frames. --no-boss-prep turns it off
     BOSS_PREP = True
     BOSS_OBJ = 0x3F00         # the boss body object on 2P's field ($103F00 = field base $10B400 - $7500)
+
+    # Do not go where the boss and the edge close in (BOSS_PIN; off with --no-boss-pin; 2026-12-27): when ORB_AIM_FIRST would aim at
+    # a zako that takes the orb before the boss, and the room between the boss (widened by the shot's width) and the edge, on the side
+    # of the shooting position, is narrower than BOSS_PIN_ROOM, and BOSS_PIN_LOOK frames later it is still narrow and the boss has come
+    # down close to the height of the shooting position (within BOSS_PIN_ABOVE), shoot the boss as usual instead of going after the
+    # zako. The lookahead runs only once every BOSS_PIN_EVERY frames; once the boss is seen to come down, this holds for BOSS_PIN_HOLD
+    # frames. Record 1227_163159, frame 30800: while aiming at the left edge, the boss came down, closed the way out, and a bomb was used
+    BOSS_PIN = True
+    BOSS_PIN_ROOM = 28 * DOT
+    BOSS_PIN_LOOK = 60
+    BOSS_PIN_ABOVE = 40 * DOT
+    BOSS_PIN_EVERY = 8
+    BOSS_PIN_HOLD = 60
+    pin_seen = (-999, False)
+
+    def boss_pin(self, s: State) -> bool:
+        """Would going to the current goal (self.goal) get the player caught between the boss and the edge?"""
+        w = self._boss_wall(s)
+        if w is None or GAME_SIM is None or s.regs is None:
+            return False
+        gx, gy = self.goal[0], self.goal[1]
+        left = gx < s.boss.x
+        room = w[0] - FIELD_X[0] if left else FIELD_X[1] - w[1]
+        if room >= self.BOSS_PIN_ROOM:
+            return False
+        f0, res = self.pin_seen
+        if 0 <= s.frame - f0 < (self.BOSS_PIN_HOLD if res else self.BOSS_PIN_EVERY):
+            return res
+        res = False
+        if GAME_SIM.predict_run(s.ram, s.regs, self.BOSS_PIN_LOOK, kinds=(), p2_input=0, p1_input=s.ram[0xFD96]):
+            b = bytes(GAME_SIM.u.mem_read(0x100000 + self.BOSS_OBJ, 0x100))
+            if b[0x28] and b[0x7B] == 20 and b[0xB2] != 2:
+                dx = (b[2] << 8 | b[3]) - s.boss.x
+                room2 = room + (dx if left else -dx)
+                res = room2 < self.BOSS_PIN_ROOM and (b[0] << 8 | b[1]) - gy < self.BOSS_PIN_ABOVE
+                if res:
+                    print(f"[boss] f{s.frame}: the boss will come down beside the position to shoot the zako that takes the orb "
+                          f"(room to the edge {room / DOT:.0f} -> {room2 / DOT:.0f} dots): the boss comes first", file=sys.stderr, flush=True)
+        self.pin_seen = (s.frame, res)
+        return res
 
     def boss_goal(self, s: State):
         """Position to shoot the boss from (x, y, "boss", None). None if there is no boss or it is destroyed.
@@ -2089,6 +2134,11 @@ class Agent:
             pass
         return res["fz"], res["hit"]
 
+    def orb_near_fever(self, s: State) -> bool:
+        """Is there an orb (kind 3) on either field?"""
+        m = s.ram
+        return any(m[o + 0x28] and m[o + 0x7B] == 3 for a in (0x3400, 0x0000) for o in range(a, a + 30 * 0x100, 0x100))
+
     def freeze_check(self, s: State, scored, plan, ev):
         """The check that looks past the freeze (see FREEZE_LOOK). Returns (the move to use, its evaluation, bomb before the freeze)"""
         st = self.stats
@@ -2288,7 +2338,8 @@ class Agent:
             self.boss_mode = True
             self.boss_watch(s)
             self.boss_frames += 1
-            if not (self.ORB_AIM_FIRST and self.clear_orb_now and self.goal is not None and self.goal[2] == "clear"):
+            if not (self.ORB_AIM_FIRST and self.clear_orb_now and self.goal is not None and self.goal[2] == "clear"
+                    and not (self.BOSS_PIN and self.boss_pin(s))):
                 self.goal = bg            # a zako that takes the orb comes first when it can be aimed at
         elif self.boss_mode:
             self.boss_watch(s)
@@ -2493,7 +2544,9 @@ class Agent:
             _, plan, ev = scored[0]
             # A freeze at the start of a Fever is near: if hit counting only the moving frames, switch the move or bomb before it (FREEZE_LOOK)
             fz_bomb = False
-            if (self.FREEZE_LOOK and use_sim and s.regs is not None and ev[0] <= self.H and ev[6] > self.DANGER_BOMB
+            # With an orb, look also when no box seems to hit within H frames (FREEZE_ORB)
+            if (self.FREEZE_LOOK and use_sim and s.regs is not None and ev[6] > self.DANGER_BOMB
+                    and (ev[0] <= self.H or (self.FREEZE_ORB and self.orb_near_fever(s)))
                     and not (s.ram[0xBB42] | s.ram[0xBB43])):
                 plan, ev, fz_bomb = self.freeze_check(s, scored, plan, ev)
             if is_center(plan):
@@ -3700,6 +3753,10 @@ def main():
     ap.add_argument("--no-orb-plan-stop", action="store_true",
                     help="in orb formations, do not stop a plan early even if the lookahead shows it is bound to fail "
                          "(by default it is stopped at once to detonate the orb)")
+    ap.add_argument("--no-freeze-orb", action="store_true",
+                    help="also while there is an orb, look past the freeze at the start of a Fever only when something seems to hit within 24 frames (the previous behavior; by default, always look past it while there is an orb)")
+    ap.add_argument("--no-boss-pin", action="store_true",
+                    help="aim at a zako that takes the orb before the boss also when the boss coming down would close the way out at the edge (by default, the boss comes first then)")
     ap.add_argument("--no-orb-aim-first", action="store_true",
                     help="the behavior before 2026-12-27: also while aiming at a zako whose chain takes the orb, use the usual firing when "
                          "a sent attack is above, and go under the boss when there is one (by default, shoot at the moment the shot is "
@@ -3902,6 +3959,8 @@ def main():
     Agent.CHASE = not a.no_chase
     Agent.RESUME_NOW = not a.no_start_check
     Agent.ORB_AIM_FIRST = not a.no_orb_aim_first
+    Agent.FREEZE_ORB = not a.no_freeze_orb
+    Agent.BOSS_PIN = not a.no_boss_pin
     global ZAKO_CLEAR
     zp_path = os.path.join(script_dir, "perfect", "tss_zako_paths.json.gz")
     if not a.no_zako_clear and os.path.exists(zp_path):
