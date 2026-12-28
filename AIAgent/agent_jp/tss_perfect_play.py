@@ -548,6 +548,7 @@ class PerfectPlayer:
         self.prev_orb = (0, 0)   # 前のフレームの 2P のオーブの準備 $10D240 と残り $10D241
         self.agent_char = None   # 2P のキャラクター（$10D007）
         self.det_extra = 0       # 起爆の締め切り（DET_DEADLINE）: 救済でショットを遅らせた分だけ締め切りも遅らせる
+        self.det_last, self.det_next = 0, 0   # フィーバー中: 残りのショットの分の締め切り / 次に先読みするフレーム
         self.det_why = None
         self.det_stats = {"aborted": 0, "collapsed": 0, "collapse_checked": 0, "collapse_delayed": 0}
         self.collapse_at = None  # かわした後、手順が崩れていないかをまだ確かめていない（戻った時刻）
@@ -873,6 +874,7 @@ class PerfectPlayer:
         self.aim_checked, self.pre_dodge = set(), None
         self.move_check_next = -1
         self.det_extra = 0
+        self.det_last = self.det_next = 0
         self.collapse_at = None
         self.collapse_i = self.collapse_to = 0
         # 編隊 12: 泡の外し漏らしで分ける（tss_bubble12.Bubble12）。体力がそろう編隊には泡がないので使わない
@@ -1024,7 +1026,7 @@ class PerfectPlayer:
                 self._finish(False, f"perfect impossible at t={t}: {self.lost_why}, back to normal play")
                 self.prev_ptr = ptr
                 return None
-            elif not self.demo and self.DET_DEADLINE and self._det_late(ram, entry, t):
+            elif not self.demo and self.DET_DEADLINE and self._det_late(ram, entry, t, s, key, ctl):
                 # 起爆の予定を過ぎても起爆していない（かわして起爆のショットを撃てなかったなど）: 手順をやめて片付けに移る
                 self.det_stats["aborted"] += 1
                 self._finish(False, f"detonation check at t={t}: {self.det_why}, back to normal play"
@@ -3896,13 +3898,23 @@ class PerfectPlayer:
     # 撃てず、起爆の予定から 120〜300 フレームも撃たずに待ち続け、その間にザコが自機より下へ抜けて逃げた（編隊 3/1・5/0）
     DET_DEADLINE = True
     DET_GRACE = 30
+    # フィーバー中の編隊でも締め切りを使う（DET_FEVER。--no-det-fever で止める。2026-12-28）: 以前は使わなかったので、12/27 のテストプレイの
+    # 編隊 11/1 で、起爆のショットが返ってきたリバースアタックに遮られた後、約 270 フレーム撃たずに待ち続けた。フィーバー中は泡ザコが
+    # 普通のザコとして出て、起爆の時刻が変わる（ふつうの編隊の "det_at" では、成功する手順まで誤ってやめるものがある）ので、
+    # フィーバー中の編隊として測った "det_at_fever" を使う
+    # 予定を過ぎても、まだ撃つショットが残っていれば、すぐにはやめない（同じ手順でも、体力の具合で遅いほうのショットで起爆することがある）:
+    # 手順の続きを、最後のショット + DET_GRACE まで DET_FEVER_EVERY フレームごとに先読みし、起爆しないと分かったらやめる。
+    # 1 匹撃ち・連爆つなぎの間は、手順の予定と関係ないので使わない
+    DET_FEVER = True
+    DET_FEVER_EVERY = 8
 
     def _det_plan(self, entry):
-        """手順の起爆の時刻（ずらす前）。使わない編隊（フィーバー・測っていない）なら None"""
-        if getattr(self, "cur_fever", False):
-            return None
+        """手順の起爆の時刻（ずらす前）。使わない編隊（測っていない）なら None"""
         even, orb = getattr(self, "cur_even", False), getattr(self, "cur_orb", False)
-        d = entry.get("det_at_even" if even else "det_at_orb" if orb else "det_at")
+        fever = getattr(self, "cur_fever", False)
+        if fever and (orb or not self.DET_FEVER):
+            return None
+        d = entry.get("det_at_fever" if fever else "det_at_even" if even else "det_at_orb" if orb else "det_at")
         if not d:
             return None
         ch = self.agent_char
@@ -3911,25 +3923,57 @@ class PerfectPlayer:
             det = max(d.values())   # このキャラクターで測れていなければ、いちばん遅いキャラクターの時刻
         return det
 
-    def _det_limit(self, entry):
+    def _det_limit(self, entry, ctl=None, t=None):
+        """起爆の締め切り。使わない編隊なら None。フィーバー中は、残りのショット（plan_shots）の最後 + DET_GRACE まで延ばす"""
         det = self._det_plan(entry)
-        return None if det is None else det + self.det_extra + self.DET_GRACE
+        if det is None:
+            return None
+        limit = det + self.det_extra + self.DET_GRACE
+        if self.cur_fever and ctl is not None:
+            shots = plan_shots(ctl, t)
+            if shots:
+                self.det_last = max(self.det_last, max(f for _i, f in shots) + self.DET_GRACE)
+            limit = max(limit, self.det_last)
+        return limit
 
-    def _det_late(self, ram, entry, t):
+    def _det_late(self, ram, entry, t, s=None, key=None, ctl=None):
         """起爆の締め切りを過ぎたのに起爆していなければ True（理由は self.det_why）。
         体力がそろう編隊は "det_at_even"、オーブ入りの編隊はオーブ入りの手順（orb_plans）の "det_at_orb" を使う（ふつうの手順を
-        オーブ入りの編隊で使うときは、オーブで起爆の時刻が変わるので使わない）。フィーバーの編隊では使わない"""
+        オーブ入りの編隊で使うときは、オーブで起爆の時刻が変わるので使わない）。フィーバー中の編隊は "det_at_fever"（DET_FEVER）"""
         det = self._det_plan(entry)
         if det is None:
             return False
-        limit = det + self.det_extra + self.DET_GRACE
-        if t <= limit:
+        fever = self.cur_fever
+        if fever and self.oneshot is not None:
+            return False
+        first = det + self.det_extra + self.DET_GRACE
+        limit = self._det_limit(entry, ctl, t) if fever else first
+        if t <= first:
             return False
         if ram[S2 + 0x50F] or ram[S2 + 0x50E] > len(P.Env.zako(ram)):
             return False            # 起爆した（爆発で倒れた・消えたザコがいる）
+        if t <= limit and not self._det_fever_dead(s, key, ctl, entry, t, limit):
+            return False
         self.det_why = (f"no detonation by t={limit} (planned at t={det}"
                         + (f", shots delayed by {self.det_extra}" if self.det_extra else "") + ")")
         return True
+
+    def _det_fever_dead(self, s, key, ctl, entry, t, limit):
+        """フィーバー中、手順の起爆の予定 + DET_GRACE は過ぎたが、残りのショットの分の締め切り（limit）はまだのとき: 手順の続きを先読みし、
+        起爆しないと分かれば True。先読みは DET_FEVER_EVERY フレームごと（時間がなければ次のフレームに回す。かわしている間は確かめない）"""
+        if self.dodging is not None or t < self.det_next or self.plan_sim is None or s.regs is None or self._time_left() <= 0.006:
+            return False
+        self.det_next = t + self.DET_FEVER_EVERY
+        s = copy.copy(s)                # 1P は避けないので、K.O. されないように体力を満タンにする（_collapsed と同じ）
+        ram = bytearray(s.ram)
+        ram[LIFE1] = 40
+        s.ram = bytes(ram)
+        try:
+            r = self._plan_until_detonation(s, key, ctl, entry, t, limit)
+        except Exception as e:
+            self.log(f"[perfect] detonation check failed ({e})")
+            return False
+        return r is not None and r[0].startswith("nothing")
 
     # 手順が崩れていないかの確認（COLLAPSE_CHECK。--no-collapse-check で止める。2026-12-24）: かわした後に手順へ戻るとき、まだ起爆して
     # いなければ、手順の続きを起爆の締め切りまで先読みする。残りのショットをすべて撃っても 1 匹も爆発で倒れず、締め切りを過ぎるか
@@ -3955,7 +3999,7 @@ class PerfectPlayer:
             self.collapse_at = t0
             return None
         self.det_stats["collapse_checked"] += 1
-        limit = self._det_limit(entry)
+        limit = self._det_limit(entry, ctl, t)
         if limit is None:
             return None
         # 先読みの中の 1P は避けないので、体力が少ないと K.O. されてフィールドのザコがすべて消える: 体力を満タンにして確かめる

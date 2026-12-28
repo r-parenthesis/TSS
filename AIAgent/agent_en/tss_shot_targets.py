@@ -17,8 +17,8 @@ differ from the same check with character 3, adds "shot_targets_by_char": {"<cha
 
 Detonation time (det. 2026-12-19): runs each plan in the simulator from each character's start state, and stores the plan frame at which
 the first zako disappeared (the detonation) as "det_at": {"<character>": frame, ...} (only for the characters that got the perfect).
-Runs as a same-HP formation go to "det_at_even", and runs of orb plans (orb_plans) as orb formations to "det_at_orb" (HP and orbs change
-the detonation time). As at run time, shots are held back by the target's life (_filter_fire).
+Runs as a same-HP formation go to "det_at_even", runs of orb plans (orb_plans) as orb formations to "det_at_orb", and runs of formations with
+bubble zako as in a Fever (they come as normal zako) to "det_at_fever" (2026-12-28) (HP, orbs and bubbles change the detonation time). As at run time, shots are held back by the target's life (_filter_fire).
 At run time (tss_perfect_play.PerfectPlayer.DET_DEADLINE), if there is still no detonation after this time plus a margin (DET_GRACE),
 the plan is taken as broken (e.g. a dodge kept it from firing the detonating shot), and the agent stops it and moves on to clearing the zako left.
 The "detonate by killing ... at N F" in the plan's note cannot be used: in plans made from human records it is sometimes counted from a different start.
@@ -27,6 +27,7 @@ Usage:
     python3 tss_shot_targets.py build --rom twinspri.zip --bios neogeo.zip [--jobs 4] [--keys ...] [--redo]
     python3 tss_shot_targets.py chars --rom twinspri.zip --bios neogeo.zip [--jobs 4] [--chars 1,2,4]
     python3 tss_shot_targets.py det --rom twinspri.zip --bios neogeo.zip [--jobs 4] [--chars 3,1] [--keys 3/1,5/0]
+        [--names det_at_fever]   # measure only this kind (the others are kept)
 """
 import argparse
 import json
@@ -250,8 +251,11 @@ def det_trace(env, ram, regs, ctl, max_frames=900, fire_filter=None):
     return False, det
 
 
+DET_NAMES = ("det_at", "det_at_even", "det_at_orb", "det_at_fever")
+
+
 def _det_worker(args):
-    rom, bios, lib_path, ch, keys = args
+    rom, bios, lib_path, ch, keys, names = args
     from tss_human_ref import Sim
     import tss_perfect as P
     import tss_perfect_play as PP
@@ -266,14 +270,21 @@ def _det_worker(args):
         if (fc and ch != 3 and ch not in fc) or (keys and key not in keys):
             continue
         sc, d, sp = PP.PerfectPlayer.parse_key(key, lib["speed"])
-        # (name, same-HP formation or not): orb plans as orb formations; normal plans as normal and same-HP formations (below 32)
+        # (name, same-HP formation or not): orb plans as orb formations; normal plans as normal formations, same-HP formations (below 32)
+        # and Fever formations (plans checked in a Fever, which have "chars_fever")
         runs = [("det_at_orb", False)] if K is not None else [("det_at", False)] + ([("det_at_even", True)] if sc < 32 else [])
+        if K is None and "chars_fever" in e:
+            runs.append(("det_at_fever", False))
         for name, even in runs:
+            if name not in names:
+                continue
+            fever = name == "det_at_fever"
             ram = h.env.start_script(h.base.ram, sc, d, px=P.start_x(sc, d, e.get("px", 0xB400), 0),
-                                     py=max(0x5000, e.get("py", 0x5800)), speed=sp, orb=None if K is None else int(K), even=even)
+                                     py=max(0x5000, e.get("py", 0x5800)), speed=sp, orb=None if K is None else int(K), even=even,
+                                     fever=fever)
             ctl = PP.make_controller(e, h.sim, demo=False, robust=True)
             ns = types.SimpleNamespace(zorder=[], zorder_seen=set(), st_used=set(), SHOT_CHECK=True, agent_char=ch,
-                                       cur_even=even, cur_fever=False, cur_orb=K is not None and not even, log=lambda m: None)
+                                       cur_even=even, cur_fever=fever, cur_orb=K is not None and not even, log=lambda m: None)
             sim = h.sim
 
             def filt(b, f, _e=e, _ns=ns, _sim=sim):
@@ -304,17 +315,18 @@ def cmd_det(a):
     from concurrent.futures import ProcessPoolExecutor
     chars = [int(c) for c in a.chars.split(",")] if a.chars else [3] + list(CHARS)
     keys = set(a.keys.split(",")) if a.keys else None
+    names = [n for n in DET_NAMES if not a.names or n in a.names.split(",")]
     with ProcessPoolExecutor(max(1, a.jobs)) as ex:
-        out = dict(ex.map(_det_worker, [(a.rom, a.bios, a.lib, c, keys) for c in chars]))
+        out = dict(ex.map(_det_worker, [(a.rom, a.bios, a.lib, c, keys, names) for c in chars]))
     lib = json.load(open(a.lib, encoding="utf-8"))
     n_set = {}
     for where, key, K, ei, e in _det_entries(lib):
         if keys and key not in keys:
-            for name in ("det_at", "det_at_even", "det_at_orb"):
+            for name in DET_NAMES:
                 if name in e:
                     n_set[name] = n_set.get(name, 0) + 1
             continue
-        for name in ("det_at", "det_at_even", "det_at_orb"):
+        for name in names:
             tag = f"{name}|{where}|{key}|{K}|{ei}"
             by = {k: v for k, v in e.get(name, {}).items() if int(k) not in chars}
             for c in chars:
@@ -385,6 +397,8 @@ def main():
     t.add_argument("--lib", default=LIB_PATH)
     t.add_argument("--chars", default=None, help="only these characters (default: all. Character 0 is the same as 10)")
     t.add_argument("--keys", default=None, help="only the plans of these formation keys (comma separated; default: all)")
+    t.add_argument("--names", default=None,
+                   help="measure only these kinds of times (comma-separated; det_at,det_at_even,det_at_orb,det_at_fever; default: all)")
     t.add_argument("--jobs", type=int, default=1)
     a = ap.parse_args()
     {"chars": cmd_chars, "det": cmd_det}.get(a.cmd, cmd_build)(a)

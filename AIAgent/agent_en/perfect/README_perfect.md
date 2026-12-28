@@ -739,18 +739,19 @@ Once judged, the plan is abandoned and normal movement resumes ("perfect impossi
   broken plan without firing.
 - It waited 120-300 frames past the planned detonation, and meanwhile the zako went below the player and escaped (formations 3/1@11, 5/0, 3/1@12).
 
-**Detonation times (the library's `det_at`, `det_at_even` and `det_at_orb`)**
+**Detonation times (the library's `det_at`, `det_at_even`, `det_at_orb` and `det_at_fever`)**
 - Each plan is run in the simulator from each character's start state, and the plan frame at which the first zako disappeared is stored
   per character, only for the characters that got the perfect.
   - `det_at`: normal formations.
   - `det_at_even`: run as a same-HP formation.
   - `det_at_orb`: orb plans (`orb_plans`) run as orb formations.
+  - `det_at_fever`: plans of formations with bubble zako, run as Fever formations (the bubble zako come as normal zako) (2026-12-28).
 - As at run time, shots are held back by the target's life (`_filter_fire`).
 - The "detonate by killing ... at N F" in a plan's note is not used: plans made from human records sometimes count it from a different start.
 - To build (after adding plans, measure only those keys again):
 
 ```
-python3 tss_shot_targets.py det --rom twinspri.zip --bios neogeo.zip --jobs 3 [--keys 3/1,5/0]
+python3 tss_shot_targets.py det --rom twinspri.zip --bios neogeo.zip --jobs 3 [--keys 3/1,5/0] [--names det_at_fever]
 ```
 
 **At run time (`_det_late` in tss_perfect_play.py; turned off by `--no-det-deadline`)**
@@ -761,7 +762,7 @@ python3 tss_shot_targets.py det --rom twinspri.zip --bios neogeo.zip --jobs 3 [-
 - When a rescue delays shots, the deadline is delayed by the same amount.
 - Same-HP formations use `det_at_even`.
 - Orb formations use only `det_at_orb`. A normal plan used in an orb formation has no deadline (the orb changes the detonation time).
-- Not used in Fever formations.
+- Fever formations use `det_at_fever` (`DET_FEVER` below; before 2026-12-28 there was no deadline in a Fever).
 
 **Checks (replays of 3 records from 12/18 and 12/19, going back to the recorded state every frame)**
 - The deadline stopped a plan 16 times.
@@ -770,6 +771,29 @@ python3 tss_shot_targets.py det --rom twinspri.zip --bios neogeo.zip --jobs 3 [-
 - The other 5 were perfects in the actual match. But in all of them the actual agent also gave up the plan (zako contact predicted,
   t=90-318), and the perfect came during clearing. The deadline never stopped a plan that went on to a perfect on its own.
 - The first version wrongly stopped 2 plans where a normal plan ran in an orb formation. Orb formations now use only `det_at_orb`.
+
+**The deadline in a Fever (`DET_FEVER`, turned off by `--no-det-fever`, 2026-12-28)**
+- **Why**: in the test play of 2026-12-27 22:22 (from frame 15519, formation 11/1, in a Fever), a returned reverse attack blocked the first detonating shot.
+  The agent then waited about 270 frames at the plan's last position without firing, because Fever formations had no deadline.
+- **Detonation time**: `det_at_fever` is used in a Fever. With the normal formation's `det_at`, 91 plans that succeed would have been stopped by mistake (of 19,313 plan-character pairs).
+- **With shots left**: the plan is not stopped at once when the planned time + 30 frames has passed, since the same plan can detonate with a later shot depending on the zako's HP.
+  The rest of the plan is looked ahead up to its last shot + 30 frames (every 8 frames, `DET_FEVER_EVERY`), and it is stopped when it would not detonate.
+- **During a one-shot move or a chain bridge**: no deadline, since they do not follow the plan's times.
+- The check after a dodge (`COLLAPSE_CHECK` below) now works in a Fever too.
+- `--no-det-fever` restores the previous behavior.
+
+**Test** (with the clock stopped, to compare under the same conditions; previous / new version)
+
+| | Hits on 2P | Bombs of 2P | Attacks sent | Per 1,000 frames | K.O.s of 1P |
+|---|---|---|---|---|---|
+| The 4 places where the deadline came into play and the formation 11 scene (200 runs) | 0 / 0 | 0 / 0 | 3079 / 3807 | 36.9 / 55.3 | 112 / 161 |
+| 39 scenes that aimed at a zako that takes the orb x 8 kinds of start (312 runs) | 0 / 0 | 7 / 7 | 5672 / 5712 | - | 192 / 200 |
+| 71 formations in which an orb came to 2P x 3 (213 runs) | 0 / 0 | 3 / 3 | 4572 / 4581 | - | 127 / 129 |
+| 72 scenes in the middle of a round x 3 (216 runs) | 0 / 0 | 0 / 0 | 4362 / 4305 | - | 147 / 147 |
+| Other scenes (bombs, hits, plan starts, corners and so on, 664 runs) | 4 / 4 | 166 / 166 | 7519 / 7541 | - | 232 / 232 |
+- In the 5 scenes, none of the formations whose plan was stopped became a perfect when the previous version went on with the plan.
+- **Replays of records** (15 records, 399,413 frames): the deadline newly came into play in 4 places. With `--no-det-fever` all replies are the same as those of the previous version, and the Japanese and English versions also reply the same.
+- **Matches at the real pace** (24 each, 3,000 frames per match, `--workers 3`): no hits on 2P, no bombs by 2P and no errors with either version. 90 / 87 perfects, 1,682 / 1,694 attacks sent, 0.35 / 0.34 ms per reply on average. The deadline in a Fever never came into play in these matches (the difference in perfects comes from how the timing of the replies changes the play).
 
 ## Checking after a dodge that the plan still detonates (`COLLAPSE_CHECK`, `--no-collapse-check`, 2026-12-24)
 

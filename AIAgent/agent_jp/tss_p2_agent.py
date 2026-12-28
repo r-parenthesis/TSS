@@ -3560,6 +3560,8 @@ def main():
                     help="編隊 12 で、赤の泡が残ったらパーフェクトをあきらめる確認をしない")
     ap.add_argument("--no-det-deadline", action="store_true",
                     help="手順の起爆の予定（ライブラリの det_at）を過ぎても起爆していなければ手順をやめる処理を止める（DET_DEADLINE）")
+    ap.add_argument("--no-det-fever", action="store_true",
+                    help="フィーバー中の編隊では、起爆の締め切り（DET_DEADLINE）を使わない（DET_FEVER）")
     ap.add_argument("--no-one-shot", action="store_true",
                     help="手順の起爆の前に、残っていた連鎖・爆風が編隊を丸ごと倒しそうなとき、ザコを 1 匹だけ撃つ処理（1 匹撃ち。ONE_SHOT）を止める")
     ap.add_argument("--no-fever-bridge", action="store_true",
@@ -3837,6 +3839,7 @@ def main():
         PERFECT.DEATH_RUN = not a.no_death_run
         PERFECT.BUBBLE12 = not a.no_bubble12
         PERFECT.DET_DEADLINE = not a.no_det_deadline
+        PERFECT.DET_FEVER = not a.no_det_fever
         PERFECT.COLLAPSE_CHECK = not a.no_collapse_check
         if a.rescue_carry is not None:
             PERFECT.RESCUE_CARRY_MIN = a.rescue_carry

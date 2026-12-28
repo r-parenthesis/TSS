@@ -3614,6 +3614,8 @@ def main():
                     help="formation 12: do not check for giving up the perfect when the red bubble remains")
     ap.add_argument("--no-det-deadline", action="store_true",
                     help="do not stop a plan when there is still no detonation past its planned detonation (the library's det_at; DET_DEADLINE)")
+    ap.add_argument("--no-det-fever", action="store_true",
+                    help="do not use the detonation deadline (DET_DEADLINE) in Fever formations (DET_FEVER)")
     ap.add_argument("--no-one-shot", action="store_true",
                     help="turn off the one-shot move (ONE_SHOT): when a chain or blast left on the field would take the whole formation before the plan's detonation, shoot just one zako")
     ap.add_argument("--no-fever-bridge", action="store_true",
@@ -3893,6 +3895,7 @@ def main():
         PERFECT.DEATH_RUN = not a.no_death_run
         PERFECT.BUBBLE12 = not a.no_bubble12
         PERFECT.DET_DEADLINE = not a.no_det_deadline
+        PERFECT.DET_FEVER = not a.no_det_fever
         PERFECT.COLLAPSE_CHECK = not a.no_collapse_check
         if a.rescue_carry is not None:
             PERFECT.RESCUE_CARRY_MIN = a.rescue_carry

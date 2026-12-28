@@ -18,7 +18,8 @@ chars は、キャラクターごとの始めの状態（perfect/char_bases/base
 起爆の時刻（det。2026-12-19）: 手順をキャラクターごとの始めの状態でシミュレーターで実行し、最初のザコが消えた（起爆した）
 手順のフレームを "det_at": {"<キャラクター>": フレーム, ...} として入れる（パーフェクトになったキャラクターの分だけ）。
 体力がそろう編隊として実行した分は "det_at_even"、オーブ入りの手順（orb_plans）をオーブ入りの編隊として実行した分は
-"det_at_orb" に入れる（体力やオーブで起爆の時刻が変わるため）。実行時と同じく、撃ち込み先の体力でショットを省く（_filter_fire）。
+"det_at_orb"、泡ザコの出る編隊をフィーバー中（泡ザコが普通のザコとして出る）として実行した分は "det_at_fever"（2026-12-28）に
+入れる（体力・オーブ・泡で起爆の時刻が変わるため）。実行時と同じく、撃ち込み先の体力でショットを省く（_filter_fire）。
 実行時（tss_perfect_play.PerfectPlayer.DET_DEADLINE）は、この時刻に余裕（DET_GRACE）を足しても起爆していなければ、
 手順が崩れた（かわして起爆のショットを撃てなかったなど）とみなして手順をやめ、残ったザコの片付けに移る。
 手順の説明（note）の「N F に倒して起爆」は、人の記録から作った手順では数え始めが違うことがあり、使えない。
@@ -27,6 +28,7 @@ chars は、キャラクターごとの始めの状態（perfect/char_bases/base
     python3 tss_shot_targets.py build --rom twinspri.zip --bios neogeo.zip [--jobs 4] [--keys ...] [--redo]
     python3 tss_shot_targets.py chars --rom twinspri.zip --bios neogeo.zip [--jobs 4] [--chars 1,2,4]
     python3 tss_shot_targets.py det --rom twinspri.zip --bios neogeo.zip [--jobs 4] [--chars 3,1] [--keys 3/1,5/0]
+        [--names det_at_fever]   # この種類だけ測る（ほかはそのまま）
 """
 import argparse
 import json
@@ -250,8 +252,11 @@ def det_trace(env, ram, regs, ctl, max_frames=900, fire_filter=None):
     return False, det
 
 
+DET_NAMES = ("det_at", "det_at_even", "det_at_orb", "det_at_fever")
+
+
 def _det_worker(args):
-    rom, bios, lib_path, ch, keys = args
+    rom, bios, lib_path, ch, keys, names = args
     from tss_human_ref import Sim
     import tss_perfect as P
     import tss_perfect_play as PP
@@ -266,14 +271,21 @@ def _det_worker(args):
         if (fc and ch != 3 and ch not in fc) or (keys and key not in keys):
             continue
         sc, d, sp = PP.PerfectPlayer.parse_key(key, lib["speed"])
-        # (名前, 体力がそろう編隊か): オーブ入りの手順はオーブ入りの編隊として、ふつうの手順はふつうと体力がそろう編隊（32 未満）として
+        # (名前, 体力がそろう編隊か): オーブ入りの手順はオーブ入りの編隊として、ふつうの手順はふつう・体力がそろう編隊（32 未満）・
+        # フィーバー中の編隊（フィーバー中として確かめた手順 = "chars_fever" があるもの）として
         runs = [("det_at_orb", False)] if K is not None else [("det_at", False)] + ([("det_at_even", True)] if sc < 32 else [])
+        if K is None and "chars_fever" in e:
+            runs.append(("det_at_fever", False))
         for name, even in runs:
+            if name not in names:
+                continue
+            fever = name == "det_at_fever"
             ram = h.env.start_script(h.base.ram, sc, d, px=P.start_x(sc, d, e.get("px", 0xB400), 0),
-                                     py=max(0x5000, e.get("py", 0x5800)), speed=sp, orb=None if K is None else int(K), even=even)
+                                     py=max(0x5000, e.get("py", 0x5800)), speed=sp, orb=None if K is None else int(K), even=even,
+                                     fever=fever)
             ctl = PP.make_controller(e, h.sim, demo=False, robust=True)
             ns = types.SimpleNamespace(zorder=[], zorder_seen=set(), st_used=set(), SHOT_CHECK=True, agent_char=ch,
-                                       cur_even=even, cur_fever=False, cur_orb=K is not None and not even, log=lambda m: None)
+                                       cur_even=even, cur_fever=fever, cur_orb=K is not None and not even, log=lambda m: None)
             sim = h.sim
 
             def filt(b, f, _e=e, _ns=ns, _sim=sim):
@@ -304,17 +316,18 @@ def cmd_det(a):
     from concurrent.futures import ProcessPoolExecutor
     chars = [int(c) for c in a.chars.split(",")] if a.chars else [3] + list(CHARS)
     keys = set(a.keys.split(",")) if a.keys else None
+    names = [n for n in DET_NAMES if not a.names or n in a.names.split(",")]
     with ProcessPoolExecutor(max(1, a.jobs)) as ex:
-        out = dict(ex.map(_det_worker, [(a.rom, a.bios, a.lib, c, keys) for c in chars]))
+        out = dict(ex.map(_det_worker, [(a.rom, a.bios, a.lib, c, keys, names) for c in chars]))
     lib = json.load(open(a.lib, encoding="utf-8"))
     n_set = {}
     for where, key, K, ei, e in _det_entries(lib):
         if keys and key not in keys:
-            for name in ("det_at", "det_at_even", "det_at_orb"):
+            for name in DET_NAMES:
                 if name in e:
                     n_set[name] = n_set.get(name, 0) + 1
             continue
-        for name in ("det_at", "det_at_even", "det_at_orb"):
+        for name in names:
             tag = f"{name}|{where}|{key}|{K}|{ei}"
             by = {k: v for k, v in e.get(name, {}).items() if int(k) not in chars}
             for c in chars:
@@ -385,6 +398,8 @@ def main():
     t.add_argument("--lib", default=LIB_PATH)
     t.add_argument("--chars", default=None, help="このキャラクターの分だけ（既定: 全員。キャラクター 0 は 10 と同じ）")
     t.add_argument("--keys", default=None, help="この編隊のキーの手順だけ（カンマ区切り。既定: すべて）")
+    t.add_argument("--names", default=None,
+                   help="この種類の時刻だけを測る（カンマ区切り。det_at,det_at_even,det_at_orb,det_at_fever。既定: すべて）")
     t.add_argument("--jobs", type=int, default=1)
     a = ap.parse_args()
     {"chars": cmd_chars, "det": cmd_det}.get(a.cmd, cmd_build)(a)
