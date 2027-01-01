@@ -902,6 +902,12 @@ class Agent:
     GOAL_DEAD = DOT // 2  # 待機位置にこれ以内なら止まる
     GOAL_GAP = 8 * DOT    # 待機位置へ向かう間、物体とのすき間がこれ以上あれば、すき間より行きたい方向を優先する
     GOAL_SAFE = 6 * DOT   # 待機位置へ向かう間の、ボムコインより優先するすき間（ふだんの COIN_GAP の代わり）
+    # 溜めている間（A を押し続けている間）は、COIN_GAP・GOAL_SAFE の代わりにこのすき間を使う（--no-charge-room で止める。2026-12-26）:
+    # 溜めている間は、近づくザコを撃って消せないので、隅に入ると出口をふさがれやすい。先読み（H フレーム）で箱が当たらない
+    # （すき間が MARGIN より大きい）なら、すき間をそれ以上広げることより、端から離れること（ROOM）を優先する。
+    # 2026-12-26 のテストプレイのラウンド 10: 右（すき間 4 ドット、24 フレーム後に端から 25 ドット）より下（すき間 12 ドット、
+    # 下端まで 0 ドット）を選んで左下の隅に入り、編隊 12 のザコ 4 匹に囲まれて、ボムを 1 個使った
+    CHARGE_SAFE = 3 * DOT
     GOAL_HOLD_FIRE = 6 * DOT   # 待機位置にこれ以内で、自分のフィールドにザコがいなければ撃たない
     # 先読みの候補の A を、実際に送る A と同じ決め方にする（FIRE_MATCH。--no-fire-match で止める。2026-12-18）:
     # 片付けている間（clear_fire）や待機位置で撃たない間は、実際の A をふだんの撃ち方（fire_at）から上書きする（fire_override）。
@@ -922,6 +928,10 @@ class Agent:
     FREEZE_PROBE = 11
     FREEZE_ACT = 16
     FREEZE_CANDS = 12
+    # オーブがある間は毎回確かめる（FREEZE_ORB。--no-freeze-orb で止める。2026-12-27）: オーブを起爆するとフィーバーが始まって止まる。
+    # 先読みは停止中のフレームも数えるので、停止が近いときは「H フレーム以内に箱が当たらない」と見えて、上の確認が始まらなかった
+    # （記録 1227_211245 の 44564 フレーム目: 起爆の 2 フレーム前まで安全と見え、停止が明けてすぐボスアタックに当たるのでボムを使った）
+    FREEZE_ORB = True
                                # （手順は「編隊が始まったときにショットが出ていない」状態で作ってある）
 
     # 撃つ目標があるときだけ撃つ（編隊の合間などに撃ったショットが、次の編隊に当たってしまうのを防ぐ）
@@ -967,7 +977,55 @@ class Agent:
     # 2026-12-07 の MAME の試験: 撃てるようになってから向かうと、自分のザコの編隊がボスとの間に残っていて下へ入れず、
     # 12 体のうち 5 体を時間切れで逃がした（撃破までも 355〜509 フレーム）。--no-boss-prep で止める
     BOSS_PREP = True
+    # 溜めている間に、避けられないと予測したら、溜めるのをやめて撃つ（CHARGE_QUIT。--no-charge-quit で止める。2026-12-28）:
+    # A を押し続けている（charge_fire = "hold"）とき、途中で向きを変える動きも含めて、どの動きでも H フレーム以内に体力が減るなら、
+    # 「A を放し、その後は撃ちながら動く」場合も先読みする。体力が減らない動きがあれば、溜めるのをやめてそれを選び、QUIT_FRAMES
+    # フレームの間は溜め直さない（charge_fire = "quit"）。なければ、これまでどおり溜め続ける。
+    # 記録 1228_195838 の 46935 フレーム目: 溜めたまま右下の隅でザコに囲まれ、ボムを使った（放して撃てば、直前でも避けられた）
+    CHARGE_QUIT = True
+    QUIT_LOOK = 24            # どの動きでもこのフレーム数以内に体力が減るときに、やめるかを調べる
+    QUIT_FRAMES = 24
+    QUIT_PERIOD = 4           # やめた後の撃つ周期（フレーム。半分押して半分離す）。最初の 2 フレームは放し、その次から撃つ
     BOSS_OBJ = 0x3F00         # 2P のフィールドのボスの本体の物体（$103F00 = フィールドの基準 $10B400 − $7500）
+
+    # ボスと端に挟まれる所へは行かない（BOSS_PIN。--no-boss-pin で止める。2026-12-27）: ORB_AIM_FIRST で、ボスより先にオーブを
+    # 巻き込めるザコを狙うとき、撃つ位置のある側の、ボス（ショットの幅を足した範囲）と端の間が BOSS_PIN_ROOM より狭く、
+    # BOSS_PIN_LOOK フレーム後のボスも狭いまま、撃つ位置の高さの近く（BOSS_PIN_ABOVE 以内）まで降りてくるなら、ザコを追わずに
+    # ふだんどおりボスを撃つ。先読みは BOSS_PIN_EVERY フレームに 1 回だけで、降りてくると分かったら BOSS_PIN_HOLD フレームの間続ける。
+    # 記録 1227_163159 の 30800 フレーム目: 左端でザコを狙ううちに、降りてきたボスと端の間に挟まれてボムを使った
+    BOSS_PIN = True
+    BOSS_PIN_ROOM = 28 * DOT
+    BOSS_PIN_LOOK = 60
+    BOSS_PIN_ABOVE = 40 * DOT
+    BOSS_PIN_EVERY = 8
+    BOSS_PIN_HOLD = 60
+    pin_seen = (-999, False)
+
+    def boss_pin(self, s: State) -> bool:
+        """今の目標（self.goal）へ行くと、ボスと端の間に挟まれそうか"""
+        w = self._boss_wall(s)
+        if w is None or GAME_SIM is None or s.regs is None:
+            return False
+        gx, gy = self.goal[0], self.goal[1]
+        left = gx < s.boss.x
+        room = w[0] - FIELD_X[0] if left else FIELD_X[1] - w[1]
+        if room >= self.BOSS_PIN_ROOM:
+            return False
+        f0, res = self.pin_seen
+        if 0 <= s.frame - f0 < (self.BOSS_PIN_HOLD if res else self.BOSS_PIN_EVERY):
+            return res
+        res = False
+        if GAME_SIM.predict_run(s.ram, s.regs, self.BOSS_PIN_LOOK, kinds=(), p2_input=0, p1_input=s.ram[0xFD96]):
+            b = bytes(GAME_SIM.u.mem_read(0x100000 + self.BOSS_OBJ, 0x100))
+            if b[0x28] and b[0x7B] == 20 and b[0xB2] != 2:
+                dx = (b[2] << 8 | b[3]) - s.boss.x
+                room2 = room + (dx if left else -dx)
+                res = room2 < self.BOSS_PIN_ROOM and (b[0] << 8 | b[1]) - gy < self.BOSS_PIN_ABOVE
+                if res:
+                    print(f"[boss] f{s.frame}: the boss will come down beside the position to shoot the zako that takes the orb "
+                          f"(room to the edge {room / DOT:.0f} -> {room2 / DOT:.0f} dots): the boss comes first", file=sys.stderr, flush=True)
+        self.pin_seen = (s.frame, res)
+        return res
 
     def boss_goal(self, s: State):
         """ボスを撃つ位置 (x, y, "boss", None)。ボスがいない・倒した後なら None。
@@ -1007,6 +1065,8 @@ class Agent:
 
     CHASE = True
     RESUME_GAP = 3            # decide がこれより長く呼ばれなかったら（手順の実行など）、動きを選び直す
+    RESUME_NOW = True         # 手順・誘い込みが 1〜2 フレームで終わったときも、戻ったらすぐ選び直す（--no-start-check で止める。2026-12-26）
+    resume = False            # 前のフレームの入力を、手順か誘い込みが決めた（RESUME_NOW のとき、serve が入れる）
     HURT_LOG = True           # 被弾したときに、直前 30 フレーム（考えたフレーム）の様子を表示する
     CHASE_BELOW = 0x1C00      # 狙うザコのこれだけ下から撃つ（ショットの届く高さ SHOT_RANGE の内側）
     CHASE_MIN_UP = 0x0C00     # ザコが自機の動ける下端（$5000）からこれより下にいれば撃てないので狙わない
@@ -1259,12 +1319,24 @@ class Agent:
     CLEAR_CHAIN_GAP = 3       # 爆風がなくなり、爆発で倒れた数がこのフレーム数増えなければ、連鎖は終わったとみなす
     CLEAR_LOG = True
 
+    # ボスはショットを遮る（ORB_AIM_FIRST のとき。2026-12-27）: ボスの箱（±26 ドット）にショットの幅を足した範囲の下からは、
+    # その上のザコに届かない。知らずに狙うと、ボスの端の下で、ザコが通り過ぎるまで撃ち続けていた
+    WALL_SHOT = 6 * DOT       # ショットの横の半幅
+
+    def _boss_wall(self, s: State):
+        """ショットを遮るボスの範囲 (左, 右, 下, 上)。ボスがいない・倒した後・登場の初め（体の部品の箱がまだない）なら None"""
+        b = next((o for o in s.objects if o.kind == 20), None)
+        if b is None or b.box is None or b.hp <= 0 or not any(o.kind == 21 and o.box for o in s.objects):
+            return None
+        ylo, yhi, xlo, xhi = b.box
+        return (b.x + xlo - self.WALL_SHOT, b.x + xhi + self.WALL_SHOT, b.y + ylo, b.y + yhi)
+
     def clear_goal(self, s: State, perfect):
         """片付けるなら目標 (x, y, "clear", 枠)、片付けないなら None"""
         zc = ZAKO_CLEAR
         ram = s.ram
         goal = None
-        self.clear_hold = False
+        self.clear_hold = self.clear_orb_now = False
         if zc is not None and ram is not None and ram[0x5928] and ram[0x597A] == 1 \
                 and not (perfect is not None and getattr(perfect, "active", None)):
             alive = sum(1 for i in range(30) if ram[0x3400 + i * 0x100 + 0x28] and ram[0x3400 + i * 0x100 + 0x7B] in (1, 2, 3))
@@ -1279,6 +1351,7 @@ class Agent:
             if alive:
                 self.speed, self.shot_vy = SPD.p2_speeds(ram)
                 zc.update(ram)
+                zc.wall = self._boss_wall(s) if self.ORB_AIM_FIRST else None
                 if nonchain == 1 and chain_on:
                     # 起爆の後の連鎖が続いている: 今ある爆風から続く連鎖で、残ったザコが全部倒れると見込めるか、分からないなら、
                     # 撃たずに、次に撃つ位置へ動いておくだけ（連鎖でパーフェクトになるかもしれない）。残るザコがあると
@@ -1286,6 +1359,7 @@ class Agent:
                     self.clear_hold = zc.blast_chain(ram)[1] is not False
                 p = zc.plan(s.x, s.y, self.speed, self.shot_vy or self.SHOT_VY)
                 self.clear_plan = p
+                self.clear_orb_now = p is not None and getattr(zc, "orb_aim", False)
                 if p is not None:
                     goal = (min(max(p[1], FIELD_X[0]), FIELD_X[1]), min(max(p[6], FIELD_Y[0]), FIELD_Y[1]), "clear", p[0])
                     if self.clear_since is None and not self.clear_hold:
@@ -1297,7 +1371,7 @@ class Agent:
                                   + (f", hit in {p[3]} frames, formation over in ~{p[4]} frames ({p[5]} by the chain)" if p[2] is not None
                                      else " (cannot reach it in time yet)"), file=sys.stderr, flush=True)
                     self.clear_stats["frames"] += 1
-                    if getattr(zc, "orb_aim", False) and not self.clear_orb:
+                    if self.clear_orb_now and not self.clear_orb:
                         self.clear_orb = True
                         self.clear_stats["orb_aims"] += 1
                         if self.CLEAR_LOG:
@@ -1330,13 +1404,29 @@ class Agent:
             return FIRE
         return 0
 
+    # オーブを巻き込めるザコを狙うのを先にする（ORB_AIM_FIRST。--no-orb-aim-first で止める。2026-12-27）: 片付け（clear_goal）が、
+    # 連爆でオーブも倒れるザコを今狙っている（clear_orb_now）間は、
+    # (1) 送られた攻撃が自機より上にあっても、当たると分かった瞬間に撃つ（以前は、攻撃が上にあると、当たるかどうかを見ない
+    #     ふだんの撃ち方（3 フレーム押して 3 フレーム離す）になり、当てるのが遅れて、爆風がオーブに届かなかった）
+    # (2) 自分のフィールドにボスがいても、ボスの真下（boss_goal）へは行かず、そのザコを撃つ位置へ動く
+    # 被弾しない動きを先に選ぶことは変わらない
+    ORB_AIM_FIRST = True
+
     def fire_override(self, s: State):
         """実際に送る A を、ふだんの撃ち方（fire_at）から上書きする場面なら、その A（0 か FIRE）。上書きしないなら None。
-        片付けている間（自機より上に送られた攻撃がなければ clear_fire）と、待機位置で撃たない間（GOAL_HOLD_FIRE）"""
+        片付けている間（自機より上に送られた攻撃がなければ clear_fire。あっても、連爆でオーブも倒れるザコを狙っている間は、
+        当たると分かるときに撃つ。ORB_AIM_FIRST）と、待機位置で撃たない間（GOAL_HOLD_FIRE）"""
         if self.goal is None or self.charge_fire is not None:
             return None
         if self.goal[2] == "clear" and not any(o.kind in self.ATTACK_KINDS and o.y > s.y for o in s.objects):
             return self.clear_fire(s, count=False)
+        if self.goal[2] == "clear" and self.ORB_AIM_FIRST and self.clear_orb_now and not self.clear_hold:
+            if self.clear_fire(s, count=False):
+                return FIRE
+            # 今撃つと当たるが、前のフレームに押していた: 離す（次のフレームに、また押せるように）
+            if self.prev is not None and self.prev[2] & FIRE and ZAKO_CLEAR.fire_now(s.x, s.y, self.shot_vy or self.SHOT_VY):
+                return 0
+            # 当たらない: ふだんの撃ち方（上から来る攻撃を撃ち落とす）
         if (self.goal[2] == "wait" and max(abs(s.x - self.goal[0]), abs(s.y - self.goal[1])) <= self.GOAL_HOLD_FIRE
                 and not any(o.kind in (1, 2, 3) for o in s.objects)):
             return 0
@@ -1871,6 +1961,7 @@ class Agent:
         self.clear_errors = 0
         self.clear_stats = {"episodes": 0, "frames": 0, "shots": 0, "orb_aims": 0}
         self.clear_orb = False    # 片付けで、連爆でオーブも倒れる相手を選んだか（記録に 1 回だけ出す）
+        self.clear_orb_now = False   # 今（最後に clear_goal を呼んだフレームに）狙っている相手がそうか
         self.fire_hold = False    # オーブの溜め撃ち（tss_orb_charge）が、手順の実行中に A を押し続けている（手順の続きの先読みも押し続ける）
         if ZAKO_CLEAR is not None:
             ZAKO_CLEAR.zp.reset()
@@ -1887,6 +1978,9 @@ class Agent:
         self.emergencies = 0      # 途中で向きを変える動きまで調べた回数
         self.frame_t0 = None      # このフレームの状態が届いた時刻（time.perf_counter()。serve が入れる）
         self.budget_cuts = 0      # 時間の上限（EVAL_BUDGET_MS）で評価しなかった候補があった回数
+        self.charge_quits = 0     # 溜めるのをやめて撃った回数（CHARGE_QUIT）
+        self.quit_at = None       # 溜めるのをやめた時刻（ゲームの処理の回数。やめた後の QUIT_FRAMES フレームの間だけ）
+        self.quit_t0 = 0          # そのときの fire_timer
         self.budget_skips = 0     # 時間の上限で、途中で向きを変える動きを調べなかった回数
         self.death_center_n = 0   # DEATH_CENTER: frames the center move was chosen
         self.death_center_on = False
@@ -1915,6 +2009,9 @@ class Agent:
             return FIRE
         if cf == "release" and t <= 2:
             return 0
+        if cf == "quit":
+            k = self.fire_timer + t - 1 - self.quit_t0 - 2
+            return FIRE if k >= 0 and k % self.QUIT_PERIOD < self.QUIT_PERIOD // 2 else 0
         p = self.BOSS_FIRE_PERIOD if self.boss_mode else 6
         return FIRE if (self.fire_timer + t - 1) % p < max(1, p // 2) else 0
 
@@ -1951,6 +2048,11 @@ class Agent:
         if self.FIRE_MATCH:
             ov = self.fire_override(s)
             if ov is not None:
+                if self.goal[2] == "clear" and any(o.kind in self.ATTACK_KINDS and o.y > s.y for o in s.objects):
+                    # 攻撃が上にある間（ORB_AIM_FIRST）: 今撃つなら次は離し、今離すなら次に撃ってまた離す。その後は、ふだんの撃ち方を
+                    # 続けるとみなす（離した後に撃つのを入れないと、攻撃を撃ち落として通れる動きが、危ないと見えた）
+                    head = [FIRE, 0] if ov else [0, FIRE, 0]
+                    return head + [self.fire_at(t) for t in range(len(head) + 1, self.H + 1)]
                 return [ov] + [0] * (self.H - 1)
         if not self.fire_ok(s):
             return [0] * self.H
@@ -2007,6 +2109,11 @@ class Agent:
         except _Stop:
             pass
         return res["fz"], res["hit"]
+
+    def orb_near_fever(self, s: State) -> bool:
+        """どちらかのフィールドにオーブ（種類 3）があるか"""
+        m = s.ram
+        return any(m[o + 0x28] and m[o + 0x7B] == 3 for a in (0x3400, 0x0000) for o in range(a, a + 30 * 0x100, 0x100))
 
     def freeze_check(self, s: State, scored, plan, ev):
         """停止を見込んだ確認（FREEZE_LOOK を参照）。戻り値は (使う動き, その評価, 停止の前にボムを使うか)"""
@@ -2160,7 +2267,7 @@ class Agent:
             if ticks > self.RESUME_GAP + 2:
                 ticks = 1                                  # ラウンドが変わったなど
         self.prev_lc = lc
-        if (self.FREEZE_KEEP and sig == self.prev_sig and self.prev is not None and self.last_frame is not None
+        if (self.FREEZE_KEEP and not self.resume and sig == self.prev_sig and self.prev is not None and self.last_frame is not None
                 and 0 < s.frame - self.last_frame <= self.RESUME_GAP):
             self.frozen += 1
             if self.freeze_planned and len(self.plan_seq) >= self.FREEZE_KEEP + ticks:
@@ -2182,13 +2289,17 @@ class Agent:
             self.round_t = 0
         else:
             self.round_t += 1
-        if self.last_frame is None or not (0 < s.frame - self.last_frame <= self.RESUME_GAP):
+        if self.resume or self.last_frame is None or not (0 < s.frame - self.last_frame <= self.RESUME_GAP):
             # 手順を実行していた間（など）は decide が呼ばれない。戻った最初のフレームで、手順の前に選んだ動きの残りを
-            # 使わず、すぐ選び直す（以前は、戻ってから最大 2 フレーム、古い動きのまま止まっていて被弾した）
+            # 使わず、すぐ選び直す（以前は、戻ってから最大 2 フレーム、古い動きのまま止まっていて被弾した）。
+            # 手順が 1〜2 フレームで終わったときも選び直す（resume。2026-12-26）: 以前は処理落ちで飛んだフレームと同じ扱いで、
+            # 「撃ち続ければ当たらない」と見て選んだ動きを、手順で撃つのが止まった後もそのまま続けて被弾した（記録 1219_230746 の
+            # 21668 フレーム目: 右下の隅で、真上から落ちてくる攻撃を撃ち落とす途中に、編隊 11 の手順が 1 フレームだけ動いた）
             self.plan_seq = []
             self.plan_age = 0
             self.plan = STAY
             self.last_first_hit = 0
+        self.resume = False
         self.last_frame = s.frame
         bg = self.boss_goal(s) if self.BOSS_RUSH else None
         if bg is not None:
@@ -2202,7 +2313,9 @@ class Agent:
             self.boss_mode = True
             self.boss_watch(s)
             self.boss_frames += 1
-            self.goal = bg
+            if not (self.ORB_AIM_FIRST and self.clear_orb_now and self.goal is not None and self.goal[2] == "clear"
+                    and not (self.BOSS_PIN and self.boss_pin(s))):
+                self.goal = bg            # オーブを巻き込めるザコを狙えるときは、そちらが先
         elif self.boss_mode:
             self.boss_watch(s)
             self.boss_mode = False
@@ -2316,16 +2429,20 @@ class Agent:
                 # 4) ボムが増える 5) コインを点数の面で取ってしまわない 6) ボムコインに近づく
                 # 7) 端まで ROOM 以上の余裕がある（端や隅に追い込まれない）
                 # 8) 学習済みの評価（--value） 9) すき間が大きいほど良い 10) 行きたい方向 11) 今の方向（ふらつき防止）
+                # 溜めている間は、3) のすき間を CHARGE_SAFE までにする（それ以上は同じとみなし、7) の端までの余裕を先に比べる）
+                holding = self.charge_fire == "hold" and self.CHARGE_SAFE is not None
                 if self.goal is not None:
                     # 次の編隊の待機位置へ向かう間は、すき間が GOAL_GAP 以上あれば、行きたい方向をすき間の大きさより優先する
                     # 待機位置が端に近いときは、端までの余裕の条件をその位置の余裕までゆるめる
                     # 目標へ向かう方向は、目標で止まるので、24 フレーム押し続けた先（壁際）の余裕ではなく、目標の余裕で比べる
                     room_cap = max(0, min(self.ROOM, edge_room(self.goal[0], self.goal[1])))
                     r_ = room_cap if first == want else min(room, room_cap)
-                    return (real_hit, dk_first, first_hit, dk, rk, min(gap, self.GOAL_SAFE), bomb_gain, not wasted, -coin_dist,
+                    safe = min(self.GOAL_SAFE, self.CHARGE_SAFE) if holding else self.GOAL_SAFE
+                    return (real_hit, dk_first, first_hit, dk, rk, min(gap, safe), bomb_gain, not wasted, -coin_dist,
                             r_, round(value / self.VALUE_STEP), min(gap, self.GOAL_GAP),
                             first == want, gap, first == self.plan)
-                return (real_hit, dk_first, first_hit, dk, rk, min(gap, self.COIN_GAP), bomb_gain, not wasted, -coin_dist,
+                safe = min(self.COIN_GAP, self.CHARGE_SAFE) if holding else self.COIN_GAP
+                return (real_hit, dk_first, first_hit, dk, rk, min(gap, safe), bomb_gain, not wasted, -coin_dist,
                         min(room, self.ROOM), round(value / self.VALUE_STEP), gap, first == want, first == self.plan)
 
             plans = list(MOVES)
@@ -2389,6 +2506,10 @@ class Agent:
                 scored += [(key(p, ev), p, ev) for p, ev in zip(plans, evs2) if ev is not None]
                 scored.sort(key=lambda x: x[0], reverse=True)
                 self.emergencies += 1
+                if self.CHARGE_QUIT and self.charge_fire == "hold" and scored[0][2][6] <= self.QUIT_LOOK:
+                    q = self.quit_moves(s, key, k, deadline)      # 溜めるのをやめて撃てば、避けられるか
+                    if q:
+                        scored = q
             is_center = (lambda m: center is not None and ((isinstance(m, list) and m == cseq) or
                                                            (calias is not None and m == calias)))
             if lock is not None and self.CENTER_HOLD and not is_center(scored[0][1]):
@@ -2401,7 +2522,9 @@ class Agent:
             _, plan, ev = scored[0]
             # フィーバー開始の停止が近いとき: 停止を除いて数えて被弾するなら、動きを替えるか、停止の前にボムを使う（FREEZE_LOOK）
             fz_bomb = False
-            if (self.FREEZE_LOOK and use_sim and s.regs is not None and ev[0] <= self.H and ev[6] > self.DANGER_BOMB
+            # オーブがあれば、箱が H フレーム以内に当たらないと見えるときも確かめる（FREEZE_ORB）
+            if (self.FREEZE_LOOK and use_sim and s.regs is not None and ev[6] > self.DANGER_BOMB
+                    and (ev[0] <= self.H or (self.FREEZE_ORB and self.orb_near_fever(s)))
                     and not (s.ram[0xBB42] | s.ram[0xBB43])):
                 plan, ev, fz_bomb = self.freeze_check(s, scored, plan, ev)
             if is_center(plan):
@@ -2443,7 +2566,7 @@ class Agent:
         fire = self.fire_at(1) if self.fire_on else 0
         if self.fire_override(s) is not None:
             if self.goal[2] == "clear":
-                # 片付けている間: 撃つ相手に当たると分かるときだけ押して放す（自機より上に送られた攻撃があるときは、ふだんの撃ち方）
+                # 片付けている間: 撃つ相手に当たると分かるときだけ押して放す（自機より上に送られた攻撃があるときの決め方は fire_override）
                 fire = self.clear_fire(s)
             else:
                 # 待機位置で撃たない
@@ -2486,6 +2609,36 @@ class Agent:
         self.fire_timer += 1
         self.prev = (s.x, s.y, bits)
         return bits
+
+    def quit_moves(self, s: State, key, k: int, deadline=None):
+        """溜めるのをやめて撃ちながら動く場合の候補（よい順）。体力が減らない動きがなければ None（溜め続ける）。
+        あれば、charge_fire を "quit" にする（CHARGE_QUIT）。まず 9 方向を押し続ける動き、なければ途中で向きを変える動きも調べる"""
+        t0 = self.quit_t0
+        self.charge_fire, self.quit_t0 = "quit", self.fire_timer
+        out = []
+        for plans, share in ((list(MOVES), 0), ([[a] * k + [b] * (self.H - k) for a in MOVES for b in MOVES if b != a], k)):
+            if deadline is not None and time.perf_counter() >= deadline:
+                break
+            out += [(key(p, ev), p, ev) for p, ev in zip(plans, self.evaluate_plans(s, plans, share=share, deadline=deadline))
+                    if ev is not None]
+            if any(e[2][6] > self.H for e in out):
+                out.sort(key=lambda x: x[0], reverse=True)
+                self.quit_at = s.ticks if s.ticks is not None else s.frame
+                self.charge_quits += 1
+                gauge = 0 if s.ram is None else s.ram[0xD088] << 8 | s.ram[0xD089]
+                print(f"[charge-quit] f{s.frame}: every move loses life within {self.H} frames while charging (gauge {gauge:#06x}): "
+                      f"release and shoot instead", file=sys.stderr, flush=True)
+                return out
+        self.charge_fire, self.quit_t0 = "hold", t0
+        return None
+
+    def quitting(self, s: State) -> bool:
+        """溜めるのをやめた後の QUIT_FRAMES フレームの間か"""
+        if self.quit_at is None:
+            return False
+        if not 0 <= (s.ticks if s.ticks is not None else s.frame) - self.quit_at < self.QUIT_FRAMES:
+            self.quit_at = None
+        return self.quit_at is not None
 
     last_first_hit = H + 1
     fire_on = False
@@ -2627,6 +2780,13 @@ class _Tee:
         except Exception:
             pass
 
+    def rest(self):
+        """MAME の接続を待つ間、ファイルを閉じておく（tss_record.TextLog）"""
+        try:
+            self.f.rest()
+        except Exception:
+            pass
+
     def __getattr__(self, k):
         return getattr(self.base, k)
 
@@ -2634,10 +2794,11 @@ class _Tee:
 def tee_console(directory):
     """コンソールに出すログ（標準出力・標準エラー出力）を、directory/agent_log_<日付>_<時刻>.txt にも書く（--record のとき。
     --no-log-file で止める）。コンソールを閉じた後でも、記録ファイル・start_survey と一緒にログを見られるように"""
+    from tss_record import TextLog
     try:
         os.makedirs(directory, exist_ok=True)
         path = os.path.join(directory, f"agent_log_{time.strftime('%Y%m%d_%H%M%S')}.txt")
-        f = open(path, "a", encoding="utf-8", errors="replace")
+        f = TextLog(path)
     except OSError as e:
         print(f"[agent] cannot write the log file in {directory}: {e}", file=sys.stderr)
         return None
@@ -2880,6 +3041,10 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
         srv.listen(1)
         print(f"[agent] listening on {host}:{port}", file=sys.stderr)
     while True:
+        # 接続を待つ間は、ログのファイルを閉じておく（開いたままアップロードすると、空のファイルになることがある。tss_record.TextLog）
+        for o in (sys.stdout, sys.stderr, getattr(perfect, "survey", None)):
+            if hasattr(o, "rest"):
+                o.rest()
         if pipe:
             conn = f = psrv.accept()
             print("[agent] FBNeo connected (named pipes)", file=sys.stderr)
@@ -3044,6 +3209,8 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                                 import traceback
                                 print(f"[reverse-shot] ERROR at frame {st.frame} (#{revs_err}):\n{traceback.format_exc()}",
                                       file=sys.stderr, flush=True)
+                    if agent.quitting(st) and agent.charge_fire is None:
+                        agent.charge_fire = "quit"      # 溜めるのをやめた直後: 溜め直さずに撃つ（CHARGE_QUIT）
                     try:
                         pb = perfect.step(st) if perfect is not None and lb is None else None
                     finally:
@@ -3056,6 +3223,8 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                     # ゲーム内時間が上限（59999 = 999.98 秒）で止まった後は、ゲームが進んでいても増えないので、止まったとはみなさない
                     still = still + 1 if (lc is not None and lc == last_lc and lc != LOGIC_CAP_B) else 0
                     last_lc = lc
+                    if lb is not None or pb is not None:
+                        agent.resume = getattr(agent, "RESUME_NOW", False)      # ふだんの動きに戻ったら、すぐに動きを選び直す
                     if lb is not None:
                         bits = lb
                         hint = lb & ~FIRE
@@ -3087,12 +3256,17 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                             if rg is not None:
                                 agent.goal = rg
                         g0 = agent.goal
+                        n_quit = agent.charge_quits
                         bits = agent.decide(st)
+                        if agent.charge_quits != n_quit:
+                            for c in (charge, orbc, bossc, revs):     # 溜めるのをやめた（CHARGE_QUIT）: 溜め撃ちのしくみにも伝える
+                                if c is not None:
+                                    c.quit(st, agent.QUIT_FRAMES)
                         if getattr(perfect, "survey", None) is not None:
                             _survey_note(perfect, st, _survey_cat(agent, perfect, st, g0, bits), agent)
                         if NEXT_HINT and hasattr(agent, "next_hint"):
                             hint = _next_hint(agent, bits)
-                        if agent.charge_fire is not None:
+                        if agent.charge_fire in ("hold", "release"):
                             # 溜め撃ち: A は押し続ける・放す（ふだんの動きの撃つ・撃たないは使わない）
                             bits = (bits & ~FIRE) | agent.fire_at(1)
                             if hint is not None:
@@ -3217,6 +3391,8 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                             agent.logic_t, agent.logic_prev = ahead.clock
                             last_bits = bits
                             decided -= 1
+                            if blure is not None:
+                                blure.redo()
                         hint = think(st)
                     if perfect is not None:
                         for addr, data in perfect.pop_writes():
@@ -3321,7 +3497,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                   f"gave up during plans {getattr(perfect, 'death_aborts', 0)}", file=sys.stderr)
             print(f"[agent] plans chosen by the player's side: {getattr(perfect, 'side_picks', 0)} "
                   f"(right after contact: {getattr(perfect, 'slow_picks', 0)})", file=sys.stderr)
-        print(f"[agent] MAME disconnected (decided {decided}, skipped {skipped}, mid-logic {mid_skips}, errors {errors}, broken {bad}, boss-rush frames {agent.boss_frames}, bosses destroyed {agent.boss_kills} / left {agent.boss_escapes}, reaper-center moves {agent.death_center_n}, center holds {agent.center_holds}, emergencies {agent.emergencies}, budget cuts {agent.budget_cuts} / emergency skips {agent.budget_skips})", file=sys.stderr)
+        print(f"[agent] MAME disconnected (decided {decided}, skipped {skipped}, mid-logic {mid_skips}, errors {errors}, broken {bad}, boss-rush frames {agent.boss_frames}, bosses destroyed {agent.boss_kills} / left {agent.boss_escapes}, reaper-center moves {agent.death_center_n}, center holds {agent.center_holds}, emergencies {agent.emergencies}, charge quits {agent.charge_quits}, budget cuts {agent.budget_cuts} / emergency skips {agent.budget_skips})", file=sys.stderr)
         if ZAKO_CLEAR is not None:
             zs_ = ZAKO_CLEAR.zp.stats
             print(f"[agent] zako clearing: {agent.clear_stats['episodes']} times, {agent.clear_stats['frames']} frames, "
@@ -3440,6 +3616,8 @@ def main():
                     help="編隊 12 で、赤の泡が残ったらパーフェクトをあきらめる確認をしない")
     ap.add_argument("--no-det-deadline", action="store_true",
                     help="手順の起爆の予定（ライブラリの det_at）を過ぎても起爆していなければ手順をやめる処理を止める（DET_DEADLINE）")
+    ap.add_argument("--no-det-fever", action="store_true",
+                    help="フィーバー中の編隊では、起爆の締め切り（DET_DEADLINE）を使わない（DET_FEVER）")
     ap.add_argument("--no-one-shot", action="store_true",
                     help="手順の起爆の前に、残っていた連鎖・爆風が編隊を丸ごと倒しそうなとき、ザコを 1 匹だけ撃つ処理（1 匹撃ち。ONE_SHOT）を止める")
     ap.add_argument("--no-fever-bridge", action="store_true",
@@ -3468,6 +3646,10 @@ def main():
                     help="かわしてから手順に戻る仕組みを止める。この仕組みは --rom があるときに既定で動く: 手順の途中で危ない物体が"
                          "近づいたら、手順を続けて当たらないかを先読みし、当たるなら perfect/tss_dodge_profiles.json の表で"
                          "許される向き・長さでかわしてから手順に戻る（perfect/README_dodge.md）")
+    ap.add_argument("--no-start-check", action="store_true",
+                    help="2026-12-26 までの動き: 手順を始めるフレームでは危ない物体が近くても確かめず、手順が 1〜2 フレームで終わったときは、"
+                         "手順の前に選んだ動きを続ける（既定では、手順を 1 フレーム進めると逃げ道がなくなるときは始めるフレームで判断し、"
+                         "手順から戻ったらすぐに動きを選び直す）")
     ap.add_argument("--dodge", action="store_true",
                     help="--rom がなくても、かわしてから戻る仕組みを使う（先読みなしの簡単な判定。MAME の試験では効果がなかった）")
     ap.add_argument("--zako-guard", default="all", metavar="LIST",
@@ -3571,6 +3753,21 @@ def main():
                          "（tss_reverse_shot.py）")
     ap.add_argument("--no-orb-plan-hold", action="store_true",
                     help="オーブの編隊で、手順の実行中（最後のショットの後）は押し続けない（ふだんの動きの間だけ溜める）")
+    ap.add_argument("--no-orb-plan-stop", action="store_true",
+                    help="オーブの編隊で、手順の失敗が決まったと先読みで分かっても、手順を途中でやめない"
+                         "（既定では、すぐにやめて、オーブの起爆をねらう）")
+    ap.add_argument("--no-freeze-orb", action="store_true",
+                    help="オーブがある間も、24 フレーム以内に物体が当たると見えるときだけ、フィーバー開始の停止を見込む（これまでの動き。既定では、オーブがある間は毎回見込む）")
+    ap.add_argument("--no-charge-quit", action="store_true",
+                    help="溜めている間に、どの動きでも 24 フレーム以内に体力が減ると予測しても、溜め続ける（既定では、放して撃てば避けられるなら、溜めるのをやめる）")
+    ap.add_argument("--no-boss-pin", action="store_true",
+                    help="降りてくるボスと画面の端の間に挟まれそうでも、オーブを巻き込めるザコをボスより先に狙う（既定では、挟まれそうならボスを先に撃つ）")
+    ap.add_argument("--no-orb-aim-first", action="store_true",
+                    help="2026-12-27 までの動き: 連爆でオーブも倒れるザコを狙っているときも、送られた攻撃が上にあればふだんの撃ち方をし、"
+                         "ボスがいればボスの真下へ行く（既定では、そのザコに当たると分かった瞬間に撃ち、ボスより先に狙う）")
+    ap.add_argument("--no-charge-room", action="store_true",
+                    help="溜めている間も、端から離れることより、物体とのすき間を 6 ドットまで広げることを優先する"
+                         "（既定では、溜めている間は、すき間が 3 ドットを超えていれば、端から離れるほうを選ぶ）")
     ap.add_argument("--charge-config", default=None, metavar="JSON",
                     help="溜め撃ちの設定のファイル（既定 perfect/charge_ex.json。狙うフレーム・キャラクターごとの届くまでのフレーム数・調整）")
     ap.add_argument("--no-stun-mash", action="store_true",
@@ -3684,6 +3881,7 @@ def main():
             PERFECT.DEMO_SIDE = (ps[0], int(ps[1]) if len(ps) > 1 else 20, int(ps[2], 0) if len(ps) > 2 else 0x7200)
         PERFECT.FRAME_BUDGET = a.frame_budget if a.frame_budget > 0 else None
         PERFECT.BOSS_CHECK = not a.no_boss_check
+        PERFECT.START_CHECK = not a.no_start_check
         PerfectPlayer.PLAN_LEAD = a.plan_lead
         PERFECT.CONTINUE_MARGIN = not a.no_continue_margin
         PERFECT.CONTINUE_GAP = int(a.continue_gap * 128)
@@ -3699,6 +3897,7 @@ def main():
         PERFECT.DEATH_RUN = not a.no_death_run
         PERFECT.BUBBLE12 = not a.no_bubble12
         PERFECT.DET_DEADLINE = not a.no_det_deadline
+        PERFECT.DET_FEVER = not a.no_det_fever
         PERFECT.COLLAPSE_CHECK = not a.no_collapse_check
         if a.rescue_carry is not None:
             PERFECT.RESCUE_CARRY_MIN = a.rescue_carry
@@ -3737,6 +3936,7 @@ def main():
     if not (a.no_orb_charge or a.practice_1p or a.perfect_demo) and GAME_SIM is not None:
         from tss_orb_charge import OrbCharge
         OrbCharge.PLAN_HOLD = not a.no_orb_plan_hold
+        OrbCharge.PLAN_STOP = not a.no_orb_plan_stop and hasattr(GAME_SIM, "core")   # 速い先読み（_tss_fastsim）があるときだけ
         ORB_CHARGE = OrbCharge(GAME_SIM, log=lambda m: print(m, file=sys.stderr, flush=True))
         print(f"[agent] orb charge: hold a level-1 charge in orb formations"
               + (" (also after the plan's last shot)" if OrbCharge.PLAN_HOLD else ""), file=sys.stderr)
@@ -3762,6 +3962,11 @@ def main():
         BOSS_LURE = BossLure(GAME_SIM, log=lambda m: print(m, file=sys.stderr, flush=True))
         print("[agent] boss lure: lure returned reverse attacks into zako blasts to send boss attacks", file=sys.stderr)
     Agent.CHASE = not a.no_chase
+    Agent.RESUME_NOW = not a.no_start_check
+    Agent.ORB_AIM_FIRST = not a.no_orb_aim_first
+    Agent.FREEZE_ORB = not a.no_freeze_orb
+    Agent.BOSS_PIN = not a.no_boss_pin
+    Agent.CHARGE_QUIT = not a.no_charge_quit
     global ZAKO_CLEAR
     zp_path = os.path.join(script_dir, "perfect", "tss_zako_paths.json.gz")
     if not a.no_zako_clear and os.path.exists(zp_path):
@@ -3772,6 +3977,8 @@ def main():
     Agent.BOSS_RUSH = not a.no_boss_rush
     Agent.BOSS_PREP = not a.no_boss_prep
     Agent.RISE_TRAP = not a.no_rise_trap
+    if a.no_charge_room:
+        Agent.CHARGE_SAFE = None
     Agent.BOSS_DIST = a.boss_dist * DOT
     Agent.SAFE_SPOT = a.safe_spot
     Agent.DEATH_ESCAPE = not a.no_death_escape

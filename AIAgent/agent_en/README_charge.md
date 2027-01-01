@@ -30,6 +30,8 @@ Everything is decided by reading a little RAM every frame.
 |---|---|
 | `--no-charge-ex` | do not use it |
 | `--no-orb-over-charge` | keep charging even when an orb comes on our own field (by default the orb comes first; see "Our own orb comes first" below) |
+| `--no-charge-room` | also while charging, prefer widening the gap to objects over staying away from the edges (see "Staying away from the edges while charging" below) |
+| `--no-charge-quit` | keep charging even when every move is predicted to lose life (see "Stop charging and shoot when nothing else avoids damage" below) |
 | `--charge-config FILE` | another settings file (default `perfect/charge_ex.json`) |
 
 ## How charging works (game)
@@ -255,6 +257,67 @@ that our own formation brings an orb (start of the warning) until the orb is des
 - If it is already at level 2, it waits for the aimed time until our formation starts, and releases then.
 - During a fever it charges as before.
 
+### Staying away from the edges while charging (`CHARGE_SAFE`, `--no-charge-room`, 2026-12-26)
+
+No shot can be fired while charging, so approaching zako cannot be shot away, and in a corner the exits are easily closed.
+In round 10 of the test play of 2026-12-26 23:07 (`20261226_232922`, frame 79575), the agent went into the bottom-left corner while charging for
+formation 12, was surrounded by the 4 zako of its own formation 12, and used a bomb.
+
+- **Cause**: among moves that are not hit within 24 frames, the normal movement compares the gap to objects (up to 6 dots) before the room to the
+  edges (up to 16 dots). In frame 79535 it chose down (gap 12 dots, 0 dots to the bottom edge) over right (gap 4 dots, 25 dots from the edges after
+  24 frames). The corner gets closed later than 24 frames ahead, so the lookahead could not see it. When it could, there was no exit left.
+- **What changed**: only while charging (holding A), the gap that is compared first is capped at 3 dots. Moves without contact in the lookahead (the
+  gap always stays above 3 dots) count as equal, and the one that stays away from the edges is chosen. The number of lookaheads is the same, so it
+  takes no extra time.
+- Nothing changes while not charging. With `--no-charge-room`, the previous ranking is also used while charging.
+
+**Tests** (simulator; not yet checked in real play in MAME; previous / new version)
+
+| Test | Hits | Bombs | Other |
+|---|---|---|---|
+| This scene (3 runs each from 8 frames, 79440 to 79540; 24 runs) | 0 / 0 | 24 / 1 | with both, the charged shot for formation 12 was at level 2 and on time in all 24 runs |
+| 22 scenes of earlier test plays with a bomb or a hit x 4 runs | 0 / 1 | 17 / 15 | |
+| 72 scenes in the middle of a round x 3 runs | 0 / 0 | 1 / 1 | perfects 257 / 250, attacks sent 4478 / 4693, 1P K.O.s 149 / 151 |
+| 71 formations with an orb for 2P x 3 runs | 0 / 0 | 3 / 3 | orbs destroyed 186 / 186, escaped 13 / 18, 1P K.O.s 118 / 125 |
+| 24 matches each at the real pace (3,000 frames) | 0 / 0 | 1 / 1 | perfects 87 / 87, attacks sent 1671 / 1660, boss attacks 34 / 34, mean reply time 0.34 / 0.33 ms |
+
+- The one bomb of the new version in this scene is from a run that starts after the exit to the right had closed (frame 79540).
+- The one hit in the earlier scenes happened while not charging and has nothing to do with this change: a plan started while an attack falling from
+  right above was being shot down, the firing paused for 2 frames, and the attack was not destroyed in time. With the previous version it also
+  happens, once in 24 runs of that scene (fixed on 2026-12-26: "Preventing hits at the start of a plan" in
+  `perfect/README_dodge.md`).
+- Replays of records (`20261226_230728` and `20261226_232922`, 40,476 frames): with `--no-charge-room`, all replies are the same as those of the
+  previous version. By default, 229 replies differ, and all 21 places where they start to differ are while charging.
+
+### Stop charging and shoot when nothing else avoids damage (`CHARGE_QUIT`, `--no-charge-quit`, 2026-12-28)
+
+- **Why**: in round 15 of the test play on 2026-12-28 (frame 46935 of `20261228_195838`), the agent went into the bottom-right corner while
+  charging for an orb, was surrounded by zako and used a bomb. As long as it kept charging, there was no way out from about 30 frames before.
+  Releasing A and shooting would have avoided it even right before the bomb. Until then, "stop charging and shoot" was never compared while charging.
+- **How**: in normal play, while charging, only when every move, including the ones that turn once, is predicted to lose life within 24 frames
+  (`QUIT_LOOK`), the look-ahead also tries "release A for 2 frames, then move while shooting".
+  - If a move then loses no life, charging stops and that move is taken. No charge is started for the next 24 frames (`QUIT_FRAMES`).
+  - If there is none, it keeps charging as before (the condition for using a bomb is also the same).
+- It works for every kind of charge (formation 12, our boss's attack, orbs, reverse attacks). At level 2, the release sends the extra attacks.
+- It is shown as `[charge-quit] f...: every move loses life within 24 frames while charging ...`. `charge quits` in the final summary is the count.
+- **Trade-off**: one charge shot is lost. In an orb formation, the orb may escape.
+
+**Tests** (simulator; not yet confirmed in real play on MAME; previous / new version)
+
+| Test | Hits | Bombs | Other |
+|---|---|---|---|
+| The scene above (5 starts from 25 to 200 frames before the bomb x 8 variations, 40 runs) | 0 / 0 | 25 / 0 | attacks sent 261 / 317, orbs destroyed 28 / 12, escaped 1 / 17 |
+| The bomb of 12/27 (frame 116313 of `20261227_220526`; also 40 runs) | 0 / 0 | 4 / 0 | attacks sent 130 / 121 |
+| Other scenes (1,405 runs) | 4 / 4 | 176 / 176 | charging stopped 21 times; orbs destroyed and escaped are the same, perfects 856 / 857, attacks sent 22139 / 22157, K.O.s of 1P 708 / 705 |
+| Matches at real speed (3,000 frames), 24 each | 0 / 0 | 0 / 0 | charging was never stopped (the differences are variation between matches); perfects 88 / 85, attacks sent 1664 / 1621, mean reply time 0.39 / 0.39 ms |
+
+- Of the 28 orbs the previous version destroyed in the first scene, 25 broke within 60 frames after the bomb it used to escape.
+- Checking only from 16 or 12 frames before the damage (to keep charging longer) left 6 to 7 bombs in the first scene; charging again after
+  12 frames left 5.
+- Replays of records (18 records, 496,079 frames): with `--no-charge-quit`, all replies were the same as the previous version's, and the
+  Japanese and English versions gave the same replies. Charging stopped in 4 places, 2 of which are the two bomb scenes above.
+- It does not help when surrounded while not charging (round 13 of the same day, frame 23414).
+
 ## Charging for our own boss's attack (`tss_boss_charge.py`, 2026-12-25)
 
 This is separate from the charge above. It makes level-2 charged extra attacks reach the opponent's player **while the boss we sent is attacking**
@@ -268,6 +331,8 @@ while it was not.
 - The release is timed so that the extra attacks arrive when the bullets etc. of the attack become dangerous. The travel time comes from the table
   above (`land`).
 - With free hands, it starts charging before the list is known. If the attack turns out to be out of reach, it stops before level 2.
+  If level 3 comes near before the list is known, it releases at level 2. In that case, the code that watches the shot afterwards used to fail:
+  the log showed `ERROR` and the result was not recorded (the shot itself was fired). Fixed on 2026-12-26.
 - If the opponent staggers the boss, the attack comes earlier. The timing is checked again every frame, and a level-2 charge is released at once.
 - If our boss is returned, it stops before level 2 (the gauge maximum does not drop).
 

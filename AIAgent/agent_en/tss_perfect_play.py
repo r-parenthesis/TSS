@@ -554,6 +554,7 @@ class PerfectPlayer:
         self.prev_orb = (0, 0)   # 2P's orb preparation $10D240 and count $10D241 in the previous frame
         self.agent_char = None   # 2P's character ($10D007)
         self.det_extra = 0       # detonation deadline (DET_DEADLINE): delay the deadline by as much as rescues delayed the shots
+        self.det_last, self.det_next = 0, 0   # in a Fever: the deadline for the shots left / the next frame to look ahead
         self.det_why = None
         self.det_stats = {"aborted": 0, "collapsed": 0, "collapse_checked": 0, "collapse_delayed": 0}
         self.collapse_at = None  # the plan has not been checked since going back after a dodge (time of going back)
@@ -882,6 +883,7 @@ class PerfectPlayer:
         self.aim_checked, self.pre_dodge = set(), None
         self.move_check_next = -1
         self.det_extra = 0
+        self.det_last = self.det_next = 0
         self.collapse_at = None
         self.collapse_i = self.collapse_to = 0
         # formation 12: split by missed bubbles (tss_bubble12.Bubble12). Not used for same-HP formations, which have no bubbles
@@ -1034,7 +1036,7 @@ class PerfectPlayer:
                 self._finish(False, f"perfect impossible at t={t}: {self.lost_why}, back to normal play")
                 self.prev_ptr = ptr
                 return None
-            elif not self.demo and self.DET_DEADLINE and self._det_late(ram, entry, t):
+            elif not self.demo and self.DET_DEADLINE and self._det_late(ram, entry, t, s, key, ctl):
                 # no detonation past the planned time (e.g. a dodge kept it from firing the detonating shot): stop the plan and clear
                 self.det_stats["aborted"] += 1
                 self._finish(False, f"detonation check at t={t}: {self.det_why}, back to normal play"
@@ -1222,20 +1224,10 @@ class PerfectPlayer:
                         self.n_dodges += 1
                         return dir_
                 if not self.demo and self._danger(s):
-                    act = self._dodge_decision(s, key, ctl, t) if self.DODGE else None
-                    if act is None:
-                        o = self._danger_obj(s)
-                        self._finish(False, f"danger at t={t}: kind {o.kind} {max(abs(o.x - s.x), abs(o.y - s.y)) // DOT} dots, "
-                                            f"back to dodging" + (f" (after {self.n_dodges} dodges)" if self.n_dodges else ""))
-                        self.prev_ptr = ptr
-                        return None
+                    act = self._danger_act(s, key, ctl, t)
                     if act != "continue":
-                        dir_, k = act
-                        w = self.verified_wait if self.verified_wait else 0
-                        self.verified_wait = 0
-                        self.dodging = [dir_, t + k, t + k + w, w]
-                        self.n_dodges += 1
-                        return dir_
+                        self.prev_ptr = ptr
+                        return act
                 if self.bubble12 is not None and not self.demo:
                     b12 = self.bubble12.step(t, ram, self.agent_char, bool(ram[0x5978]))
                     for m in self.bubble12.log:
@@ -1462,11 +1454,17 @@ class PerfectPlayer:
         self.prep_last = None
         if first_now:
             self._start(key, entry, s.frame, ram, now=s.frame, orb=orb)       # this state is frame 0. This input is used for frame 0 -> 1
+            act = self._start_check(s, key, 0)
+            if act != "continue":
+                return act
             b_, u_ = plan_bits(self.active[2], 0)
-            return self._filter_fire(b_, u_, key, entry, ram) if u_ > 0 else 0
+            return self._filter_fire(b_, u_, key, self.active[1], ram) if u_ > 0 else 0
         self._start(key, entry, s.frame - 1, ram, now=s.frame, orb=orb)       # this state is frame 1
+        act = self._start_check(s, key, 1)
+        if act != "continue":
+            return act
         b_, u_ = plan_bits(self.active[2], 1)
-        return self._filter_fire(b_, u_, key, entry, ram)
+        return self._filter_fire(b_, u_, key, self.active[1], ram)
 
     # player movement per frame by character ($x007) (normal; P ROM $0E4CE table; see tss_speeds.py)
     CHAR_SPEED = {c: v[0] for c, v in SPD.MOVE.items()}
@@ -2640,6 +2638,65 @@ class PerfectPlayer:
                 return False
         return True
 
+    def _danger_act(self, s, key, ctl, t):
+        """The judgement when a dangerous object is near (during a plan and in its first frame). "continue" if the plan can go on, the
+        input to dodge, or None after giving up the plan when no dodge helps"""
+        act = self._dodge_decision(s, key, ctl, t) if self.DODGE else None
+        if act is None:
+            o = self._danger_obj(s)
+            self._finish(False, f"danger at t={t}: kind {o.kind} {max(abs(o.x - s.x), abs(o.y - s.y)) // DOT} dots, "
+                                f"back to dodging" + (f" (after {self.n_dodges} dodges)" if self.n_dodges else ""))
+            return None
+        if act != "continue":
+            dir_, k = act
+            w = self.verified_wait if self.verified_wait else 0
+            self.verified_wait = 0
+            self.dodging = [dir_, t + k, t + k + w, w]
+            self.n_dodges += 1
+            return dir_
+        return act
+
+    # The check in the frame that starts a plan (disable with --no-start-check; 2026-12-26):
+    # The first frame just returns the plan's input, and dangerous objects are checked from the next frame on. A plan often does not shoot, so
+    # an attack that normal play was shooting down stayed alive, and giving up the plan in the next frame could be too late (in a corner with
+    # few ways out). So if one frame of the plan would leave no way out, the judgement is made at once instead of in the next frame: dodge
+    # right away if the plan can go on after it, otherwise do not start the plan and keep shooting in normal play. If a way out remains, the
+    # movement is the same as before (if the plan is given up in the next frame, normal play chooses its move again at once;
+    # tss_p2_agent.Agent.RESUME_NOW)
+    START_CHECK = True
+    WAY_DIRS = (8, 4, 2, 0, 10, 6, 9, 5, 1)       # the order in which the ways out are checked (in the records, 1-3 are enough)
+
+    def _way_out(self, s, ctl, t):
+        """Whether one frame of the plan is still in time: from the next frame on, moving in some direction with normal play's firing does
+        not get hit (lookahead of DODGE_H frames; stops at the first one found)"""
+        H = self.DODGE_H
+        b = self._plan_inputs(s, ctl, t, 1)[0]
+        fires = self.agent._cand_fires(s)[:H - 1] if self.agent is not None else []
+        for d in self.WAY_DIRS if fires else ():
+            if self._time_left() < 0.003:
+                break
+            ev = self._eval_dodges(s, [[[b] + [d | f for f in fires]]])[0]
+            if ev is not None and ev[6] > H:
+                return True
+        return False
+
+    def _start_check(self, s, key, t):
+        """The check in the frame that starts a plan. Returns the same values as _danger_act ("continue" if the plan can start as it is)"""
+        if self.demo or not self.START_CHECK or not self._danger(s):
+            return "continue"
+        ctl = self.active[2]
+        if self.DODGE and self.evaluator is not None and self.plan_sim is not None and s.regs is not None:
+            try:
+                if self._way_out(s, ctl, t):
+                    return "continue"
+                self.log(f"[perfect] formation {key}: t={t} one more frame of the plan would leave no way out: decide now")
+            except Exception as e:
+                self.log(f"[perfect] formation {key}: t={t} start check failed ({e}): decide now")
+        act = self._danger_act(s, key, ctl, t)
+        if act == "continue":
+            self.safe_until = -1            # check again in the next frame
+        return act
+
     def _dodge_decision(self, s, key, ctl, t, why="danger"):
         """When a dangerous object is near: "continue" (continuing the plan does not get hit) / (direction, k) (dodge) / None (abandon the plan)"""
         self.verified_wait = 0
@@ -3424,6 +3481,35 @@ class PerfectPlayer:
                                      cur_orb=getattr(self, "cur_orb", False),
                                      log=lambda *a: None)
 
+    def rest_inputs(self, s, sim, hold=0):
+        """The inputs if the running plan just goes on (a function that gives the input of lookahead frame i, from 1). hold:
+        buttons kept held. During a dodge, the dodge ends first and then the plan goes on. For looking ahead from outside the
+        plan (tss_boss_lure, tss_orb_charge)"""
+        from tss_dodge import clone_controller
+        key, entry, ctl = self.active[:3]
+        for c in (self.lure, self.oneshot):
+            if c is not None and not getattr(c, "done", False):
+                ctl = c
+                break
+        # the time of this state (called before step, so the count kept by step, cur_ticks, is still the previous state's)
+        ticks = getattr(s, "ticks", None)
+        t = ((self._logic(s.ram, s.frame) if ticks is None else ticks) - self.lc0) & 0xFFFF
+        c = clone_controller(ctl)
+        c.sim = sim
+        fp = self._fire_ns()
+        dg = self.dodging
+        keep = 16 if ctl is self.oneshot else 0     # a one-shot is not tied to the plan's targets: never called off (as in step)
+        rd = sim.u.mem_read
+
+        def fn(i):
+            tt = t + i - 1
+            if dg is not None and tt < dg[2]:
+                return dg[0] if tt < dg[1] else 0
+            b_, u_ = plan_bits(c, tt)
+            return (PerfectPlayer._filter_fire(fp, b_ & ~keep, u_, key, entry, rd(0x100000 + P.P2F, 30 * 0x100), P.P2F)
+                    | (b_ & keep) | hold)
+        return fn
+
     def _plan_chain_sim(self, s, key, ctl, entry, t, dodges=(), p1=None):
         """Look-ahead going on with the plan (drops shots as _full_check does). dodges = [(time, direction, k), ...]:
         from that time move that way for k frames (no fire). The same dict as _chain_sim, plus hit_t (plan time of a hit)"""
@@ -3873,13 +3959,23 @@ class PerfectPlayer:
     # detonation, and meanwhile the zako went below the player and escaped (formations 3/1 and 5/0)
     DET_DEADLINE = True
     DET_GRACE = 30
+    # Use the deadline in Fever formations too (DET_FEVER. Turned off by --no-det-fever. 2026-12-28): it was not used there, and in formation
+    # 11/1 of the 2026-12-27 test play a returned reverse attack blocked the detonating shot and the agent then waited about 270 frames
+    # without firing. In a Fever, bubble zako come as normal zako and the detonation time changes (with the normal formation's "det_at",
+    # some plans that succeed would be stopped by mistake), so "det_at_fever", measured as a Fever formation, is used
+    # Past the planned time, the plan is not stopped at once while it has shots left (depending on the zako's HP, the same plan can detonate
+    # with a later shot): the rest of the plan is looked ahead every DET_FEVER_EVERY frames, up to its last shot + DET_GRACE, and it is
+    # stopped when it would not detonate. Not used during a one-shot move or a chain bridge, which do not follow the plan's times
+    DET_FEVER = True
+    DET_FEVER_EVERY = 8
 
     def _det_plan(self, entry):
-        """Detonation time of the plan (before any delay). None where it is not used (fever, not measured)"""
-        if getattr(self, "cur_fever", False):
-            return None
+        """Detonation time of the plan (before any delay). None where it is not used (not measured)"""
         even, orb = getattr(self, "cur_even", False), getattr(self, "cur_orb", False)
-        d = entry.get("det_at_even" if even else "det_at_orb" if orb else "det_at")
+        fever = getattr(self, "cur_fever", False)
+        if fever and (orb or not self.DET_FEVER):
+            return None
+        d = entry.get("det_at_fever" if fever else "det_at_even" if even else "det_at_orb" if orb else "det_at")
         if not d:
             return None
         ch = self.agent_char
@@ -3888,25 +3984,58 @@ class PerfectPlayer:
             det = max(d.values())   # not measured for this character: the latest time among the characters
         return det
 
-    def _det_limit(self, entry):
+    def _det_limit(self, entry, ctl=None, t=None):
+        """Detonation deadline. None where it is not used. In a Fever, extended to the last of the shots left (plan_shots) + DET_GRACE"""
         det = self._det_plan(entry)
-        return None if det is None else det + self.det_extra + self.DET_GRACE
+        if det is None:
+            return None
+        limit = det + self.det_extra + self.DET_GRACE
+        if self.cur_fever and ctl is not None:
+            shots = plan_shots(ctl, t)
+            if shots:
+                self.det_last = max(self.det_last, max(f for _i, f in shots) + self.DET_GRACE)
+            limit = max(limit, self.det_last)
+        return limit
 
-    def _det_late(self, ram, entry, t):
+    def _det_late(self, ram, entry, t, s=None, key=None, ctl=None):
         """True if the detonation deadline has passed with no detonation (the reason in self.det_why).
         Same-HP formations use "det_at_even", and orb formations the orb plans' (orb_plans) "det_at_orb" (not used when a normal plan
-        runs in an orb formation, since the orb changes the detonation time). Not used in Fever formations"""
+        runs in an orb formation, since the orb changes the detonation time). Fever formations use "det_at_fever" (DET_FEVER)"""
         det = self._det_plan(entry)
         if det is None:
             return False
-        limit = det + self.det_extra + self.DET_GRACE
-        if t <= limit:
+        fever = self.cur_fever
+        if fever and self.oneshot is not None:
+            return False
+        first = det + self.det_extra + self.DET_GRACE
+        limit = self._det_limit(entry, ctl, t) if fever else first
+        if t <= first:
             return False
         if ram[S2 + 0x50F] or ram[S2 + 0x50E] > len(P.Env.zako(ram)):
             return False            # detonated (a zako was destroyed by an explosion or disappeared)
+        if t <= limit and not self._det_fever_dead(s, key, ctl, entry, t, limit):
+            return False
         self.det_why = (f"no detonation by t={limit} (planned at t={det}"
                         + (f", shots delayed by {self.det_extra}" if self.det_extra else "") + ")")
         return True
+
+    def _det_fever_dead(self, s, key, ctl, entry, t, limit):
+        """In a Fever, past the planned detonation + DET_GRACE but before the deadline for the shots left (limit): look ahead over the
+        rest of the plan, and True if it would not detonate. Looks every DET_FEVER_EVERY frames (moved to the next frame if short of time; not during a
+        dodge)"""
+        if self.dodging is not None or t < self.det_next or self.plan_sim is None or s.regs is None or self._time_left() <= 0.006:
+            return False
+        self.det_next = t + self.DET_FEVER_EVERY
+        s = copy.copy(s)                # 1P does not dodge: give it full life so that it is not K.O.'d (same as _collapsed)
+        ram = bytearray(s.ram)
+        ram[LIFE1] = 40
+        s.ram = bytes(ram)
+        try:
+            r = self._plan_until_detonation(s, key, ctl, entry, t, limit)
+        except Exception as e:
+            self.log(f"[perfect] detonation check failed ({e})")
+            return False
+        return r is not None and r[0].startswith("nothing")
 
     # Check that the plan has not collapsed (COLLAPSE_CHECK; disable with --no-collapse-check; 2026-12-24): when going back to the plan after a dodge
     # and nothing has been detonated yet, look ahead along the rest of the plan up to the detonation deadline. If, after all remaining shots, no zako
@@ -3933,7 +4062,7 @@ class PerfectPlayer:
             self.collapse_at = t0
             return None
         self.det_stats["collapse_checked"] += 1
-        limit = self._det_limit(entry)
+        limit = self._det_limit(entry, ctl, t)
         if limit is None:
             return None
         # 1P does not dodge in the look-ahead, so with little life left it would be K.O.ed and every zako on the field would vanish: check with full life

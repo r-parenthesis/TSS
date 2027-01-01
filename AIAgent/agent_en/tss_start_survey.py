@@ -67,12 +67,21 @@ class StartSurvey:
 
     def open(self, path):
         """Open the record file (JSON Lines). If it cannot be opened, log only"""
+        from tss_record import TextLog
         try:
-            self.f = open(path, "a", encoding="utf-8")
+            self.f = TextLog(path)
             self.path = path
             self.log(f"[survey] writing start positions to {path}")
         except OSError as e:
             self.log(f"[survey] cannot open {path}: {e}")
+
+    def rest(self):
+        """Keep the record file closed while waiting for MAME to connect (the next write opens it again)"""
+        if self.f is not None:
+            try:
+                self.f.rest()
+            except OSError:
+                pass
 
     def note(self, frame, cat, charge=False):
         """Remember the category of a thought frame"""

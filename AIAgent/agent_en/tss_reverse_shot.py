@@ -437,6 +437,11 @@ class ReverseShot:
         self.last_fire = bool(bits & FIRE)
         return bits
 
+    def quit(self, st, frames):
+        """Charging was stopped to dodge while shooting (Agent.CHARGE_QUIT): do not start charging for frames frames"""
+        self.interrupted()
+        self.cool = max(self.cool, self.now + frames)
+
     def interrupted(self):
         """Another part (BossLure) decided the input of this frame"""
         self.want = self.dir = self.ctx = None

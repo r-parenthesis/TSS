@@ -434,6 +434,11 @@ class ReverseShot:
         self.last_fire = bool(bits & FIRE)
         return bits
 
+    def quit(self, st, frames):
+        """避けるために、溜めるのをやめて撃つことにした（Agent.CHARGE_QUIT）: frames フレームの間は溜め始めない"""
+        self.interrupted()
+        self.cool = max(self.cool, self.now + frames)
+
     def interrupted(self):
         """ほかのしくみ（BossLure）が、このフレームの入力を決めた"""
         self.want = self.dir = self.ctx = None

@@ -548,6 +548,7 @@ class PerfectPlayer:
         self.prev_orb = (0, 0)   # 前のフレームの 2P のオーブの準備 $10D240 と残り $10D241
         self.agent_char = None   # 2P のキャラクター（$10D007）
         self.det_extra = 0       # 起爆の締め切り（DET_DEADLINE）: 救済でショットを遅らせた分だけ締め切りも遅らせる
+        self.det_last, self.det_next = 0, 0   # フィーバー中: 残りのショットの分の締め切り / 次に先読みするフレーム
         self.det_why = None
         self.det_stats = {"aborted": 0, "collapsed": 0, "collapse_checked": 0, "collapse_delayed": 0}
         self.collapse_at = None  # かわした後、手順が崩れていないかをまだ確かめていない（戻った時刻）
@@ -873,6 +874,7 @@ class PerfectPlayer:
         self.aim_checked, self.pre_dodge = set(), None
         self.move_check_next = -1
         self.det_extra = 0
+        self.det_last = self.det_next = 0
         self.collapse_at = None
         self.collapse_i = self.collapse_to = 0
         # 編隊 12: 泡の外し漏らしで分ける（tss_bubble12.Bubble12）。体力がそろう編隊には泡がないので使わない
@@ -1024,7 +1026,7 @@ class PerfectPlayer:
                 self._finish(False, f"perfect impossible at t={t}: {self.lost_why}, back to normal play")
                 self.prev_ptr = ptr
                 return None
-            elif not self.demo and self.DET_DEADLINE and self._det_late(ram, entry, t):
+            elif not self.demo and self.DET_DEADLINE and self._det_late(ram, entry, t, s, key, ctl):
                 # 起爆の予定を過ぎても起爆していない（かわして起爆のショットを撃てなかったなど）: 手順をやめて片付けに移る
                 self.det_stats["aborted"] += 1
                 self._finish(False, f"detonation check at t={t}: {self.det_why}, back to normal play"
@@ -1208,20 +1210,10 @@ class PerfectPlayer:
                         self.n_dodges += 1
                         return dir_
                 if not self.demo and self._danger(s):
-                    act = self._dodge_decision(s, key, ctl, t) if self.DODGE else None
-                    if act is None:
-                        o = self._danger_obj(s)
-                        self._finish(False, f"danger at t={t}: kind {o.kind} {max(abs(o.x - s.x), abs(o.y - s.y)) // DOT} dots, "
-                                            f"back to dodging" + (f" (after {self.n_dodges} dodges)" if self.n_dodges else ""))
-                        self.prev_ptr = ptr
-                        return None
+                    act = self._danger_act(s, key, ctl, t)
                     if act != "continue":
-                        dir_, k = act
-                        w = self.verified_wait if self.verified_wait else 0
-                        self.verified_wait = 0
-                        self.dodging = [dir_, t + k, t + k + w, w]
-                        self.n_dodges += 1
-                        return dir_
+                        self.prev_ptr = ptr
+                        return act
                 if self.bubble12 is not None and not self.demo:
                     b12 = self.bubble12.step(t, ram, self.agent_char, bool(ram[0x5978]))
                     for m in self.bubble12.log:
@@ -1447,11 +1439,17 @@ class PerfectPlayer:
         self.prep_last = None
         if first_now:
             self._start(key, entry, s.frame, ram, now=s.frame, orb=orb)       # この局面が 0 フレーム目。この入力は 0 → 1 フレーム目に使われる
+            act = self._start_check(s, key, 0)
+            if act != "continue":
+                return act
             b_, u_ = plan_bits(self.active[2], 0)
-            return self._filter_fire(b_, u_, key, entry, ram) if u_ > 0 else 0
+            return self._filter_fire(b_, u_, key, self.active[1], ram) if u_ > 0 else 0
         self._start(key, entry, s.frame - 1, ram, now=s.frame, orb=orb)       # この局面が 1 フレーム目
+        act = self._start_check(s, key, 1)
+        if act != "continue":
+            return act
         b_, u_ = plan_bits(self.active[2], 1)
-        return self._filter_fire(b_, u_, key, entry, ram)
+        return self._filter_fire(b_, u_, key, self.active[1], ram)
 
     # キャラクター（$x007）ごとの自機の 1 フレームの移動量（通常時。P ROM $0E4CE の表。tss_speeds.py を参照）
     CHAR_SPEED = {c: v[0] for c, v in SPD.MOVE.items()}
@@ -2607,6 +2605,64 @@ class PerfectPlayer:
                 return False
         return True
 
+    def _danger_act(self, s, key, ctl, t):
+        """危ない物体が近いときの判定（手順の最中と、始まりのフレーム）。手順を続けてよければ "continue"、かわすならその入力、
+        かわせなければ手順をやめて None"""
+        act = self._dodge_decision(s, key, ctl, t) if self.DODGE else None
+        if act is None:
+            o = self._danger_obj(s)
+            self._finish(False, f"danger at t={t}: kind {o.kind} {max(abs(o.x - s.x), abs(o.y - s.y)) // DOT} dots, "
+                                f"back to dodging" + (f" (after {self.n_dodges} dodges)" if self.n_dodges else ""))
+            return None
+        if act != "continue":
+            dir_, k = act
+            w = self.verified_wait if self.verified_wait else 0
+            self.verified_wait = 0
+            self.dodging = [dir_, t + k, t + k + w, w]
+            self.n_dodges += 1
+            return dir_
+        return act
+
+    # 手順を始めるフレームの確認（--no-start-check で止める。2026-12-26）:
+    # 始まりのフレームでは手順の入力をそのまま返し、危ない物体は次のフレームから確かめる。手順は撃たないことが多いので、ふだんの動きで
+    # 撃ち落としている途中の攻撃が残り、次のフレームで手順をやめても、もう間に合わないことがあった（隅にいて、逃げ道が少ないとき）。
+    # そこで、始まりのフレームで手順を 1 フレーム進めると逃げ道がなくなるなら、次のフレームを待たずに判断する: かわして手順を
+    # 続けられるなら、すぐにかわす。だめなら手順を始めず、ふだんの動きで撃ち続ける。逃げ道が残るなら、前と同じ動きをする
+    # （次のフレームで手順をやめたら、ふだんの動きはすぐに動きを選び直す。tss_p2_agent.Agent.RESUME_NOW）
+    START_CHECK = True
+    WAY_DIRS = (8, 4, 2, 0, 10, 6, 9, 5, 1)       # 逃げ道を調べる順（記録では、1〜3 通り調べれば見つかる）
+
+    def _way_out(self, s, ctl, t):
+        """手順を 1 フレーム進めても間に合うか: 次のフレームから、ふだんの撃ち方でどれかの向きへ動けば当たらない（DODGE_H
+        フレームの先読み。見つかったらそこでやめる）"""
+        H = self.DODGE_H
+        b = self._plan_inputs(s, ctl, t, 1)[0]
+        fires = self.agent._cand_fires(s)[:H - 1] if self.agent is not None else []
+        for d in self.WAY_DIRS if fires else ():
+            if self._time_left() < 0.003:
+                break
+            ev = self._eval_dodges(s, [[[b] + [d | f for f in fires]]])[0]
+            if ev is not None and ev[6] > H:
+                return True
+        return False
+
+    def _start_check(self, s, key, t):
+        """手順を始めるフレームの確認。返す値は _danger_act と同じ（このまま始めてよければ "continue"）"""
+        if self.demo or not self.START_CHECK or not self._danger(s):
+            return "continue"
+        ctl = self.active[2]
+        if self.DODGE and self.evaluator is not None and self.plan_sim is not None and s.regs is not None:
+            try:
+                if self._way_out(s, ctl, t):
+                    return "continue"
+                self.log(f"[perfect] formation {key}: t={t} one more frame of the plan would leave no way out: decide now")
+            except Exception as e:
+                self.log(f"[perfect] formation {key}: t={t} start check failed ({e}): decide now")
+        act = self._danger_act(s, key, ctl, t)
+        if act == "continue":
+            self.safe_until = -1            # 次のフレームでも確かめる
+        return act
+
     def _dodge_decision(self, s, key, ctl, t, why="danger"):
         """危ない物体が近いとき: "continue"（手順を続けても当たらない）/ (方向, k)（かわす）/ None（手順をやめる）"""
         self.verified_wait = 0
@@ -3371,6 +3427,34 @@ class PerfectPlayer:
                                      cur_orb=getattr(self, "cur_orb", False),
                                      log=lambda *a: None)
 
+    def rest_inputs(self, s, sim, hold=0):
+        """実行中の手順をこのまま続けた場合の入力（先読みの i フレーム目 = 1 からの入力を返す関数）。hold: ずっと押しておくボタン。
+        かわしている最中なら、その動きが終わってから手順に戻る。手順の外から先を見るときに使う（tss_boss_lure・tss_orb_charge）"""
+        from tss_dodge import clone_controller
+        key, entry, ctl = self.active[:3]
+        for c in (self.lure, self.oneshot):
+            if c is not None and not getattr(c, "done", False):
+                ctl = c
+                break
+        # 時刻は、この局面のもの（step より先に呼ばれるので、step が覚えている回数 cur_ticks は、まだ前の局面のもの）
+        ticks = getattr(s, "ticks", None)
+        t = ((self._logic(s.ram, s.frame) if ticks is None else ticks) - self.lc0) & 0xFFFF
+        c = clone_controller(ctl)
+        c.sim = sim
+        fp = self._fire_ns()
+        dg = self.dodging
+        keep = 16 if ctl is self.oneshot else 0     # 1 匹撃ちのショットは、手順の撃ち込み先と関係ないので、取りやめない（step と同じ）
+        rd = sim.u.mem_read
+
+        def fn(i):
+            tt = t + i - 1
+            if dg is not None and tt < dg[2]:
+                return dg[0] if tt < dg[1] else 0
+            b_, u_ = plan_bits(c, tt)
+            return (PerfectPlayer._filter_fire(fp, b_ & ~keep, u_, key, entry, rd(0x100000 + P.P2F, 30 * 0x100), P.P2F)
+                    | (b_ & keep) | hold)
+        return fn
+
     def _plan_chain_sim(self, s, key, ctl, entry, t, dodges=(), p1=None):
         """手順を続けた場合の先読み（_full_check と同じく、ショットの取りやめを入れる）。dodges = [(時刻, 方向, k), ...]:
         その時刻から k フレーム、その方向へ動く（撃たない）。_chain_sim と同じ dict に、hit_t（被弾した手順の時刻）を足す"""
@@ -3814,13 +3898,23 @@ class PerfectPlayer:
     # 撃てず、起爆の予定から 120〜300 フレームも撃たずに待ち続け、その間にザコが自機より下へ抜けて逃げた（編隊 3/1・5/0）
     DET_DEADLINE = True
     DET_GRACE = 30
+    # フィーバー中の編隊でも締め切りを使う（DET_FEVER。--no-det-fever で止める。2026-12-28）: 以前は使わなかったので、12/27 のテストプレイの
+    # 編隊 11/1 で、起爆のショットが返ってきたリバースアタックに遮られた後、約 270 フレーム撃たずに待ち続けた。フィーバー中は泡ザコが
+    # 普通のザコとして出て、起爆の時刻が変わる（ふつうの編隊の "det_at" では、成功する手順まで誤ってやめるものがある）ので、
+    # フィーバー中の編隊として測った "det_at_fever" を使う
+    # 予定を過ぎても、まだ撃つショットが残っていれば、すぐにはやめない（同じ手順でも、体力の具合で遅いほうのショットで起爆することがある）:
+    # 手順の続きを、最後のショット + DET_GRACE まで DET_FEVER_EVERY フレームごとに先読みし、起爆しないと分かったらやめる。
+    # 1 匹撃ち・連爆つなぎの間は、手順の予定と関係ないので使わない
+    DET_FEVER = True
+    DET_FEVER_EVERY = 8
 
     def _det_plan(self, entry):
-        """手順の起爆の時刻（ずらす前）。使わない編隊（フィーバー・測っていない）なら None"""
-        if getattr(self, "cur_fever", False):
-            return None
+        """手順の起爆の時刻（ずらす前）。使わない編隊（測っていない）なら None"""
         even, orb = getattr(self, "cur_even", False), getattr(self, "cur_orb", False)
-        d = entry.get("det_at_even" if even else "det_at_orb" if orb else "det_at")
+        fever = getattr(self, "cur_fever", False)
+        if fever and (orb or not self.DET_FEVER):
+            return None
+        d = entry.get("det_at_fever" if fever else "det_at_even" if even else "det_at_orb" if orb else "det_at")
         if not d:
             return None
         ch = self.agent_char
@@ -3829,25 +3923,57 @@ class PerfectPlayer:
             det = max(d.values())   # このキャラクターで測れていなければ、いちばん遅いキャラクターの時刻
         return det
 
-    def _det_limit(self, entry):
+    def _det_limit(self, entry, ctl=None, t=None):
+        """起爆の締め切り。使わない編隊なら None。フィーバー中は、残りのショット（plan_shots）の最後 + DET_GRACE まで延ばす"""
         det = self._det_plan(entry)
-        return None if det is None else det + self.det_extra + self.DET_GRACE
+        if det is None:
+            return None
+        limit = det + self.det_extra + self.DET_GRACE
+        if self.cur_fever and ctl is not None:
+            shots = plan_shots(ctl, t)
+            if shots:
+                self.det_last = max(self.det_last, max(f for _i, f in shots) + self.DET_GRACE)
+            limit = max(limit, self.det_last)
+        return limit
 
-    def _det_late(self, ram, entry, t):
+    def _det_late(self, ram, entry, t, s=None, key=None, ctl=None):
         """起爆の締め切りを過ぎたのに起爆していなければ True（理由は self.det_why）。
         体力がそろう編隊は "det_at_even"、オーブ入りの編隊はオーブ入りの手順（orb_plans）の "det_at_orb" を使う（ふつうの手順を
-        オーブ入りの編隊で使うときは、オーブで起爆の時刻が変わるので使わない）。フィーバーの編隊では使わない"""
+        オーブ入りの編隊で使うときは、オーブで起爆の時刻が変わるので使わない）。フィーバー中の編隊は "det_at_fever"（DET_FEVER）"""
         det = self._det_plan(entry)
         if det is None:
             return False
-        limit = det + self.det_extra + self.DET_GRACE
-        if t <= limit:
+        fever = self.cur_fever
+        if fever and self.oneshot is not None:
+            return False
+        first = det + self.det_extra + self.DET_GRACE
+        limit = self._det_limit(entry, ctl, t) if fever else first
+        if t <= first:
             return False
         if ram[S2 + 0x50F] or ram[S2 + 0x50E] > len(P.Env.zako(ram)):
             return False            # 起爆した（爆発で倒れた・消えたザコがいる）
+        if t <= limit and not self._det_fever_dead(s, key, ctl, entry, t, limit):
+            return False
         self.det_why = (f"no detonation by t={limit} (planned at t={det}"
                         + (f", shots delayed by {self.det_extra}" if self.det_extra else "") + ")")
         return True
+
+    def _det_fever_dead(self, s, key, ctl, entry, t, limit):
+        """フィーバー中、手順の起爆の予定 + DET_GRACE は過ぎたが、残りのショットの分の締め切り（limit）はまだのとき: 手順の続きを先読みし、
+        起爆しないと分かれば True。先読みは DET_FEVER_EVERY フレームごと（時間がなければ次のフレームに回す。かわしている間は確かめない）"""
+        if self.dodging is not None or t < self.det_next or self.plan_sim is None or s.regs is None or self._time_left() <= 0.006:
+            return False
+        self.det_next = t + self.DET_FEVER_EVERY
+        s = copy.copy(s)                # 1P は避けないので、K.O. されないように体力を満タンにする（_collapsed と同じ）
+        ram = bytearray(s.ram)
+        ram[LIFE1] = 40
+        s.ram = bytes(ram)
+        try:
+            r = self._plan_until_detonation(s, key, ctl, entry, t, limit)
+        except Exception as e:
+            self.log(f"[perfect] detonation check failed ({e})")
+            return False
+        return r is not None and r[0].startswith("nothing")
 
     # 手順が崩れていないかの確認（COLLAPSE_CHECK。--no-collapse-check で止める。2026-12-24）: かわした後に手順へ戻るとき、まだ起爆して
     # いなければ、手順の続きを起爆の締め切りまで先読みする。残りのショットをすべて撃っても 1 匹も爆発で倒れず、締め切りを過ぎるか
@@ -3873,7 +3999,7 @@ class PerfectPlayer:
             self.collapse_at = t0
             return None
         self.det_stats["collapse_checked"] += 1
-        limit = self._det_limit(entry)
+        limit = self._det_limit(entry, ctl, t)
         if limit is None:
             return None
         # 先読みの中の 1P は避けないので、体力が少ないと K.O. されてフィールドのザコがすべて消える: 体力を満タンにして確かめる

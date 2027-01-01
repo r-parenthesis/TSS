@@ -37,6 +37,9 @@ Frames holding A for a charge shot are also counted separately as `charge`.
 - With `--record folder`, the whole console log is also written to `agent_log_<date>_<time>.txt` in the same folder
   (2026-12-19; turned off by `--no-log-file`). Reasons such as why a plan was stopped can be checked even after the console is closed.
   Please upload it together with the record files as well.
+- Upload the files after closing MAME; the agent may stay open. These two files are closed while the agent waits for MAME to connect
+  (2026-12-26). Before, they stayed open until the agent ended, and some uploaded logs were empty (0 bytes), probably because they
+  were uploaded while still open.
 
 ## Summary
 

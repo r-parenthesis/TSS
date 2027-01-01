@@ -520,6 +520,12 @@ class ZakoClear:
         self.miss = 0             # frames in a row the current target could not be hit
         self.shot_ys = []         # Y of the shots on the screen (if no shot object is free, the time one becomes free is estimated from these)
         self.fire_from = 1        # earliest firing time (decided in plan)
+        self.wall = None          # the area of a boss that blocks shots (left, right, bottom, top) (tss_p2_agent.Agent._boss_wall), or None
+
+    def _walled(self, x, y, zy):
+        """Does a shot fired straight up from height y (at X = x) hit the boss before it reaches a zako at height zy?"""
+        w = self.wall
+        return w is not None and w[0] <= x <= w[1] and y < w[3] and zy > w[2]
 
     def update(self, ram):
         """Looks up the future positions of each zako for this frame: preds[slot] = [1 frame ahead, 2 frames ahead, ...] (until
@@ -575,6 +581,8 @@ class ZakoClear:
                 if sy > p[1] + half + self.HIT_Y:
                     break
                 if abs(p[0] - px) <= half + self.HIT_X and abs(p[1] - sy) <= half + self.HIT_Y:
+                    if self._walled(px, py, p[1]):
+                        break
                     return True
         return False
 
@@ -601,6 +609,8 @@ class ZakoClear:
             for y in hs:
                 if zy - y < self.MIN_UP:
                     continue
+                if self._walled(zx, y, zy):
+                    continue                    # the boss blocks the shot
                 j = max(0, -(-(zy - half - self.HIT_Y - y - SHOT_Y0) // vs))   # frames until the shot gets there
                 tf = th - j
                 if tf < fire_from:

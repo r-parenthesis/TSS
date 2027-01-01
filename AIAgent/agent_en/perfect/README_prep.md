@@ -11,6 +11,7 @@
 - On frames where the game has already chosen the next formation but it has not started (state 2), the chosen formation itself is the target.
 - The avoidance processing is used as is. Under equal safety conditions, the direction toward the goal is preferred over the size of the gap.
   - `--prep-gap DOTS` changes that threshold gap (default 6 dots).
+  - While charging a shot it is 3 dots, and staying away from the edges comes first ("Staying away from the edges while charging" in `README_charge.md`).
 - With `--prep-hold-fire`, firing stops once at the waiting position, only when there are no zako on your field.
   - This is because plans were made in the state "no shots out at the start".
   - In tests, however, the perfect rate actually dropped.

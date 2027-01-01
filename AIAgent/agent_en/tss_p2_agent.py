@@ -910,6 +910,12 @@ class Agent:
     GOAL_DEAD = DOT // 2  # stop if within this of the waiting position
     GOAL_GAP = 8 * DOT    # while heading to the waiting position, if the gap to objects is this or more, prefer the desired direction over the gap
     GOAL_SAFE = 6 * DOT   # gap prioritized over the bomb coin while heading to the waiting position (instead of the usual COIN_GAP)
+    # while charging (holding A), this gap is used instead of COIN_GAP / GOAL_SAFE (off with --no-charge-room. 2026-12-26):
+    # while charging, approaching zako cannot be shot away, so in a corner the exits are easily closed. If the lookahead (H frames)
+    # shows no box contact (the gap stays above MARGIN), prefer staying away from the edges (ROOM) to widening the gap any further.
+    # Round 10 of the 2026-12-26 test play: it chose down (gap 12 dots, 0 dots to the bottom edge) over right (gap 4 dots, 25 dots
+    # from the edges after 24 frames), went into the bottom-left corner, was surrounded by the 4 zako of formation 12, and used a bomb
+    CHARGE_SAFE = 3 * DOT
     GOAL_HOLD_FIRE = 6 * DOT   # within this of the waiting position and with no zako on your field, do not fire
     # Give the candidates in the lookahead the same A as the A actually sent (FIRE_MATCH; --no-fire-match disables; 2026-12-18):
     # while clearing (clear_fire) and while holding fire at the waiting position, the actual A overrides the usual firing
@@ -932,6 +938,11 @@ class Agent:
     FREEZE_PROBE = 11
     FREEZE_ACT = 16
     FREEZE_CANDS = 12
+    # Always look while there is an orb (FREEZE_ORB; off with --no-freeze-orb; 2026-12-27): destroying an orb starts a Fever and the
+    # freeze. The lookahead counts the frozen frames too, so close to the freeze it saw "no box hit within H frames" and the check
+    # above did not start (record 1227_211245, frame 44564: it looked safe up to 2 frames before the detonation; a boss attack would
+    # have hit right after the freeze, so a bomb was used)
+    FREEZE_ORB = True
                                # (plans are made in the state "no shots out when the formation starts")
 
     # fire only when there is a target (prevents shots fired between formations from hitting the next formation)
@@ -977,7 +988,57 @@ class Agent:
     # go under that position first. MAME test 2026-12-07: going there only after it could be hit, own zako formations were often
     # left between us and the boss and blocked the way; 5 of 12 bosses left (time up), and kills took 355-509 frames. --no-boss-prep turns it off
     BOSS_PREP = True
+    # Stop charging and shoot when no move avoids damage (CHARGE_QUIT; off with --no-charge-quit; 2026-12-28): while A is held
+    # (charge_fire = "hold") and every move, including the ones that turn once, loses life within H frames, also look ahead with
+    # "release A, then move while shooting". If a move then loses no life, stop charging, take it, and do not charge again for
+    # QUIT_FRAMES frames (charge_fire = "quit"). If there is none, keep charging as before.
+    # Record 1228_195838, frame 46935: surrounded by zako in the bottom-right corner while charging, a bomb was used (releasing and
+    # shooting would still have avoided it right before that)
+    CHARGE_QUIT = True
+    QUIT_LOOK = 24            # check whether to stop when every move loses life within this many frames
+    QUIT_FRAMES = 24
+    QUIT_PERIOD = 4           # shooting period after that (frames; half pressed, half released). The first 2 frames are released, then shoot
     BOSS_OBJ = 0x3F00         # the boss body object on 2P's field ($103F00 = field base $10B400 - $7500)
+
+    # Do not go where the boss and the edge close in (BOSS_PIN; off with --no-boss-pin; 2026-12-27): when ORB_AIM_FIRST would aim at
+    # a zako that takes the orb before the boss, and the room between the boss (widened by the shot's width) and the edge, on the side
+    # of the shooting position, is narrower than BOSS_PIN_ROOM, and BOSS_PIN_LOOK frames later it is still narrow and the boss has come
+    # down close to the height of the shooting position (within BOSS_PIN_ABOVE), shoot the boss as usual instead of going after the
+    # zako. The lookahead runs only once every BOSS_PIN_EVERY frames; once the boss is seen to come down, this holds for BOSS_PIN_HOLD
+    # frames. Record 1227_163159, frame 30800: while aiming at the left edge, the boss came down, closed the way out, and a bomb was used
+    BOSS_PIN = True
+    BOSS_PIN_ROOM = 28 * DOT
+    BOSS_PIN_LOOK = 60
+    BOSS_PIN_ABOVE = 40 * DOT
+    BOSS_PIN_EVERY = 8
+    BOSS_PIN_HOLD = 60
+    pin_seen = (-999, False)
+
+    def boss_pin(self, s: State) -> bool:
+        """Would going to the current goal (self.goal) get the player caught between the boss and the edge?"""
+        w = self._boss_wall(s)
+        if w is None or GAME_SIM is None or s.regs is None:
+            return False
+        gx, gy = self.goal[0], self.goal[1]
+        left = gx < s.boss.x
+        room = w[0] - FIELD_X[0] if left else FIELD_X[1] - w[1]
+        if room >= self.BOSS_PIN_ROOM:
+            return False
+        f0, res = self.pin_seen
+        if 0 <= s.frame - f0 < (self.BOSS_PIN_HOLD if res else self.BOSS_PIN_EVERY):
+            return res
+        res = False
+        if GAME_SIM.predict_run(s.ram, s.regs, self.BOSS_PIN_LOOK, kinds=(), p2_input=0, p1_input=s.ram[0xFD96]):
+            b = bytes(GAME_SIM.u.mem_read(0x100000 + self.BOSS_OBJ, 0x100))
+            if b[0x28] and b[0x7B] == 20 and b[0xB2] != 2:
+                dx = (b[2] << 8 | b[3]) - s.boss.x
+                room2 = room + (dx if left else -dx)
+                res = room2 < self.BOSS_PIN_ROOM and (b[0] << 8 | b[1]) - gy < self.BOSS_PIN_ABOVE
+                if res:
+                    print(f"[boss] f{s.frame}: the boss will come down beside the position to shoot the zako that takes the orb "
+                          f"(room to the edge {room / DOT:.0f} -> {room2 / DOT:.0f} dots): the boss comes first", file=sys.stderr, flush=True)
+        self.pin_seen = (s.frame, res)
+        return res
 
     def boss_goal(self, s: State):
         """Position to shoot the boss from (x, y, "boss", None). None if there is no boss or it is destroyed.
@@ -1018,6 +1079,8 @@ class Agent:
 
     CHASE = True
     RESUME_GAP = 3            # if decide was not called for longer than this (e.g. running a plan), choose the move again
+    RESUME_NOW = True         # also choose again at once when a plan or a lure ran for only 1-2 frames (disable with --no-start-check; 2026-12-26)
+    resume = False            # the input of the previous frame came from a plan or a lure (set by serve when RESUME_NOW is on)
     HURT_LOG = True           # on a hit, show the last 30 frames (frames that were thought about)
     CHASE_BELOW = 0x1C00      # fire from this far below the targeted zako (inside the shot's reach SHOT_RANGE)
     CHASE_MIN_UP = 0x0C00     # if the zako is lower than this above the player's lowest position ($5000), it cannot be shot, so do not target it
@@ -1274,12 +1337,25 @@ class Agent:
     CLEAR_CHAIN_GAP = 3       # once no blasts are left and the count of zako destroyed by explosions has not grown for this many frames, the chain is over
     CLEAR_LOG = True
 
+    # The boss blocks shots (with ORB_AIM_FIRST; 2026-12-27): from below the boss's box (+-26 dots) widened by the shot's width, a shot
+    # does not reach the zako above it. Without knowing this, it kept shooting from under the boss's edge until the zako had passed
+    WALL_SHOT = 6 * DOT       # half width of a shot
+
+    def _boss_wall(self, s: State):
+        """The area of the boss that blocks shots (left, right, bottom, top). None without a boss, after it was destroyed, and early in its
+        entrance (while its body part has no box yet)"""
+        b = next((o for o in s.objects if o.kind == 20), None)
+        if b is None or b.box is None or b.hp <= 0 or not any(o.kind == 21 and o.box for o in s.objects):
+            return None
+        ylo, yhi, xlo, xhi = b.box
+        return (b.x + xlo - self.WALL_SHOT, b.x + xhi + self.WALL_SHOT, b.y + ylo, b.y + yhi)
+
     def clear_goal(self, s: State, perfect):
         """Goal (x, y, "clear", slot) when clearing, None otherwise"""
         zc = ZAKO_CLEAR
         ram = s.ram
         goal = None
-        self.clear_hold = False
+        self.clear_hold = self.clear_orb_now = False
         if zc is not None and ram is not None and ram[0x5928] and ram[0x597A] == 1 \
                 and not (perfect is not None and getattr(perfect, "active", None)):
             alive = sum(1 for i in range(30) if ram[0x3400 + i * 0x100 + 0x28] and ram[0x3400 + i * 0x100 + 0x7B] in (1, 2, 3))
@@ -1294,6 +1370,7 @@ class Agent:
             if alive:
                 self.speed, self.shot_vy = SPD.p2_speeds(ram)
                 zc.update(ram)
+                zc.wall = self._boss_wall(s) if self.ORB_AIM_FIRST else None
                 if nonchain == 1 and chain_on:
                     # the chain after the trigger goes on: if every remaining zako is expected to be destroyed by the chain that
                     # continues from the blasts on the field now, or it is unknown, only move to the next shooting position
@@ -1302,6 +1379,7 @@ class Agent:
                     self.clear_hold = zc.blast_chain(ram)[1] is not False
                 p = zc.plan(s.x, s.y, self.speed, self.shot_vy or self.SHOT_VY)
                 self.clear_plan = p
+                self.clear_orb_now = p is not None and getattr(zc, "orb_aim", False)
                 if p is not None:
                     goal = (min(max(p[1], FIELD_X[0]), FIELD_X[1]), min(max(p[6], FIELD_Y[0]), FIELD_Y[1]), "clear", p[0])
                     if self.clear_since is None and not self.clear_hold:
@@ -1313,7 +1391,7 @@ class Agent:
                                   + (f", hit in {p[3]} frames, formation over in ~{p[4]} frames ({p[5]} by the chain)" if p[2] is not None
                                      else " (cannot reach it in time yet)"), file=sys.stderr, flush=True)
                     self.clear_stats["frames"] += 1
-                    if getattr(zc, "orb_aim", False) and not self.clear_orb:
+                    if self.clear_orb_now and not self.clear_orb:
                         self.clear_orb = True
                         self.clear_stats["orb_aims"] += 1
                         if self.CLEAR_LOG:
@@ -1347,14 +1425,31 @@ class Agent:
             return FIRE
         return 0
 
+    # Aiming at a zako that takes the orb comes first (ORB_AIM_FIRST; off with --no-orb-aim-first; 2026-12-27): while clearing
+    # (clear_goal) aims right now at a zako whose chain also takes the orb (clear_orb_now),
+    # (1) shoot at the moment the shot is known to hit even with a sent attack above the player (before, an attack above meant the
+    #     usual firing (3 frames pressed, 3 released), which does not look at whether it hits: the zako was hit late and its
+    #     blast did not reach the orb)
+    # (2) with a boss on our own field, go to the position to shoot that zako, not under the boss (boss_goal)
+    # Moves without a hit still come first
+    ORB_AIM_FIRST = True
+
     def fire_override(self, s: State):
         """When the actual A overrides the usual firing (fire_at), that A (0 or FIRE); None when it does not.
-        While clearing (clear_fire, when no sent attack is above the player) and while holding fire at the waiting position
+        While clearing (clear_fire, when no sent attack is above the player; also with one above, while aiming at a zako whose
+        chain takes the orb, when the shot is known to hit: ORB_AIM_FIRST) and while holding fire at the waiting position
         (GOAL_HOLD_FIRE)"""
         if self.goal is None or self.charge_fire is not None:
             return None
         if self.goal[2] == "clear" and not any(o.kind in self.ATTACK_KINDS and o.y > s.y for o in s.objects):
             return self.clear_fire(s, count=False)
+        if self.goal[2] == "clear" and self.ORB_AIM_FIRST and self.clear_orb_now and not self.clear_hold:
+            if self.clear_fire(s, count=False):
+                return FIRE
+            # a shot now would hit, but A was pressed in the previous frame: release it (to press again in the next frame)
+            if self.prev is not None and self.prev[2] & FIRE and ZAKO_CLEAR.fire_now(s.x, s.y, self.shot_vy or self.SHOT_VY):
+                return 0
+            # it would not hit: the usual firing (shoots down attacks coming from above)
         if (self.goal[2] == "wait" and max(abs(s.x - self.goal[0]), abs(s.y - self.goal[1])) <= self.GOAL_HOLD_FIRE
                 and not any(o.kind in (1, 2, 3) for o in s.objects)):
             return 0
@@ -1904,6 +1999,7 @@ class Agent:
         self.clear_errors = 0
         self.clear_stats = {"episodes": 0, "frames": 0, "shots": 0, "orb_aims": 0}
         self.clear_orb = False    # clearing picked a target whose chain also destroys the orb (logged once)
+        self.clear_orb_now = False   # whether the target aimed at now (on the last frame clear_goal ran) is such a one
         self.fire_hold = False    # the orb charge (tss_orb_charge) holds A during a plan (the lookahead of the rest of the plan holds it too)
         if ZAKO_CLEAR is not None:
             ZAKO_CLEAR.zp.reset()
@@ -1920,6 +2016,9 @@ class Agent:
         self.emergencies = 0      # number of times moves changing direction midway were examined
         self.frame_t0 = None      # when this frame's state arrived (time.perf_counter(); set by serve)
         self.budget_cuts = 0      # number of times some candidates were not evaluated because of the time limit (EVAL_BUDGET_MS)
+        self.charge_quits = 0     # times charging was stopped to shoot (CHARGE_QUIT)
+        self.quit_at = None       # when charging was stopped (game logic count; only for QUIT_FRAMES frames after that)
+        self.quit_t0 = 0          # fire_timer at that time
         self.budget_skips = 0     # number of times moves changing direction midway were not examined because of the time limit
         self.death_center_n = 0   # DEATH_CENTER: frames the center move was chosen
         self.death_center_on = False
@@ -1948,6 +2047,9 @@ class Agent:
             return FIRE
         if cf == "release" and t <= 2:
             return 0
+        if cf == "quit":
+            k = self.fire_timer + t - 1 - self.quit_t0 - 2
+            return FIRE if k >= 0 and k % self.QUIT_PERIOD < self.QUIT_PERIOD // 2 else 0
         p = self.BOSS_FIRE_PERIOD if self.boss_mode else 6
         return FIRE if (self.fire_timer + t - 1) % p < max(1, p // 2) else 0
 
@@ -1984,6 +2086,12 @@ class Agent:
         if self.FIRE_MATCH:
             ov = self.fire_override(s)
             if ov is not None:
+                if self.goal[2] == "clear" and any(o.kind in self.ATTACK_KINDS and o.y > s.y for o in s.objects):
+                    # with an attack above (ORB_AIM_FIRST): after a shot now, release; after a release now, shoot and release again. Then
+                    # the usual firing is assumed to go on (without the shot after the release, moves that get through by shooting
+                    # down the attack looked dangerous)
+                    head = [FIRE, 0] if ov else [0, FIRE, 0]
+                    return head + [self.fire_at(t) for t in range(len(head) + 1, self.H + 1)]
                 return [ov] + [0] * (self.H - 1)
         if not self.fire_ok(s):
             return [0] * self.H
@@ -2041,6 +2149,11 @@ class Agent:
         except _Stop:
             pass
         return res["fz"], res["hit"]
+
+    def orb_near_fever(self, s: State) -> bool:
+        """Is there an orb (kind 3) on either field?"""
+        m = s.ram
+        return any(m[o + 0x28] and m[o + 0x7B] == 3 for a in (0x3400, 0x0000) for o in range(a, a + 30 * 0x100, 0x100))
 
     def freeze_check(self, s: State, scored, plan, ev):
         """The check that looks past the freeze (see FREEZE_LOOK). Returns (the move to use, its evaluation, bomb before the freeze)"""
@@ -2194,7 +2307,7 @@ class Agent:
             if ticks > self.RESUME_GAP + 2:
                 ticks = 1                                  # e.g. the round changed
         self.prev_lc = lc
-        if (self.FREEZE_KEEP and sig == self.prev_sig and self.prev is not None and self.last_frame is not None
+        if (self.FREEZE_KEEP and not self.resume and sig == self.prev_sig and self.prev is not None and self.last_frame is not None
                 and 0 < s.frame - self.last_frame <= self.RESUME_GAP):
             self.frozen += 1
             if self.freeze_planned and len(self.plan_seq) >= self.FREEZE_KEEP + ticks:
@@ -2216,13 +2329,18 @@ class Agent:
             self.round_t = 0
         else:
             self.round_t += 1
-        if self.last_frame is None or not (0 < s.frame - self.last_frame <= self.RESUME_GAP):
+        if self.resume or self.last_frame is None or not (0 < s.frame - self.last_frame <= self.RESUME_GAP):
             # decide is not called while running a plan (etc.). On the first frame back, do not use the remainder of the move chosen before the plan;
-            # choose again at once (previously it kept the old move for up to 2 frames after returning and was hit)
+            # choose again at once (previously it kept the old move for up to 2 frames after returning and was hit).
+            # Also choose again when the plan ran for only 1-2 frames (resume; 2026-12-26): before, this was treated like frames skipped by lag,
+            # and the move chosen because "it is not hit if the firing goes on" was kept although the plan had stopped the firing, and the agent was
+            # hit (record 1219_230746, frame 21668: in the bottom-right corner, the plan of formation 11 ran for just 1 frame while an attack
+            # falling from right above was being shot down)
             self.plan_seq = []
             self.plan_age = 0
             self.plan = STAY
             self.last_first_hit = 0
+        self.resume = False
         self.last_frame = s.frame
         bg = self.boss_goal(s) if self.BOSS_RUSH else None
         if bg is not None:
@@ -2236,7 +2354,9 @@ class Agent:
             self.boss_mode = True
             self.boss_watch(s)
             self.boss_frames += 1
-            self.goal = bg
+            if not (self.ORB_AIM_FIRST and self.clear_orb_now and self.goal is not None and self.goal[2] == "clear"
+                    and not (self.BOSS_PIN and self.boss_pin(s))):
+                self.goal = bg            # a zako that takes the orb comes first when it can be aimed at
         elif self.boss_mode:
             self.boss_watch(s)
             self.boss_mode = False
@@ -2350,16 +2470,20 @@ class Agent:
                 # 4) bombs increase 5) do not collect the coin on the points face 6) approach the bomb coin
                 # 7) ROOM or more room to the edges (not cornered at edges or corners)
                 # 8) trained evaluation (--value) 9) larger gap 10) desired direction 11) current direction (avoids wobbling)
+                # while charging, cap the gap of 3) at CHARGE_SAFE (more than that counts as equal, and the room to the edges of 7) comes first)
+                holding = self.charge_fire == "hold" and self.CHARGE_SAFE is not None
                 if self.goal is not None:
                     # while heading to the next formation's waiting position, if the gap is GOAL_GAP or more, prefer the desired direction over gap size
                     # if the waiting position is near the edge, relax the room-to-edge condition to that position's room
                     # directions toward the goal stop at the goal, so compare the goal's room, not the room after holding 24 frames (at the wall)
                     room_cap = max(0, min(self.ROOM, edge_room(self.goal[0], self.goal[1])))
                     r_ = room_cap if first == want else min(room, room_cap)
-                    return (real_hit, dk_first, first_hit, dk, rk, min(gap, self.GOAL_SAFE), bomb_gain, not wasted, -coin_dist,
+                    safe = min(self.GOAL_SAFE, self.CHARGE_SAFE) if holding else self.GOAL_SAFE
+                    return (real_hit, dk_first, first_hit, dk, rk, min(gap, safe), bomb_gain, not wasted, -coin_dist,
                             r_, round(value / self.VALUE_STEP), min(gap, self.GOAL_GAP),
                             first == want, gap, first == self.plan)
-                return (real_hit, dk_first, first_hit, dk, rk, min(gap, self.COIN_GAP), bomb_gain, not wasted, -coin_dist,
+                safe = min(self.COIN_GAP, self.CHARGE_SAFE) if holding else self.COIN_GAP
+                return (real_hit, dk_first, first_hit, dk, rk, min(gap, safe), bomb_gain, not wasted, -coin_dist,
                         min(room, self.ROOM), round(value / self.VALUE_STEP), gap, first == want, first == self.plan)
 
             plans = list(MOVES)
@@ -2424,6 +2548,10 @@ class Agent:
                 scored += [(key(p, ev), p, ev) for p, ev in zip(plans, evs2) if ev is not None]
                 scored.sort(key=lambda x: x[0], reverse=True)
                 self.emergencies += 1
+                if self.CHARGE_QUIT and self.charge_fire == "hold" and scored[0][2][6] <= self.QUIT_LOOK:
+                    q = self.quit_moves(s, key, k, deadline)      # can it be avoided by releasing the charge and shooting
+                    if q:
+                        scored = q
             is_center = (lambda m: center is not None and ((isinstance(m, list) and m == cseq) or
                                                            (calias is not None and m == calias)))
             if lock is not None and self.CENTER_HOLD and not is_center(scored[0][1]):
@@ -2436,7 +2564,9 @@ class Agent:
             _, plan, ev = scored[0]
             # A freeze at the start of a Fever is near: if hit counting only the moving frames, switch the move or bomb before it (FREEZE_LOOK)
             fz_bomb = False
-            if (self.FREEZE_LOOK and use_sim and s.regs is not None and ev[0] <= self.H and ev[6] > self.DANGER_BOMB
+            # With an orb, look also when no box seems to hit within H frames (FREEZE_ORB)
+            if (self.FREEZE_LOOK and use_sim and s.regs is not None and ev[6] > self.DANGER_BOMB
+                    and (ev[0] <= self.H or (self.FREEZE_ORB and self.orb_near_fever(s)))
                     and not (s.ram[0xBB42] | s.ram[0xBB43])):
                 plan, ev, fz_bomb = self.freeze_check(s, scored, plan, ev)
             if is_center(plan):
@@ -2478,7 +2608,7 @@ class Agent:
         fire = self.fire_at(1) if self.fire_on else 0
         if self.fire_override(s) is not None:
             if self.goal[2] == "clear":
-                # while clearing: press and release only when the shot is known to hit the target (the usual firing when a sent attack is above the player)
+                # while clearing: press and release only when the shot is known to hit the target (with a sent attack above the player, fire_override decides)
                 fire = self.clear_fire(s)
             else:
                 # do not fire at the waiting position
@@ -2521,6 +2651,36 @@ class Agent:
         self.fire_timer += 1
         self.prev = (s.x, s.y, bits)
         return bits
+
+    def quit_moves(self, s: State, key, k: int, deadline=None):
+        """The candidates (best first) when charging stops and we move while shooting. None if every move loses life (keep charging).
+        Otherwise charge_fire becomes "quit" (CHARGE_QUIT). First holding each of the 9 directions, then also turning once"""
+        t0 = self.quit_t0
+        self.charge_fire, self.quit_t0 = "quit", self.fire_timer
+        out = []
+        for plans, share in ((list(MOVES), 0), ([[a] * k + [b] * (self.H - k) for a in MOVES for b in MOVES if b != a], k)):
+            if deadline is not None and time.perf_counter() >= deadline:
+                break
+            out += [(key(p, ev), p, ev) for p, ev in zip(plans, self.evaluate_plans(s, plans, share=share, deadline=deadline))
+                    if ev is not None]
+            if any(e[2][6] > self.H for e in out):
+                out.sort(key=lambda x: x[0], reverse=True)
+                self.quit_at = s.ticks if s.ticks is not None else s.frame
+                self.charge_quits += 1
+                gauge = 0 if s.ram is None else s.ram[0xD088] << 8 | s.ram[0xD089]
+                print(f"[charge-quit] f{s.frame}: every move loses life within {self.H} frames while charging (gauge {gauge:#06x}): "
+                      f"release and shoot instead", file=sys.stderr, flush=True)
+                return out
+        self.charge_fire, self.quit_t0 = "hold", t0
+        return None
+
+    def quitting(self, s: State) -> bool:
+        """Whether we are within QUIT_FRAMES frames after charging was stopped"""
+        if self.quit_at is None:
+            return False
+        if not 0 <= (s.ticks if s.ticks is not None else s.frame) - self.quit_at < self.QUIT_FRAMES:
+            self.quit_at = None
+        return self.quit_at is not None
 
     last_first_hit = H + 1
     fire_on = False
@@ -2663,6 +2823,13 @@ class _Tee:
         except Exception:
             pass
 
+    def rest(self):
+        """Keep the file closed while waiting for MAME to connect (tss_record.TextLog)"""
+        try:
+            self.f.rest()
+        except Exception:
+            pass
+
     def __getattr__(self, k):
         return getattr(self.base, k)
 
@@ -2670,10 +2837,11 @@ class _Tee:
 def tee_console(directory):
     """Also writes the console log (standard output and standard error) to directory/agent_log_<date>_<time>.txt (with --record;
     turned off by --no-log-file), so the log can be read with the record files and start_survey even after the console is closed"""
+    from tss_record import TextLog
     try:
         os.makedirs(directory, exist_ok=True)
         path = os.path.join(directory, f"agent_log_{time.strftime('%Y%m%d_%H%M%S')}.txt")
-        f = open(path, "a", encoding="utf-8", errors="replace")
+        f = TextLog(path)
     except OSError as e:
         print(f"[agent] cannot write the log file in {directory}: {e}", file=sys.stderr)
         return None
@@ -2922,6 +3090,10 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
         srv.listen(1)
         print(f"[agent] listening on {host}:{port}", file=sys.stderr)
     while True:
+        # While waiting for a connection, keep the log files closed (uploaded while open, they can become empty files. tss_record.TextLog)
+        for o in (sys.stdout, sys.stderr, getattr(perfect, "survey", None)):
+            if hasattr(o, "rest"):
+                o.rest()
         if pipe:
             conn = f = psrv.accept()
             print("[agent] FBNeo connected (named pipes)", file=sys.stderr)
@@ -3087,6 +3259,8 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                                 import traceback
                                 print(f"[reverse-shot] ERROR at frame {st.frame} (#{revs_err}):\n{traceback.format_exc()}",
                                       file=sys.stderr, flush=True)
+                    if agent.quitting(st) and agent.charge_fire is None:
+                        agent.charge_fire = "quit"      # charging has just been stopped: shoot without charging again (CHARGE_QUIT)
                     try:
                         pb = perfect.step(st) if perfect is not None and lb is None else None
                     finally:
@@ -3099,6 +3273,8 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                     # once the in-game time reaches its cap (59999 = 999.98 s) it no longer increases while the game runs: not a stop
                     still = still + 1 if (lc is not None and lc == last_lc and lc != LOGIC_CAP_B) else 0
                     last_lc = lc
+                    if lb is not None or pb is not None:
+                        agent.resume = getattr(agent, "RESUME_NOW", False)      # back in normal play, choose the move again at once
                     if lb is not None:
                         bits = lb
                         hint = lb & ~FIRE
@@ -3130,12 +3306,17 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                             if rg is not None:
                                 agent.goal = rg
                         g0 = agent.goal
+                        n_quit = agent.charge_quits
                         bits = agent.decide(st)
+                        if agent.charge_quits != n_quit:
+                            for c in (charge, orbc, bossc, revs):     # charging was stopped (CHARGE_QUIT): tell the charging parts too
+                                if c is not None:
+                                    c.quit(st, agent.QUIT_FRAMES)
                         if getattr(perfect, "survey", None) is not None:
                             _survey_note(perfect, st, _survey_cat(agent, perfect, st, g0, bits), agent)
                         if NEXT_HINT and hasattr(agent, "next_hint"):
                             hint = _next_hint(agent, bits)
-                        if agent.charge_fire is not None:
+                        if agent.charge_fire in ("hold", "release"):
                             # charged shot: keep A pressed / release it (the normal fire pattern is not used)
                             bits = (bits & ~FIRE) | agent.fire_at(1)
                             if hint is not None:
@@ -3260,6 +3441,8 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                             agent.logic_t, agent.logic_prev = ahead.clock
                             last_bits = bits
                             decided -= 1
+                            if blure is not None:
+                                blure.redo()
                         hint = think(st)
                     if perfect is not None:
                         for addr, data in perfect.pop_writes():
@@ -3364,7 +3547,7 @@ def serve(host: str, port: int, log_path: Optional[str], record_dir: Optional[st
                   f"gave up during plans {getattr(perfect, 'death_aborts', 0)}", file=sys.stderr)
             print(f"[agent] plans chosen by the player's side: {getattr(perfect, 'side_picks', 0)} "
                   f"(right after contact: {getattr(perfect, 'slow_picks', 0)})", file=sys.stderr)
-        print(f"[agent] MAME disconnected (decided {decided}, skipped {skipped}, mid-logic {mid_skips}, errors {errors}, broken {bad}, boss-rush frames {agent.boss_frames}, bosses destroyed {agent.boss_kills} / left {agent.boss_escapes}, reaper-center moves {agent.death_center_n}, center holds {agent.center_holds}, emergencies {agent.emergencies}, budget cuts {agent.budget_cuts} / emergency skips {agent.budget_skips})", file=sys.stderr)
+        print(f"[agent] MAME disconnected (decided {decided}, skipped {skipped}, mid-logic {mid_skips}, errors {errors}, broken {bad}, boss-rush frames {agent.boss_frames}, bosses destroyed {agent.boss_kills} / left {agent.boss_escapes}, reaper-center moves {agent.death_center_n}, center holds {agent.center_holds}, emergencies {agent.emergencies}, charge quits {agent.charge_quits}, budget cuts {agent.budget_cuts} / emergency skips {agent.budget_skips})", file=sys.stderr)
         if ZAKO_CLEAR is not None:
             zs_ = ZAKO_CLEAR.zp.stats
             print(f"[agent] zako clearing: {agent.clear_stats['episodes']} times, {agent.clear_stats['frames']} frames, "
@@ -3488,6 +3671,8 @@ def main():
                     help="formation 12: do not check for giving up the perfect when the red bubble remains")
     ap.add_argument("--no-det-deadline", action="store_true",
                     help="do not stop a plan when there is still no detonation past its planned detonation (the library's det_at; DET_DEADLINE)")
+    ap.add_argument("--no-det-fever", action="store_true",
+                    help="do not use the detonation deadline (DET_DEADLINE) in Fever formations (DET_FEVER)")
     ap.add_argument("--no-one-shot", action="store_true",
                     help="turn off the one-shot move (ONE_SHOT): when a chain or blast left on the field would take the whole formation before the plan's detonation, shoot just one zako")
     ap.add_argument("--no-fever-bridge", action="store_true",
@@ -3516,6 +3701,10 @@ def main():
                     help="disable dodging and returning to the plan. On by default with --rom: when a dangerous object "
                          "approaches midway through a plan, look ahead whether continuing the plan gets hit; if so, dodge in a direction and length allowed by "
                          "the table in perfect/tss_dodge_profiles.json and return to the plan (perfect/README_dodge.md)")
+    ap.add_argument("--no-start-check", action="store_true",
+                    help="the behavior before 2026-12-26: do not check dangerous objects in the frame that starts a plan, and when a plan "
+                         "ran for only 1-2 frames, keep the move chosen before it (by default, if one frame of the plan would leave no "
+                         "way out, the judgement is made in the first frame, and the move is chosen again right after a plan)")
     ap.add_argument("--dodge", action="store_true",
                     help="use dodge-and-return even without --rom (simple judgement without lookahead; had no effect in MAME tests)")
     ap.add_argument("--zako-guard", default="all", metavar="LIST",
@@ -3620,6 +3809,22 @@ def main():
                          "(tss_reverse_shot.py)")
     ap.add_argument("--no-orb-plan-hold", action="store_true",
                     help="in orb formations, do not hold during a plan (after its last shot); charge only in normal play")
+    ap.add_argument("--no-orb-plan-stop", action="store_true",
+                    help="in orb formations, do not stop a plan early even if the lookahead shows it is bound to fail "
+                         "(by default it is stopped at once to detonate the orb)")
+    ap.add_argument("--no-freeze-orb", action="store_true",
+                    help="also while there is an orb, look past the freeze at the start of a Fever only when something seems to hit within 24 frames (the previous behavior; by default, always look past it while there is an orb)")
+    ap.add_argument("--no-charge-quit", action="store_true",
+                    help="keep charging even when every move is predicted to lose life within 24 frames (by default, charging stops if releasing and shooting avoids it)")
+    ap.add_argument("--no-boss-pin", action="store_true",
+                    help="aim at a zako that takes the orb before the boss also when the boss coming down would close the way out at the edge (by default, the boss comes first then)")
+    ap.add_argument("--no-orb-aim-first", action="store_true",
+                    help="the behavior before 2026-12-27: also while aiming at a zako whose chain takes the orb, use the usual firing when "
+                         "a sent attack is above, and go under the boss when there is one (by default, shoot at the moment the shot is "
+                         "known to hit that zako, and aim at it before the boss)")
+    ap.add_argument("--no-charge-room", action="store_true",
+                    help="also while charging, prefer widening the gap to objects up to 6 dots over staying away from the edges "
+                         "(by default, while charging, it stays away from the edges as long as the gap is above 3 dots)")
     ap.add_argument("--charge-config", default=None, metavar="JSON",
                     help="settings file for the charged shot (default perfect/charge_ex.json: aimed frames, frames to reach per character, adjustment)")
     ap.add_argument("--no-stun-mash", action="store_true",
@@ -3733,6 +3938,7 @@ def main():
             PERFECT.DEMO_SIDE = (ps[0], int(ps[1]) if len(ps) > 1 else 20, int(ps[2], 0) if len(ps) > 2 else 0x7200)
         PERFECT.FRAME_BUDGET = a.frame_budget if a.frame_budget > 0 else None
         PERFECT.BOSS_CHECK = not a.no_boss_check
+        PERFECT.START_CHECK = not a.no_start_check
         PerfectPlayer.PLAN_LEAD = a.plan_lead
         PERFECT.CONTINUE_MARGIN = not a.no_continue_margin
         PERFECT.CONTINUE_GAP = int(a.continue_gap * 128)
@@ -3748,6 +3954,7 @@ def main():
         PERFECT.DEATH_RUN = not a.no_death_run
         PERFECT.BUBBLE12 = not a.no_bubble12
         PERFECT.DET_DEADLINE = not a.no_det_deadline
+        PERFECT.DET_FEVER = not a.no_det_fever
         PERFECT.COLLAPSE_CHECK = not a.no_collapse_check
         if a.rescue_carry is not None:
             PERFECT.RESCUE_CARRY_MIN = a.rescue_carry
@@ -3786,6 +3993,7 @@ def main():
     if not (a.no_orb_charge or a.practice_1p or a.perfect_demo) and GAME_SIM is not None:
         from tss_orb_charge import OrbCharge
         OrbCharge.PLAN_HOLD = not a.no_orb_plan_hold
+        OrbCharge.PLAN_STOP = not a.no_orb_plan_stop and hasattr(GAME_SIM, "core")   # only with the fast lookahead (_tss_fastsim)
         ORB_CHARGE = OrbCharge(GAME_SIM, log=lambda m: print(m, file=sys.stderr, flush=True))
         print(f"[agent] orb charge: hold a level-1 charge in orb formations"
               + (" (also after the plan's last shot)" if OrbCharge.PLAN_HOLD else ""), file=sys.stderr)
@@ -3811,6 +4019,11 @@ def main():
         BOSS_LURE = BossLure(GAME_SIM, log=lambda m: print(m, file=sys.stderr, flush=True))
         print("[agent] boss lure: lure returned reverse attacks into zako blasts to send boss attacks", file=sys.stderr)
     Agent.CHASE = not a.no_chase
+    Agent.RESUME_NOW = not a.no_start_check
+    Agent.ORB_AIM_FIRST = not a.no_orb_aim_first
+    Agent.FREEZE_ORB = not a.no_freeze_orb
+    Agent.BOSS_PIN = not a.no_boss_pin
+    Agent.CHARGE_QUIT = not a.no_charge_quit
     global ZAKO_CLEAR
     zp_path = os.path.join(script_dir, "perfect", "tss_zako_paths.json.gz")
     if not a.no_zako_clear and os.path.exists(zp_path):
@@ -3821,6 +4034,8 @@ def main():
     Agent.BOSS_RUSH = not a.no_boss_rush
     Agent.BOSS_PREP = not a.no_boss_prep
     Agent.RISE_TRAP = not a.no_rise_trap
+    if a.no_charge_room:
+        Agent.CHARGE_SAFE = None
     Agent.BOSS_DIST = a.boss_dist * DOT
     Agent.SAFE_SPOT = a.safe_spot
     Agent.DEATH_ESCAPE = not a.no_death_escape

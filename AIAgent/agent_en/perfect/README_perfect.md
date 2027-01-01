@@ -739,18 +739,19 @@ Once judged, the plan is abandoned and normal movement resumes ("perfect impossi
   broken plan without firing.
 - It waited 120-300 frames past the planned detonation, and meanwhile the zako went below the player and escaped (formations 3/1@11, 5/0, 3/1@12).
 
-**Detonation times (the library's `det_at`, `det_at_even` and `det_at_orb`)**
+**Detonation times (the library's `det_at`, `det_at_even`, `det_at_orb` and `det_at_fever`)**
 - Each plan is run in the simulator from each character's start state, and the plan frame at which the first zako disappeared is stored
   per character, only for the characters that got the perfect.
   - `det_at`: normal formations.
   - `det_at_even`: run as a same-HP formation.
   - `det_at_orb`: orb plans (`orb_plans`) run as orb formations.
+  - `det_at_fever`: plans of formations with bubble zako, run as Fever formations (the bubble zako come as normal zako) (2026-12-28).
 - As at run time, shots are held back by the target's life (`_filter_fire`).
 - The "detonate by killing ... at N F" in a plan's note is not used: plans made from human records sometimes count it from a different start.
 - To build (after adding plans, measure only those keys again):
 
 ```
-python3 tss_shot_targets.py det --rom twinspri.zip --bios neogeo.zip --jobs 3 [--keys 3/1,5/0]
+python3 tss_shot_targets.py det --rom twinspri.zip --bios neogeo.zip --jobs 3 [--keys 3/1,5/0] [--names det_at_fever]
 ```
 
 **At run time (`_det_late` in tss_perfect_play.py; turned off by `--no-det-deadline`)**
@@ -761,7 +762,7 @@ python3 tss_shot_targets.py det --rom twinspri.zip --bios neogeo.zip --jobs 3 [-
 - When a rescue delays shots, the deadline is delayed by the same amount.
 - Same-HP formations use `det_at_even`.
 - Orb formations use only `det_at_orb`. A normal plan used in an orb formation has no deadline (the orb changes the detonation time).
-- Not used in Fever formations.
+- Fever formations use `det_at_fever` (`DET_FEVER` below; before 2026-12-28 there was no deadline in a Fever).
 
 **Checks (replays of 3 records from 12/18 and 12/19, going back to the recorded state every frame)**
 - The deadline stopped a plan 16 times.
@@ -770,6 +771,29 @@ python3 tss_shot_targets.py det --rom twinspri.zip --bios neogeo.zip --jobs 3 [-
 - The other 5 were perfects in the actual match. But in all of them the actual agent also gave up the plan (zako contact predicted,
   t=90-318), and the perfect came during clearing. The deadline never stopped a plan that went on to a perfect on its own.
 - The first version wrongly stopped 2 plans where a normal plan ran in an orb formation. Orb formations now use only `det_at_orb`.
+
+**The deadline in a Fever (`DET_FEVER`, turned off by `--no-det-fever`, 2026-12-28)**
+- **Why**: in the test play of 2026-12-27 22:22 (from frame 15519, formation 11/1, in a Fever), a returned reverse attack blocked the first detonating shot.
+  The agent then waited about 270 frames at the plan's last position without firing, because Fever formations had no deadline.
+- **Detonation time**: `det_at_fever` is used in a Fever. With the normal formation's `det_at`, 91 plans that succeed would have been stopped by mistake (of 19,313 plan-character pairs).
+- **With shots left**: the plan is not stopped at once when the planned time + 30 frames has passed, since the same plan can detonate with a later shot depending on the zako's HP.
+  The rest of the plan is looked ahead up to its last shot + 30 frames (every 8 frames, `DET_FEVER_EVERY`), and it is stopped when it would not detonate.
+- **During a one-shot move or a chain bridge**: no deadline, since they do not follow the plan's times.
+- The check after a dodge (`COLLAPSE_CHECK` below) now works in a Fever too.
+- `--no-det-fever` restores the previous behavior.
+
+**Test** (with the clock stopped, to compare under the same conditions; previous / new version)
+
+| | Hits on 2P | Bombs of 2P | Attacks sent | Per 1,000 frames | K.O.s of 1P |
+|---|---|---|---|---|---|
+| The 4 places where the deadline came into play and the formation 11 scene (200 runs) | 0 / 0 | 0 / 0 | 3079 / 3807 | 36.9 / 55.3 | 112 / 161 |
+| 39 scenes that aimed at a zako that takes the orb x 8 kinds of start (312 runs) | 0 / 0 | 7 / 7 | 5672 / 5712 | - | 192 / 200 |
+| 71 formations in which an orb came to 2P x 3 (213 runs) | 0 / 0 | 3 / 3 | 4572 / 4581 | - | 127 / 129 |
+| 72 scenes in the middle of a round x 3 (216 runs) | 0 / 0 | 0 / 0 | 4362 / 4305 | - | 147 / 147 |
+| Other scenes (bombs, hits, plan starts, corners and so on, 664 runs) | 4 / 4 | 166 / 166 | 7519 / 7541 | - | 232 / 232 |
+- In the 5 scenes, none of the formations whose plan was stopped became a perfect when the previous version went on with the plan.
+- **Replays of records** (15 records, 399,413 frames): the deadline newly came into play in 4 places. With `--no-det-fever` all replies are the same as those of the previous version, and the Japanese and English versions also reply the same.
+- **Matches at the real pace** (24 each, 3,000 frames per match, `--workers 3`): no hits on 2P, no bombs by 2P and no errors with either version. 90 / 87 perfects, 1,682 / 1,694 attacks sent, 0.35 / 0.34 ms per reply on average. The deadline in a Fever never came into play in these matches (the difference in perfects comes from how the timing of the replies changes the play).
 
 ## Checking after a dodge that the plan still detonates (`COLLAPSE_CHECK`, `--no-collapse-check`, 2026-12-24)
 
@@ -2360,6 +2384,12 @@ Computing the guess takes 0.05-0.07 ms on average while a plan runs, and 0.004 m
 - It took 3-5 ms per frame in the dangerous cases.
 - In the MAME smoke run (still running), the `[freeze]` lines show the agent switching moves. No errors so far.
 
+**Always look while there is an orb (`Agent.FREEZE_ORB`, `--no-freeze-orb`, 2026-12-27)**
+- **Why**: at frame 44602 of the test play of 2026-12-27 21:01, a bomb was used right after an orb was destroyed. The detonation started a Fever and the freeze, and a nearby boss attack would have hit right after it.
+- **Why it was missed**: step 1 above looks only when a box hits within H frames. The lookahead counts the frozen frames in H too, so close to the freeze nothing seemed to hit and no check was made.
+- **Change**: while there is an orb on either field, the check is also made when no box seems to hit. Steps 2 and later are the same.
+- `--no-freeze-orb` restores the previous behavior. The test results are at the end of the section on destroying the orb (`BOSS_PIN`).
+
 ## One-shot, Fever chain bridge and spawn shot (`ONE_SHOT`, `FEVER_BRIDGE`, `FEVER_SPAWN`, 2026-12-19 to 20)
 
 All three are in `PerfectPlayer` (`tss_perfect_play.py`) and on by default. Turn them off with `--no-one-shot`, `--no-fever-bridge` and `--no-fever-spawn`.
@@ -2455,6 +2485,78 @@ The orb is not destroyed by shots, only by blasts or bombs. Of the 40 orbs on 2P
 - Waiting until the expected escape before releasing (to detonate after more hits) did not raise the hits and let more orbs escape, so it is not used (31 destroyed).
 - **Remaining issue**: when a level-1 charge that is no longer needed (after the orb went by the plan's chain or escaped) is released, Yan's charged shot comes out about 44 frames after the release and stays for 100 frames or more, rising slowly. It destroyed zako of the next formation and broke the perfect twice (of the 40, 3 releases were at level 1 or more). Choosing the release position and time by lookahead was also tried, but it did not work, because the next formation is not decided yet and the later moves differ from the lookahead.
 
+**Stopping a plan bound to fail and detonating the orb (`OrbCharge.PLAN_STOP`, `--no-orb-plan-stop`, 2026-12-26)**
+- **Why**: in the test play of 2026-12-26 16:52, 3 of 8 orbs escaped. For 2 of them, the chain had ended after the plan's last shot, and neither the perfect nor the orb could be reached any more. But the plan went on for 53 to 72 more frames until it judged that it had failed, and by then the orb was out of reach (0 of 90 positions tried). A level-1 release while it was waiting would have detonated the orb.
+- **How**: with no shots left in the plan and the orb on the field, the lookahead shows every 6 frames what happens if the plan just goes on (0.7 ms each on average). If neither the perfect nor the orb is reached, the plan is stopped at once to detonate the orb (zako clearing shoots a zako whose chain also takes the orb with normal shots, or the charged shot destroys a zako near it). If either is expected, the plan goes on as before.
+- After stopping, it is left to zako clearing only while clearing aims at a zako whose chain takes the orb right now. When it no longer does, the charge is held again.
+- **Care taken in the judgement**: at first, some plans that would have succeeded were judged as failing, for two reasons: (1) the moment when a shot just fired is not an object yet was taken as the end of the chain, and (2) when 1P was K.O.'d in the lookahead, all zako disappear, and this was counted as a failure. Now the chain is over after 10 frames with neither blasts nor our own shots, and nothing is decided when 1P is K.O.'d. After that, in a test that did not stop the plans (the 71 formations below, 4 times each), all 32 judged as failing did fail.
+- The lookahead of the rest of the plan is now in `PerfectPlayer.rest_inputs`, shared with the boss lure (`tss_boss_lure.py`). Its plan time was one frame late, and this was fixed as well, so "does continuing the plan send a boss attack?" is predicted more exactly too.
+- Not used without the fast lookahead (`_tss_fastsim`) or with `--no-orb-plan-hold`.
+
+**Test** (all 71 formations in which an orb came to 2P in the last 4 test plays. Free play for 700 frames from the start of the warning, 3 times each from different start frames: 211 runs, without 2 that could not run because they started from a mid-logic frame. 1P uses the recorded input)
+
+| | Orbs destroyed / escaped / 1P K.O.'d before either | Fever frames | Perfects | Hits on 2P / bombs | 1P's K.O. |
+|---|---|---|---|---|---|
+| Before | 175 / 27 / 9 | 56964 | 181 | 0 / 5 | 109 |
+| Now | 188 / 17 / 6 | 60690 | 179 | 0 / 2 | 114 |
+
+- The new version stopped the plan midway in 44 runs, and the orb was destroyed in 42 of them (33 by the shots of zako clearing, 6 by the charged shot, 3 otherwise; the median from the stop to the detonation is 40 frames).
+- **Test from the real situations**: reading the states of the real play in order, the plan would have been stopped in 18 of the 71 formations. Both versions were run 4 times each from just before that point: orbs destroyed 44 -> 64 of 72, 1P K.O.s 48 -> 64, hits on 2P 0 in both.
+  - Of the 13 orbs that escaped in the real play, 6 escaped all 4 times with the previous version and were destroyed all 4 times with the new one.
+  - In the 10 formations where the orb had been destroyed anyway, the mean length of the fever at its start is 538 -> 537 frames: not shorter.
+  - One scene got worse (formation 25). After the stop, zako clearing and the charge took turns several times, and the orb was not destroyed in any of the 4 runs (4 of 4 with the previous version; 1P was K.O.'d in all 4 with both versions).
+- **Effect elsewhere**: in 24 matches each at the real pace (16.9 ms per frame, 3,000 frames per match, `--workers 3`), previous / new version: hits 0 / 0, bombs 1 / 1, perfects 84 / 86, attacks sent 1603 / 1657, mean reply time 0.36 / 0.36 ms. Nothing got worse.
+- **Real play in MAME**: in the test play of 2026-12-26 23:07 (10 rounds) it worked twice (frames 55778 and 77927, formations 1 and 27), and the orb was destroyed both times.
+
+**Aiming at a zako that takes the orb comes first (`Agent.ORB_AIM_FIRST`, `--no-orb-aim-first`, 2026-12-27)**
+- **Why**: in the test play of 2026-12-27 11:44, one orb escaped (frame 18370, formation 25). After the plan was stopped, zako clearing aimed at a zako whose chain also takes the orb, but hit it about 8 frames late, and its blast did not reach the orb.
+- **How**: only while clearing aims right now at a zako whose chain also takes the orb:
+  - **Shoot at the moment it hits**: also with a sent attack above the player, shoot as soon as the shot is known to hit. Before, an attack above meant firing at a fixed interval without looking at whether it hits. When it would not hit, the usual firing goes on and shoots down the attacks coming from above.
+  - **Before the boss**: with a boss on our own field, go to the position to shoot that zako, not under the boss.
+  - **Not from where the boss blocks the shot**: the boss stops shots, so they do not reach a zako above it. Positions below the boss's hit box (+-26 dots) widened by the shot's width (6 dots) are not used. If no other position is left, the boss is shot as before.
+- Moves without a hit still come first, and no bombs are used for the orb.
+- `--no-orb-aim-first` restores the previous behavior of all three.
+- **Care taken**: at first, "release A and shoot in the next frame" was simulated as "keep it released". Moves that get through by shooting down an attack then looked dangerous, and in one scene the orb was no longer destroyed. The lookahead now uses the firing that really follows.
+
+**Test** (with the clock stopped, to compare both versions under the same conditions; previous / new version)
+
+| | Orbs destroyed | Escaped | Hits on 2P | Bombs of 2P | Attacks sent | Perfects |
+|---|---|---|---|---|---|---|
+| 39 scenes that aimed at a zako that takes the orb x 8 kinds of start (312 runs) | 264 / 293 | 45 / 16 | 0 / 0 | 13 / 6 | 5480 / 5903 | 150 / 150 |
+| 71 formations in which an orb came to 2P x 3 (213 runs) | 190 / 195 | 13 / 8 | 0 / 0 | 5 / 3 | 4521 / 4735 | 177 / 176 |
+| 72 scenes in the middle of a round x 3 (216 runs) | 60 / 60 | 9 / 9 | 0 / 0 | 3 / 3 | 4565 / 4458 | 250 / 247 |
+| 22 scenes with bombs or hits x 4 (88 runs) | 5 / 5 | 0 / 0 | 0 / 0 | 16 / 16 | 1284 / 1282 | 21 / 19 |
+
+- In the scene that led to this, the orb escaped in 5 of 8 runs with the previous version and in none with the new one.
+- One scene got worse (formation 29, together with a boss): an orb that was destroyed with the previous version escaped in 3 of the 312 runs and in 2 of the 213 runs.
+- **Matches at the real pace** (24 each, 3,000 frames per match, `--workers 3`): hits 0 / 0, bombs 0 / 0, perfects 90 / 91, attacks sent 1669 / 1655, orbs that escaped 1 / 0, mean reply time 0.29 / 0.29 ms (maximum 23.8 / 25.4 ms). Nothing got worse.
+- **Replays of records** (4 records, 101,579 frames): with `--no-orb-aim-first`, all replies are the same as those of the previous version. The Japanese and English versions also reply the same.
+
+**Do not go where the boss and the edge close in (`Agent.BOSS_PIN`, `--no-boss-pin`, 2026-12-27)**
+- **Why**: a bomb was used at frame 30800 of the test play of 2026-12-27 16:31. Because of `ORB_AIM_FIRST`, the agent aimed at a zako at the left edge before the boss, and the boss came down and closed the way out.
+- **How**: when a zako that takes the orb would be aimed at before the boss, and both of these hold, the boss is shot as usual instead of going after the zako:
+  - The room between the boss (widened by the shot's width) and the edge, on the side of the shooting position, is narrower than 28 dots (`BOSS_PIN_ROOM`).
+  - It is still narrow 60 frames later (`BOSS_PIN_LOOK`), and the boss has come down close to the height of the shooting position (within 40 dots, `BOSS_PIN_ABOVE`).
+- The lookahead runs only once every 8 frames and takes less than 1 ms. Once the boss is seen to come down, the boss comes first for 60 frames.
+- It is shown as `[boss] f...: the boss will come down beside the position ...`. `--no-boss-pin` restores the previous behavior.
+- **Trade-off**: fewer bombs, but a few more orbs escape.
+
+**Test** (version with both `FREEZE_ORB` and `BOSS_PIN`; with the clock stopped, to compare under the same conditions; previous / new version)
+
+| | Bombs of 2P | Orbs that escaped | Hits on 2P | Attacks sent | Perfects |
+|---|---|---|---|---|---|
+| Bomb scene B (frame 30800 of 16:31) x 32 | 24 / 16 | 0 / 4 | 0 / 0 | 965 / 960 | - |
+| Bomb scene D (frame 44602 of 21:01) x 32 | 2 / 0 | 0 / 0 | 0 / 0 | 766 / 776 | - |
+| 39 scenes that aimed at a zako that takes the orb x 8 kinds of start (312 runs) | 6 / 7 | 16 / 16 | 0 / 0 | 5903 / 5672 | 150 / 154 |
+| 71 formations in which an orb came to 2P x 3 (213 runs) | 3 / 3 | 8 / 10 | 0 / 0 | 4735 / 4572 | 176 / 181 |
+| 72 scenes in the middle of a round x 3 (216 runs) | 3 / 0 | 9 / 12 | 0 / 0 | 4458 / 4362 | 247 / 247 |
+| 22 scenes with bombs or hits x 4 (88 runs) | 16 / 17 | 0 / 0 | 0 / 0 | 1282 / 1289 | 19 / 20 |
+
+- The 16 bombs left in scene B come from the starts 60 and 100 frames before the bomb (8 each), the same number as with the previous version. From the starts 150 and 220 frames before, they went from 8 to 0.
+- The room and the other values were chosen by looking at scene B and 3 of the 39 scenes.
+- **Matches at the real pace** (24 each, 3,000 frames per match, `--workers 3`): no hits on 2P, no bombs by 2P and no errors with either version. 88 / 90 perfects, 1,644 / 1,665 attacks sent, 20 / 20 orbs destroyed, 0.37 / 0.36 ms per reply on average. `BOSS_PIN` never came into play in these matches.
+- **Replays of records** (10 records, 267,033 frames): with both options off, all replies are the same as those of the previous version. The Japanese and English versions also reply the same.
+
 ## Luring returned reverse attacks into blasts to send a boss attack (`tss_boss_lure.py`, `--no-boss-lure`, 2026-12-22)
 
 Destroying 3 reverse attacks by blasts within one chain turns the third one into a boss attack (while our boss is not out; `docs/attacks.md`). When the opponent destroys 3 or more of our normal attacks, 3 or more reverse attacks come back, and we lure them into zako blasts. When a boss attack can be sent, a perfect plan is given up midway.
@@ -2462,7 +2564,7 @@ Destroying 3 reverse attacks by blasts within one chain turns the third one into
 - **When**: our boss is not out, and "reverse attacks on the field and in the queue + those destroyed in the current chain (`$10D8F3`)" is 3 or more. While the opponent's chain is running, our normal attacks on the opponent's field are counted too (`EARLY`). A reverse attack aims at our position at the moment it leaves the opponent's field, so it is easier to lure if we choose our position before that.
 - **Search**: random moves "go to a position, from some time on go to the next one, and from some time on shoot until a chain starts" are simulated (up to 2 per frame). When a move sends a boss attack and is not hit for 45 frames after it, it is simulated once more with 1P holding its current input (`CONFIRM`); if the result is the same, we switch to that move.
 - **During a plan**: if continuing the plan is predicted to send a boss attack, the plan goes on. It is given up only when it is not.
-- **While moving**: every 4 frames the rest of the move is simulated again from the real state. If the boss attack is not predicted any more, we search again, and go back to the usual play if nothing is found. Bombs are not used for this.
+- **While moving**: every 4 frames the rest of the move is simulated again from the real state. If the boss attack is not predicted any more, we search again, and go back to the usual play if nothing is found (at once if we would be hit; see "Give up at once when a hit is predicted" below). Bombs are not used for this.
 - Not used while a level-2 charge for an extra attack is held, or without the fast simulator (`_tss_fastsim`).
 
 **Test 1** (104 scenes in 7 records where 3 or more reverse attacks came back. 1P uses the recorded input)
@@ -2488,6 +2590,27 @@ Destroying 3 reverse attacks by blasts within one chain turns the third one into
 - 58 lure moves were started; 45 sent a boss attack, and 13 were stopped because it was not predicted any more. A plan was given up 17 times. No reply was late in the part where they were counted (about 52,000 frames of the first run).
 - The one hit on 2P (a K.O. by a reaper) came about 10,000 frames after the last lure move had started, when the opponent's boss and a reaper drove us into a corner (no bombs left).
 - 1P took no damage in any of the matches, so the effect on winning has not been confirmed.
+
+### Give up at once when a hit is predicted (`HURT_NEAR`, 2026-12-26)
+
+In the test play of 2026-12-26 (record `20261226_151922`, frame 22761) one bomb was used in the middle of a lure move. It started with a slowdown: the game went on by one step before the agent could decide, so a move down between two attacks came too late (0.02 to 0.06% of the game's steps go by without a decision). Right after that, the simulation said "hit in 16 frames", but the move went on while searching for another one (`KEEP_LOST`, 6 game steps; 12 frames here because of the slowdown), and by then every way out was closed.
+
+- When a hit is predicted within 60 frames (`HURT_NEAR`), we do not go on searching but go back to the usual play (dodging) at once. If the chance is still there, a new move is searched for from the next frame on.
+- When the game went on by a step without a decision, or the state prepared by the think-ahead was wrong, the rest of the move is simulated again at once instead of after 4 frames.
+- When the rest of the move is simulated again, we look for a hit for at least 40 frames (`SAFE`), even if the chain is over.
+- In the `[agent] boss lure` line shown when MAME disconnects, `lost` counts the moves given up, and `hurt` those given up because a hit was predicted.
+
+| Test (the game run in the lookahead emulator) | | Before | Now |
+|---|---|---|---|
+| This scene (60 runs with different random numbers and check times) | Bombs used | 27 | 0 |
+| | Boss attacks sent | 33 | 56 |
+| 19 other scenes where a lure move was given up (3 test plays; 95 runs with different starting times) | Bombs used | 1 | 0 |
+| | Boss attacks sent | 69 | 67 |
+| Matches (at the real pace; 24 each, 3,000 frames per match) | Hits on 2P / bombs used by 2P | 0 / 2 | 0 / 1 |
+| | Boss attacks sent | 31 | 31 |
+| | Perfects (per minute) | 8.6 | 9.0 |
+
+In the matches no lure move was given up because of a predicted hit, so the differences there are random variation (the matches only check that nothing else got worse). When the 3 records of the test play were replayed from a point after the lure moves that changed, the replies were the same as before in all 35,477 frames.
 
 ## Faster replies after a reaper appears (2026-12-23)
 
@@ -2602,4 +2725,7 @@ with 9 characters, 24 matches each, 3,000 frames per match; Linux, 4 CPU cores, 
 In 70,192 of the 72,000 frames the input was ready when the state arrived (the next state came before the thinking had finished 40 times).
 The replies that still take more than 8 ms are situations in which the thinking does not fit in one frame even ahead of time (in the cases
 examined, the check of dodges and the rescue). The differences in strength are within the random variation.
-Not yet checked on Windows and in real MAME matches.
+
+It also worked in a test play on Windows and MAME (2026-12-26, `--workers 3`, 10 rounds): in 61,598 of 62,859 decisions (98%) the input
+was ready when the state arrived. The prepared state was different 65 times, and the next state came before the thinking had finished 80
+times. In every frame of the rounds, the input the game received was the agent's reply.
